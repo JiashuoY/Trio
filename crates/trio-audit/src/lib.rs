@@ -3,11 +3,12 @@
 //!
 //! A change is recorded with [`Audit::record`] inside the transaction that makes it, so
 //! a rollback discards the event with the change. A refusal is recorded with
-//! [`Audit::record_refusal`] on its own, since nothing was changed. Events cannot be
-//! updated, deleted, or truncated: triggers refuse it.
+//! [`Audit::record_refusal`] on its own, since nothing was changed. Events can only be
+//! appended: the [`AuditStore`] every storage adapter implements has no way to change
+//! or remove one.
 //!
-//! The [`Audit`] component brings the `trio_audit` schema, a layer that records every
-//! change an actor was refused with 403, and the administrators' read endpoint
+//! The [`Audit`] component brings a layer that records every change an actor was
+//! refused with 403, and the administrators' read endpoint
 //! `GET /api/v1/trio/audit/events`. Every request inside the hardened core carries the
 //! [`Audit`], so handlers take it as an extractor.
 //!
@@ -34,25 +35,146 @@ use axum::{
 use http_body::{Frame, SizeHint};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
 use trio_core::{
-    Actor, ActorKind, ApiError, Catalog, Component, Schema, Stage, Store, client_address,
+    Actor, ActorKind, ApiError, Catalog, Component, Schema, Stage, StorageError, StorageFuture,
+    Store, Transaction, client_address,
 };
 
 mod policy;
 
 pub use policy::{AuditPolicy, widest_text};
 
-/// The PostgreSQL schema the audit trail lives in.
-pub const SCHEMA_NAME: &str = "trio_audit";
-/// The SQL that creates the audit trail.
-pub const SCHEMA_SQL: &str = include_str!("../schema.sql");
-
-/// The longest action name, as the `action` column allows.
-const MAX_ACTION_CHARS: usize = 200;
+/// The longest action name, in characters.
+pub const MAX_ACTION_CHARS: usize = 200;
 
 /// The path administrators read the audit trail at.
 pub const EVENTS_PATH: &str = "/api/v1/trio/audit/events";
+
+/// Where the audit trail keeps its events: each storage adapter implements it. Events
+/// are only ever appended; there is no way to change or remove one.
+pub trait AuditStore: Send + Sync + 'static {
+    /// The schema the adapter keeps the events in, prepared at start with the others,
+    /// if the adapter keeps schemas.
+    fn schema(&self) -> Option<Schema>;
+
+    /// Appends an event in `transaction`, at the next position, stamped with the
+    /// storage's current time.
+    fn append<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        event: &'a Event,
+    ) -> StorageFuture<'a, ()>;
+
+    /// The events `query` asks for, newest first.
+    fn events<'a>(&'a self, query: &'a EventQuery) -> StorageFuture<'a, Vec<StoredEvent>>;
+}
+
+/// Whether an event records a change or a refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// Something was changed.
+    Changed,
+    /// A change was refused.
+    Refused,
+}
+
+impl Outcome {
+    /// `changed` or `refused`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Changed => "changed",
+            Self::Refused => "refused",
+        }
+    }
+
+    /// The outcome `text` names, if any.
+    pub fn parse(text: &str) -> Option<Outcome> {
+        match text {
+            "changed" => Some(Self::Changed),
+            "refused" => Some(Self::Refused),
+            _ => None,
+        }
+    }
+}
+
+/// An event to append, already checked against the audit policy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    /// Who acted.
+    pub actor_id: String,
+    /// Whether a person or a program acted.
+    pub actor_kind: ActorKind,
+    /// The client address the request came from, if known.
+    pub client_address: Option<IpAddr>,
+    /// What was done.
+    pub action: String,
+    /// What it was done to.
+    pub target: Option<String>,
+    /// Whether it was done or refused.
+    pub outcome: Outcome,
+    /// A JSON object with the particulars.
+    pub detail: Value,
+}
+
+/// An event as kept, with its position and time.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StoredEvent {
+    /// The event's place in the trail, counting up from 1.
+    pub position: i64,
+    /// When it was appended, in UTC with milliseconds, such as
+    /// `2026-12-05T10:00:00.000Z`.
+    pub occurred_at: String,
+    /// Who acted.
+    pub actor_id: String,
+    /// Whether a person or a program acted.
+    pub actor_kind: ActorKind,
+    /// The client address the request came from, if known.
+    pub client_address: Option<String>,
+    /// What was done.
+    pub action: String,
+    /// What it was done to.
+    pub target: Option<String>,
+    /// Whether it was done or refused.
+    pub outcome: Outcome,
+    /// A JSON object with the particulars.
+    pub detail: Value,
+}
+
+/// Which events a read returns: those matching every filter given, before a position,
+/// newest first, at most `limit`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventQuery {
+    /// Only events of this actor.
+    pub actor_id: Option<String>,
+    /// Only events with this target.
+    pub target: Option<String>,
+    /// Only events with this action.
+    pub action: Option<String>,
+    /// Only events with this outcome.
+    pub outcome: Option<Outcome>,
+    /// Only events before this position.
+    pub before: Option<i64>,
+    /// The most events returned.
+    pub limit: u32,
+}
+
+/// The kind an actor is stored as: `person` or `service`.
+pub fn actor_kind_text(kind: ActorKind) -> &'static str {
+    match kind {
+        ActorKind::Person => "person",
+        ActorKind::Service => "service",
+    }
+}
+
+/// The actor kind `text` names, if any.
+pub fn parse_actor_kind(text: &str) -> Option<ActorKind> {
+    match text {
+        "person" => Some(ActorKind::Person),
+        "service" => Some(ActorKind::Service),
+        _ => None,
+    }
+}
 
 /// A change to record.
 #[derive(Clone, Debug, PartialEq)]
@@ -77,13 +199,6 @@ pub struct Refusal<'a> {
     pub code: &'a str,
     /// The error message the caller received.
     pub message: &'a str,
-}
-
-fn kind(actor: &Actor) -> &'static str {
-    match actor.kind {
-        ActorKind::Person => "person",
-        ActorKind::Service => "service",
-    }
 }
 
 fn plain(text: &str, max_chars: usize) -> bool {
@@ -164,30 +279,24 @@ fn check(policy: &AuditPolicy, change: &Change<'_>) -> Result<(), String> {
     Ok(())
 }
 
-async fn insert(
+/// The event a change makes under `policy`, or why it cannot be recorded.
+fn event(
     policy: &AuditPolicy,
-    connection: &mut PgConnection,
     actor: &Actor,
     client_address: Option<IpAddr>,
-    outcome: &str,
-    change: &Change<'_>,
-) -> Result<(), sqlx::Error> {
-    check(policy, change).map_err(sqlx::Error::InvalidArgument)?;
-    sqlx::query(
-        "INSERT INTO trio_audit.events
-             (actor_id, actor_kind, client_address, action, target, outcome, detail)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
-    )
-    .bind(&actor.id)
-    .bind(kind(actor))
-    .bind(client_address.map(|address| address.to_string()))
-    .bind(change.action)
-    .bind(change.target)
-    .bind(outcome)
-    .bind(&change.detail)
-    .execute(connection)
-    .await?;
-    Ok(())
+    outcome: Outcome,
+    change: Change<'_>,
+) -> Result<Event, StorageError> {
+    check(policy, &change).map_err(StorageError::Invalid)?;
+    Ok(Event {
+        actor_id: actor.id.clone(),
+        actor_kind: actor.kind,
+        client_address,
+        action: change.action.to_owned(),
+        target: change.target.map(str::to_owned),
+        outcome,
+        detail: change.detail,
+    })
 }
 
 /// The code and message recorded for a refusal whose body names none.
@@ -245,16 +354,25 @@ pub struct Audit {
 
 struct Inner {
     store: Store,
+    events: Arc<dyn AuditStore>,
     policy: AuditPolicy,
 }
 
 impl Audit {
-    /// The audit trail kept in `store`, bounded by `policy`. Refuses a policy that does
-    /// not hold together.
-    pub fn new(store: Store, policy: AuditPolicy) -> Result<Audit, String> {
+    /// The audit trail kept in `events`, in the storage `store` opens transactions on,
+    /// bounded by `policy`. Refuses a policy that does not hold together.
+    pub fn new(
+        store: Store,
+        events: Arc<dyn AuditStore>,
+        policy: AuditPolicy,
+    ) -> Result<Audit, String> {
         policy.validate()?;
         Ok(Audit {
-            inner: Arc::new(Inner { store, policy }),
+            inner: Arc::new(Inner {
+                store,
+                events,
+                policy,
+            }),
         })
     }
 
@@ -263,29 +381,29 @@ impl Audit {
         &self.inner.policy
     }
 
-    fn store(&self) -> &Store {
-        &self.inner.store
+    /// Where the events are kept.
+    pub fn store(&self) -> &dyn AuditStore {
+        &*self.inner.events
     }
 
-    /// Records a change in the caller's transaction: pass `&mut *transaction`. A
-    /// rollback discards the event with the change. A change outside the policy's caps
-    /// is refused with [`sqlx::Error::InvalidArgument`].
+    /// Records a change in the caller's transaction, so a rollback discards the event
+    /// with the change. A change outside the policy's caps is refused with
+    /// [`StorageError::Invalid`].
     pub async fn record(
         &self,
-        connection: &mut PgConnection,
+        transaction: &mut dyn Transaction,
         actor: &Actor,
         client_address: Option<IpAddr>,
         change: Change<'_>,
-    ) -> Result<(), sqlx::Error> {
-        insert(
+    ) -> Result<(), StorageError> {
+        let event = event(
             self.policy(),
-            connection,
             actor,
             client_address,
-            "changed",
-            &change,
-        )
-        .await
+            Outcome::Changed,
+            change,
+        )?;
+        self.inner.events.append(transaction, &event).await
     }
 
     /// Records a refused request on its own, with the error code and message as
@@ -307,16 +425,16 @@ impl Audit {
             detail: refusal_detail(self.policy(), refusal.code, refusal.message),
         };
         let recorded = async {
-            let mut connection = self.store().pool().acquire().await?;
-            insert(
+            let event = event(
                 self.policy(),
-                &mut connection,
                 actor,
                 client_address,
-                "refused",
-                &change,
-            )
-            .await
+                Outcome::Refused,
+                change,
+            )?;
+            let mut transaction = self.inner.store.begin().await?;
+            self.inner.events.append(&mut *transaction, &event).await?;
+            transaction.commit().await
         };
         if let Err(error) = recorded.await {
             tracing::error!(%error, action = refusal.action, "could not record a refusal");
@@ -343,10 +461,7 @@ impl Component for Audit {
     }
 
     fn schema(&self) -> Option<Schema> {
-        Some(Schema {
-            name: SCHEMA_NAME.to_owned(),
-            sql: SCHEMA_SQL,
-        })
+        self.inner.events.schema()
     }
 
     fn paths(&self) -> &'static [&'static str] {
@@ -532,23 +647,6 @@ impl HttpBody for Replay {
     }
 }
 
-/// Whether an event records a change or a refusal.
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Outcome {
-    Changed,
-    Refused,
-}
-
-impl Outcome {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Changed => "changed",
-            Self::Refused => "refused",
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EventFilter {
@@ -560,19 +658,6 @@ struct EventFilter {
     limit: Option<i64>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
-struct Event {
-    position: i64,
-    occurred_at: String,
-    actor_id: String,
-    actor_kind: String,
-    client_address: Option<String>,
-    action: String,
-    target: Option<String>,
-    outcome: String,
-    detail: Value,
-}
-
 fn invalid_query(message: impl Into<String>) -> ApiError {
     ApiError::bad_request("invalid_query", message)
 }
@@ -582,81 +667,44 @@ async fn list_events(
     actor: Actor,
     State(audit): State<Audit>,
     query: Result<Query<EventFilter>, QueryRejection>,
-) -> Result<Json<Vec<Event>>, ApiError> {
+) -> Result<Json<Vec<StoredEvent>>, ApiError> {
     actor.require_administrator()?;
     let Query(filter) =
         query.map_err(|rejection| invalid_query(format!("{}.", rejection.body_text())))?;
     if filter.before.is_some_and(|before| before < 1) {
         return Err(invalid_query("before must be a position of at least 1."));
     }
-    let events_per_read = i64::from(audit.policy().events_per_read);
-    let limit = filter.limit.unwrap_or(events_per_read);
-    if !(1..=events_per_read).contains(&limit) {
+    let events_per_read = audit.policy().events_per_read;
+    let limit = filter.limit.unwrap_or(i64::from(events_per_read));
+    let Some(limit) = u32::try_from(limit)
+        .ok()
+        .filter(|limit| (1..=events_per_read).contains(limit))
+    else {
         return Err(
             invalid_query(format!("limit must be between 1 and {events_per_read}."))
                 .with_detail("max", events_per_read),
         );
-    }
-    let events = sqlx::query_as::<_, Event>(
-        "SELECT position,
-                to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
-                    AS occurred_at,
-                actor_id, actor_kind, client_address, action, target, outcome, detail
-         FROM trio_audit.events
-         WHERE ($1::text IS NULL OR actor_id = $1)
-           AND ($2::text IS NULL OR target = $2)
-           AND ($3::text IS NULL OR action = $3)
-           AND ($4::text IS NULL OR outcome = $4)
-           AND ($5::bigint IS NULL OR position < $5)
-         ORDER BY position DESC
-         LIMIT $6",
-    )
-    .bind(&filter.actor_id)
-    .bind(&filter.target)
-    .bind(&filter.action)
-    .bind(filter.outcome.map(Outcome::as_str))
-    .bind(filter.before)
-    .bind(limit)
-    .fetch_all(audit.store().pool())
-    .await
-    .map_err(|error| ApiError::storage(&error))?;
+    };
+    let events = audit
+        .store()
+        .events(&EventQuery {
+            actor_id: filter.actor_id,
+            target: filter.target,
+            action: filter.action,
+            outcome: filter.outcome,
+            before: filter.before,
+            limit,
+        })
+        .await
+        .map_err(ApiError::storage)?;
     Ok(Json(events))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-
-    use trio_core::{
-        Schema, Store,
-        testing::{TestDatabase, administrator, service},
-    };
+    use trio_core::testing::administrator;
 
     use super::*;
-
-    async fn audited() -> (TestDatabase, Store, Audit) {
-        let database = TestDatabase::new().await;
-        let store = database.store().await;
-        store
-            .apply(&[Schema {
-                name: SCHEMA_NAME.into(),
-                sql: SCHEMA_SQL,
-            }])
-            .await
-            .unwrap();
-        let audit = Audit::new(store.clone(), AuditPolicy::for_tests()).unwrap();
-        (database, store, audit)
-    }
-
-    async fn events(store: &Store) -> Vec<(String, String, Option<String>, String, String, Value)> {
-        sqlx::query_as(
-            "SELECT actor_id, actor_kind, client_address, action, outcome, detail
-             FROM trio_audit.events ORDER BY position",
-        )
-        .fetch_all(store.pool())
-        .await
-        .unwrap()
-    }
 
     fn change(action: &str) -> Change<'_> {
         Change {
@@ -789,101 +837,10 @@ mod tests {
         assert_eq!(truncate("", 0), "");
     }
 
-    #[tokio::test]
-    async fn events_live_and_die_with_the_callers_transaction() {
-        let (_database, store, audit) = audited().await;
+    #[test]
+    fn malformed_changes_are_refused() {
         let ada = administrator("ada");
-        let mut transaction = store.pool().begin().await.unwrap();
-        audit
-            .record(&mut transaction, &ada, None, change("test.rolled_back"))
-            .await
-            .unwrap();
-        transaction.rollback().await.unwrap();
-        assert!(events(&store).await.is_empty());
-
-        let address = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)));
-        let mut transaction = store.pool().begin().await.unwrap();
-        audit
-            .record(&mut transaction, &ada, address, change("test.committed"))
-            .await
-            .unwrap();
-        transaction.commit().await.unwrap();
-        assert_eq!(
-            events(&store).await,
-            vec![(
-                "ada".into(),
-                "person".into(),
-                Some("10.0.0.7".into()),
-                "test.committed".into(),
-                "changed".into(),
-                json!({"n": 1})
-            )]
-        );
-    }
-
-    #[tokio::test]
-    async fn refusals_are_recorded_on_their_own_and_failures_are_swallowed() {
-        let (_database, store, audit) = audited().await;
-        let refusal = Refusal {
-            action: "POST /api/v1/sales/orders",
-            target: None,
-            code: "module_switched_off",
-            message: "Off.",
-        };
-        audit.record_refusal(&service("robot"), None, refusal).await;
-        let found = events(&store).await;
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0, "service:robot");
-        assert_eq!(found[0].1, "service");
-        assert_eq!(found[0].4, "refused");
-        assert_eq!(
-            found[0].5,
-            json!({"code": "module_switched_off", "message": "Off."})
-        );
-
-        // Without the table the refusal is logged and the caller carries on.
-        sqlx::query("DROP SCHEMA trio_audit CASCADE")
-            .execute(store.pool())
-            .await
-            .unwrap();
-        audit.record_refusal(&service("robot"), None, refusal).await;
-    }
-
-    #[tokio::test]
-    async fn events_cannot_be_changed_or_removed() {
-        let (_database, store, audit) = audited().await;
-        let mut connection = store.pool().acquire().await.unwrap();
-        audit
-            .record(
-                &mut connection,
-                &administrator("ada"),
-                None,
-                change("test.kept"),
-            )
-            .await
-            .unwrap();
-        for statement in [
-            "UPDATE trio_audit.events SET action = 'forged'",
-            "DELETE FROM trio_audit.events",
-            "TRUNCATE trio_audit.events",
-        ] {
-            let error = sqlx::query(statement)
-                .execute(store.pool())
-                .await
-                .unwrap_err();
-            assert!(
-                error.to_string().contains("append-only"),
-                "{statement}: {error}"
-            );
-        }
-        assert_eq!(events(&store).await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn malformed_changes_are_refused() {
-        let (_database, store, audit) = audited().await;
-        let ada = administrator("ada");
-        let long = "a".repeat(201);
+        let long = "a".repeat(MAX_ACTION_CHARS + 1);
         let policy = AuditPolicy::for_tests();
         let big = json!({"text": "x".repeat(policy.max_detail_bytes)});
         let long_target = "t".repeat(policy.max_target_chars + 1);
@@ -908,17 +865,12 @@ mod tests {
                 ..change("test.long_target")
             },
         ] {
-            let mut connection = store.pool().acquire().await.unwrap();
-            let error = audit
-                .record(&mut connection, &ada, None, bad.clone())
-                .await
-                .unwrap_err();
+            let error = event(&policy, &ada, None, Outcome::Changed, bad.clone()).unwrap_err();
             assert!(
-                matches!(error, sqlx::Error::InvalidArgument(_)),
+                matches!(error, StorageError::Invalid(_)),
                 "{bad:?}: {error}"
             );
         }
-        assert!(events(&store).await.is_empty());
 
         // The longest target and the largest detail are kept.
         let longest_target = "t".repeat(policy.max_target_chars);
@@ -929,20 +881,34 @@ mod tests {
             detail_bytes(&json!({"a": [1, {"b": null}], "c": "d"})),
             r#"{"a": [1, {"b": null}], "c": "d"}"#.len()
         );
-        let mut connection = store.pool().acquire().await.unwrap();
-        audit
-            .record(
-                &mut connection,
-                &ada,
-                None,
-                Change {
-                    target: Some(&longest_target),
-                    detail: largest,
-                    ..change("test.limits")
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(events(&store).await.len(), 1);
+        let kept = event(
+            &policy,
+            &ada,
+            None,
+            Outcome::Changed,
+            Change {
+                target: Some(&longest_target),
+                detail: largest.clone(),
+                ..change("test.limits")
+            },
+        )
+        .unwrap();
+        assert_eq!(kept.target.as_deref(), Some(longest_target.as_str()));
+        assert_eq!(kept.detail, largest);
+        assert_eq!(kept.actor_kind, ActorKind::Person);
+    }
+
+    #[test]
+    fn outcomes_and_actor_kinds_have_stable_names() {
+        for outcome in [Outcome::Changed, Outcome::Refused] {
+            assert_eq!(Outcome::parse(outcome.as_str()), Some(outcome));
+            assert_eq!(json!(outcome), json!(outcome.as_str()));
+        }
+        for kind in [ActorKind::Person, ActorKind::Service] {
+            assert_eq!(parse_actor_kind(actor_kind_text(kind)), Some(kind));
+            assert_eq!(json!(kind), json!(actor_kind_text(kind)));
+        }
+        assert_eq!(Outcome::parse("maybe"), None);
+        assert_eq!(parse_actor_kind("robot"), None);
     }
 }

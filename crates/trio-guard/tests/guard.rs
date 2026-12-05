@@ -1,5 +1,5 @@
 //! The guard run through the real `App::start` composition, with the test
-//! authenticator, the audit trail's schema, and sample modules.
+//! authenticator, the audit trail, and sample modules, on the embedded adapter.
 
 use std::{
     net::{IpAddr, Ipv4Addr},
@@ -19,9 +19,10 @@ use axum::{
 use serde_json::{Value, json};
 use trio_audit::{Audit, AuditPolicy};
 use trio_core::{
-    App, Component, Module, Schema, Status, Store, TrustedProxies,
-    testing::{Call, Reply, TestAuthentication, TestDatabase},
+    App, Component, Module, Status, TrustedProxies,
+    testing::{Call, Reply, TestAuthentication},
 };
+use trio_embedded::{Embedded, EmbeddedPolicy};
 use trio_guard::{Guard, GuardPolicy, LimitPolicy, Protection, Settings, SwitchPolicy};
 
 /// The made-up limit policy of Trio's tests.
@@ -61,30 +62,14 @@ const LATER: Module = Module {
     api_prefix: Some("/api/v1/later"),
 };
 
-const GREETINGS_SQL: &str = "CREATE TABLE greetings (text text NOT NULL);";
+const GREETINGS_TABLE: &str = "greetings.greetings";
 
 const ADMIN: &str = "Test administrator:ada";
 const MEMBER: &str = "Test member:ben";
 
-/// The audit trail's schema, which the guard records its changes in.
-struct AuditSchema;
-
-impl Component for AuditSchema {
-    fn name(&self) -> &'static str {
-        "audit"
-    }
-
-    fn schema(&self) -> Option<Schema> {
-        Some(Schema {
-            name: trio_audit::SCHEMA_NAME.to_owned(),
-            sql: trio_audit::SCHEMA_SQL,
-        })
-    }
-}
-
 #[derive(Clone)]
 struct Greetings {
-    store: Store,
+    store: Embedded,
     calls: Arc<AtomicUsize>,
 }
 
@@ -101,11 +86,8 @@ async fn send(State(greetings): State<Greetings>) -> Json<Value> {
 /// Stores a greeting in a transaction it holds open for three seconds.
 async fn slow(State(greetings): State<Greetings>) -> StatusCode {
     greetings.calls.fetch_add(1, Ordering::SeqCst);
-    let mut transaction = greetings.store.pool().begin().await.unwrap();
-    sqlx::query("INSERT INTO greetings.greetings (text) VALUES ('slow')")
-        .execute(&mut *transaction)
-        .await
-        .unwrap();
+    let mut transaction = greetings.store.write().await.unwrap();
+    transaction.put(GREETINGS_TABLE, "slow", &"slow").unwrap();
     tokio::time::sleep(Duration::from_secs(3)).await;
     transaction.commit().await.unwrap();
     StatusCode::NO_CONTENT
@@ -114,9 +96,8 @@ async fn slow(State(greetings): State<Greetings>) -> StatusCode {
 struct Harness {
     router: Router,
     guard: Guard,
-    store: Store,
+    store: Embedded,
     calls: Arc<AtomicUsize>,
-    _database: TestDatabase,
 }
 
 impl Harness {
@@ -131,15 +112,13 @@ impl Harness {
 
     /// A harness behind these reverse proxies, keeping to `policy`.
     async fn with(proxies: TrustedProxies, policy: GuardPolicy) -> Harness {
-        let database = TestDatabase::new().await;
-        let store = database.store().await;
+        let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
         let (router, guard, calls) = compose(&store, proxies, policy).await;
         Harness {
             router,
             guard,
             store,
             calls,
-            _database: database,
         }
     }
 
@@ -164,20 +143,17 @@ impl Harness {
     /// Stores the limits directly and reads them into the guard, as another process
     /// changing them would.
     async fn limits(&self, settings: Settings) {
-        sqlx::query(
-            "UPDATE trio_guard.settings SET protection = $1, requests_per_minute = $2,
-                    request_timeout_seconds = $3, refusal_wait_seconds = $4",
-        )
-        .bind(match settings.protection {
-            Protection::On => "on",
-            Protection::Off => "off",
-        })
-        .bind(settings.requests_per_minute as i32)
-        .bind(settings.request_timeout_seconds as i32)
-        .bind(settings.refusal_wait_seconds as i32)
-        .execute(self.store.pool())
-        .await
-        .unwrap();
+        self.store
+            .edit("trio_guard.settings", "limits", |row| {
+                row["protection"] = json!(match settings.protection {
+                    Protection::On => "on",
+                    Protection::Off => "off",
+                });
+                row["requests_per_minute"] = json!(settings.requests_per_minute);
+                row["request_timeout_seconds"] = json!(settings.request_timeout_seconds);
+                row["refusal_wait_seconds"] = json!(settings.refusal_wait_seconds);
+            })
+            .await;
         self.guard.reload().await.unwrap();
     }
 
@@ -187,24 +163,40 @@ impl Harness {
 
     /// Every audit event, oldest first: action, target, outcome, actor, detail.
     async fn events(&self) -> Vec<(String, Option<String>, String, String, Value)> {
-        sqlx::query_as(
-            "SELECT action, target, outcome, actor_id, detail
-             FROM trio_audit.events ORDER BY position",
-        )
-        .fetch_all(self.store.pool())
-        .await
-        .unwrap()
+        self.store
+            .events()
+            .into_iter()
+            .map(|(_, event)| {
+                let text = |field: &str| event[field].as_str().unwrap().to_owned();
+                (
+                    text("action"),
+                    event["target"].as_str().map(str::to_owned),
+                    text("outcome"),
+                    text("actor_id"),
+                    event["detail"].clone(),
+                )
+            })
+            .collect()
     }
 }
 
+/// The audit trail of `store`, with the made-up test policy.
+fn audit(store: &Embedded) -> Audit {
+    Audit::new(
+        store.store(),
+        Arc::new(store.clone()),
+        AuditPolicy::for_tests(),
+    )
+    .unwrap()
+}
+
 /// A guard keeping to `policy`, recording in the audit trail of `store`.
-fn new_guard(store: &Store, policy: GuardPolicy) -> Guard {
-    let audit = Audit::new(store.clone(), AuditPolicy::for_tests()).unwrap();
-    Guard::new(store.clone(), audit, policy).unwrap()
+fn new_guard(store: &Embedded, policy: GuardPolicy) -> Guard {
+    Guard::new(store.store(), Arc::new(store.clone()), audit(store), policy).unwrap()
 }
 
 async fn compose(
-    store: &Store,
+    store: &Embedded,
     proxies: TrustedProxies,
     policy: GuardPolicy,
 ) -> (Router, Guard, Arc<AtomicUsize>) {
@@ -223,12 +215,10 @@ async fn compose(
         .module(GREETINGS, routes)
         .module(NOTES, notes)
         .planned(LATER)
-        .storage("greetings", GREETINGS_SQL)
         .component(TestAuthentication)
-        .component(AuditSchema)
         .component(guard.clone())
         .trusted_proxies(proxies)
-        .start(store)
+        .start(&store.store())
         .await
         .expect("the application starts");
     (router, guard, calls)
@@ -587,11 +577,7 @@ async fn a_request_past_the_timeout_answers_408_and_its_transaction_rolls_back()
     assert_eq!(harness.calls(), 1);
     // Wait past the handler's sleep: it was dropped, so it never commits.
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    let (stored,): (i64,) = sqlx::query_as("SELECT count(*) FROM greetings.greetings")
-        .fetch_one(harness.store.pool())
-        .await
-        .unwrap();
-    assert_eq!(stored, 0);
+    assert!(harness.store.records(GREETINGS_TABLE).is_empty());
 }
 
 #[tokio::test]
@@ -663,7 +649,7 @@ async fn administrators_read_and_change_the_limits() {
     assert_eq!(events[0].3, "ada");
     assert_eq!(events[0].4, change);
 
-    // A second process on the same database picks the change up when it reads again.
+    // A second process on the same storage picks the change up when it reads again.
     let (_, other, _) = compose(
         &harness.store,
         TrustedProxies::default(),
@@ -671,10 +657,12 @@ async fn administrators_read_and_change_the_limits() {
     )
     .await;
     assert_eq!(other.settings(), harness.guard.settings());
-    sqlx::query("UPDATE trio_guard.settings SET requests_per_minute = 60")
-        .execute(harness.store.pool())
-        .await
-        .unwrap();
+    harness
+        .store
+        .edit("trio_guard.settings", "limits", |row| {
+            row["requests_per_minute"] = json!(60);
+        })
+        .await;
     assert_eq!(harness.guard.settings().unwrap().requests_per_minute, 600);
     harness.guard.reload().await.unwrap();
     other.reload().await.unwrap();
@@ -880,12 +868,12 @@ async fn a_switched_off_module_refuses_everyone_but_administrators() {
         json!({"code": "module_switched_off",
                "message": "The Greetings module is switched off: Moving to a new server."})
     );
-    let (client_address,): (Option<String>,) =
-        sqlx::query_as("SELECT client_address FROM trio_audit.events WHERE outcome = 'refused'")
-            .fetch_one(harness.store.pool())
-            .await
-            .unwrap();
-    assert_eq!(client_address.as_deref(), Some("10.0.0.9"));
+    let events = harness.store.events();
+    let (_, refused) = events
+        .iter()
+        .find(|(_, event)| event["outcome"] == "refused")
+        .unwrap();
+    assert_eq!(refused["client_address"], "10.0.0.9");
 
     // Switching it back on restores it at once.
     let on = harness
@@ -1138,13 +1126,13 @@ async fn concurrent_switch_changes_leave_the_process_in_step_with_storage() {
     for change in changes {
         assert_eq!(change.await.unwrap(), StatusCode::OK);
     }
-    let stored: Vec<(String, String)> = sqlx::query_as(
-        "SELECT module_id, reason FROM trio_guard.switches WHERE state = 'off'
-         ORDER BY module_id",
-    )
-    .fetch_all(harness.store.pool())
-    .await
-    .unwrap();
+    let stored: Vec<(String, String)> = harness
+        .store
+        .records("trio_guard.switches")
+        .into_iter()
+        .filter(|(_, switch)| switch["state"] == "off")
+        .map(|(module_id, switch)| (module_id, switch["reason"].as_str().unwrap().to_owned()))
+        .collect();
     let view = harness.get(MEMBER, "/api/v1/trio/guard/switched-off").await;
     let in_memory: Vec<(String, String)> = view.body["modules"]
         .as_array()
@@ -1163,8 +1151,7 @@ async fn concurrent_switch_changes_leave_the_process_in_step_with_storage() {
 
 #[tokio::test]
 async fn the_guard_refuses_to_start_without_its_storage() {
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     let guard = new_guard(&store, GuardPolicy::for_tests());
     // Before it starts, the guard holds the policy's initial settings.
     assert_eq!(guard.settings(), Some(limit_policy().initial_settings()));
@@ -1172,23 +1159,12 @@ async fn the_guard_refuses_to_start_without_its_storage() {
     let started = App::new()
         .component(TestAuthentication)
         .component(guard.clone())
-        .start(&store)
+        .start(&store.store())
         .await;
     assert!(started.is_ok());
-    sqlx::query("DROP SCHEMA trio_guard CASCADE")
-        .execute(store.pool())
-        .await
-        .unwrap();
-    sqlx::query("CREATE SCHEMA trio_guard")
-        .execute(store.pool())
-        .await
-        .unwrap();
-    sqlx::query("COMMENT ON SCHEMA trio_guard IS NULL")
-        .execute(store.pool())
-        .await
-        .unwrap();
+    store.break_storage();
     let error = new_guard(&store, GuardPolicy::for_tests())
-        .start(&store)
+        .start(&store.store())
         .await
         .unwrap_err();
     assert!(
@@ -1204,26 +1180,31 @@ async fn a_tampered_settings_row_is_ignored_and_the_last_valid_settings_stay() {
     harness.limits(settings(120)).await;
     let valid = harness.guard.settings().unwrap();
     assert_eq!(valid.requests_per_minute, 120);
-    for tampered in [
-        format!(
-            "UPDATE trio_guard.settings SET requests_per_minute = {}",
-            policy.max_requests_per_minute + 1
+    for (field, value) in [
+        (
+            "requests_per_minute",
+            json!(policy.max_requests_per_minute + 1),
         ),
-        format!(
-            "UPDATE trio_guard.settings SET request_timeout_seconds = {}",
-            policy.max_request_timeout_seconds + 1
+        (
+            "request_timeout_seconds",
+            json!(policy.max_request_timeout_seconds + 1),
         ),
-        format!(
-            "UPDATE trio_guard.settings SET refusal_wait_seconds = {}",
-            policy.max_refusal_wait_seconds + 1
+        (
+            "refusal_wait_seconds",
+            json!(policy.max_refusal_wait_seconds + 1),
         ),
+        ("requests_per_minute", json!(0)),
+        ("requests_per_minute", json!(-1)),
+        ("requests_per_minute", json!(u64::from(u32::MAX) + 1)),
+        ("protection", json!("sometimes")),
     ] {
+        let tampered = format!("{field} = {value}");
         // Put a valid row back first, then tamper with one value.
         harness.limits(settings(120)).await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(tampered.clone()))
-            .execute(harness.store.pool())
-            .await
-            .unwrap();
+        harness
+            .store
+            .edit("trio_guard.settings", "limits", |row| row[field] = value)
+            .await;
         harness.guard.reload().await.unwrap();
         assert_eq!(harness.guard.settings(), Some(valid), "{tampered}");
         // The administrators' view shows the settings in force, not the row.
@@ -1236,11 +1217,19 @@ async fn a_tampered_settings_row_is_ignored_and_the_last_valid_settings_stay() {
             "{tampered}"
         );
     }
-    // The schema still refuses rows that are not even structurally sound.
-    let refused = sqlx::query("UPDATE trio_guard.settings SET requests_per_minute = 0")
-        .execute(harness.store.pool())
+    // A row the adapter cannot read at all is ignored the same way.
+    let (_, kept) = harness.store.records("trio_guard.settings").remove(0);
+    harness
+        .store
+        .put_bytes("trio_guard.settings", "limits", b"not json")
         .await;
-    assert!(refused.is_err());
+    assert!(harness.guard.reload().await.is_ok());
+    assert_eq!(harness.guard.settings(), Some(valid));
+    let kept = serde_json::to_vec(&kept).unwrap();
+    harness
+        .store
+        .put_bytes("trio_guard.settings", "limits", &kept)
+        .await;
     // A valid row stored later is read again.
     harness.limits(settings(240)).await;
     assert_eq!(harness.guard.settings().unwrap().requests_per_minute, 240);
@@ -1261,21 +1250,24 @@ async fn a_stored_reason_longer_than_the_policy_allows_stays_in_force_cut() {
     // Another process, or someone with database access, stores longer reasons than the
     // policy allows, for a switch and for lockdown.
     let long = format!("{}{}", "é".repeat(max), "tail");
-    sqlx::query("UPDATE trio_guard.switches SET reason = $1 WHERE module_id = 'notes'")
-        .bind(&long)
-        .execute(harness.store.pool())
-        .await
-        .unwrap();
+    harness
+        .store
+        .edit("trio_guard.switches", "notes", |switch| {
+            switch["reason"] = json!(long);
+        })
+        .await;
     harness.guard.reload().await.unwrap();
     let cut = "é".repeat(max);
     let refused = harness.get(MEMBER, "/api/v1/notes").await;
     assert_eq!(refused.code(), "module_switched_off");
     assert_eq!(refused.body["error"]["details"]["reason"], json!(cut));
-    sqlx::query("UPDATE trio_guard.lockdown SET state = 'on', reason = $1")
-        .bind(&long)
-        .execute(harness.store.pool())
-        .await
-        .unwrap();
+    harness
+        .store
+        .edit("trio_guard.lockdown", "lockdown", |lockdown| {
+            lockdown["state"] = json!("on");
+            lockdown["reason"] = json!(long);
+        })
+        .await;
     harness.guard.reload().await.unwrap();
     let refused = harness.get(MEMBER, "/api/v1/greetings").await;
     assert_eq!(refused.code(), "lockdown");
@@ -1286,7 +1278,7 @@ async fn a_stored_reason_longer_than_the_policy_allows_stays_in_force_cut() {
 async fn the_initial_settings_are_stored_once() {
     let harness = Harness::start().await;
     harness.limits(settings(120)).await;
-    // A process starting later on the same database keeps the stored settings.
+    // A process starting later on the same storage keeps the stored settings.
     let (_, other, _) = compose(
         &harness.store,
         TrustedProxies::default(),
@@ -1294,11 +1286,7 @@ async fn the_initial_settings_are_stored_once() {
     )
     .await;
     assert_eq!(other.settings().unwrap().requests_per_minute, 120);
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM trio_guard.settings")
-        .fetch_one(harness.store.pool())
-        .await
-        .unwrap();
-    assert_eq!(rows, 1);
+    assert_eq!(harness.store.records("trio_guard.settings").len(), 1);
 }
 
 #[tokio::test]
@@ -1334,11 +1322,7 @@ async fn limits_and_switches_are_off_unless_the_policy_turns_them_on() {
             "{path}"
         );
     }
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM trio_guard.settings")
-        .fetch_one(harness.store.pool())
-        .await
-        .unwrap();
-    assert_eq!(rows, 0);
+    assert!(harness.store.records("trio_guard.settings").is_empty());
 
     // Switches alone: modules can be switched off, but nothing is limited.
     let switches_only = GuardPolicy {
@@ -1395,9 +1379,8 @@ async fn limits_and_switches_are_off_unless_the_policy_turns_them_on() {
 
 #[tokio::test]
 async fn a_policy_that_does_not_hold_together_is_refused() {
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
-    let audit = Audit::new(store.clone(), AuditPolicy::for_tests()).unwrap();
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let audit = audit(&store);
     let policy = limit_policy();
     let broken = GuardPolicy {
         limits: Some(LimitPolicy {
@@ -1406,6 +1389,8 @@ async fn a_policy_that_does_not_hold_together_is_refused() {
         }),
         ..GuardPolicy::for_tests()
     };
-    let error = Guard::new(store, audit, broken).err().unwrap();
+    let error = Guard::new(store.store(), Arc::new(store), audit, broken)
+        .err()
+        .unwrap();
     assert!(error.contains("initial_requests_per_minute"), "{error}");
 }

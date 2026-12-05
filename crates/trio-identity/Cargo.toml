@@ -23,12 +23,12 @@ rsa = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 trio-core = { workspace = true, features = ["testing"] }
+trio-embedded = { workspace = true, features = ["testing"] }
 tower.workspace = true
 
 [lints]

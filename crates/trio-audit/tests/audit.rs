@@ -1,11 +1,13 @@
-//! The audit trail: recording in the caller's transaction, append-only storage, the
-//! refusal layer and the administrators' read endpoint, run through `App::start`.
+//! The audit trail: recording in the caller's transaction, the refusal layer and the
+//! administrators' read endpoint, run through `App::start` on the embedded adapter.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+};
 
 use axum::{
     Json, Router,
-    extract::State,
     http::{Method, StatusCode},
     response::IntoResponse,
     routing::post,
@@ -14,9 +16,10 @@ use serde_json::{Value, json};
 use trio_audit::{Audit, AuditPolicy, Change, EVENTS_PATH, Refusal};
 use trio_core::{
     Actor, ActorKind, ApiError, App, Catalog, ClientAddress, Component, Module, Role, Status,
-    Store,
-    testing::{Call, TestAuthentication, TestDatabase, administrator, member, service},
+    StorageError,
+    testing::{Call, TestAuthentication, administrator, member, service},
 };
+use trio_embedded::{Embedded, EmbeddedPolicy};
 
 /// Sends a call as an actor through [`TestAuthentication`].
 trait Acting {
@@ -47,7 +50,7 @@ const NOTES: Module = Module {
 /// A refusal body larger than any error envelope.
 const HUGE: usize = 70_000;
 
-const NOTES_SQL: &str = "CREATE TABLE notes (body text NOT NULL);";
+const NOTES_TABLE: &str = "notes.notes";
 
 /// Writes a note and its audit event in one transaction; `{"fail": true}` rolls both
 /// back after recording.
@@ -55,20 +58,18 @@ async fn write_note(
     audit: Audit,
     actor: Actor,
     ClientAddress(address): ClientAddress,
-    State(store): State<Store>,
+    embedded: Embedded,
     Json(input): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
     let body = input["body"].as_str().unwrap_or("").to_owned();
-    let mut transaction = store
-        .pool()
-        .begin()
-        .await
-        .map_err(|error| ApiError::storage(&error))?;
-    sqlx::query("INSERT INTO notes.notes (body) VALUES ($1)")
-        .bind(&body)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| ApiError::storage(&error))?;
+    let mut transaction = embedded.write().await.map_err(ApiError::storage)?;
+    let written = transaction
+        .entries::<String>(NOTES_TABLE, "")
+        .map_err(ApiError::storage)?
+        .len();
+    transaction
+        .put(NOTES_TABLE, &format!("{written:06}"), &body)
+        .map_err(ApiError::storage)?;
     audit
         .record(
             &mut transaction,
@@ -81,17 +82,14 @@ async fn write_note(
             },
         )
         .await
-        .map_err(|error| ApiError::storage(&error))?;
+        .map_err(ApiError::storage)?;
     if input["fail"] == json!(true) {
         return Err(ApiError::conflict(
             "note_rejected",
             "The note was rejected.",
         ));
     }
-    transaction
-        .commit()
-        .await
-        .map_err(|error| ApiError::storage(&error))?;
+    transaction.commit().await.map_err(ApiError::storage)?;
     Ok((StatusCode::CREATED, Json(json!({"body": body}))))
 }
 
@@ -99,7 +97,7 @@ fn locked() -> ApiError {
     ApiError::forbidden("note_locked", "This note is locked.").with_detail("note", "first")
 }
 
-fn notes(store: Store) -> Router {
+fn notes() -> Router {
     Router::new()
         .route("/", post(write_note))
         .route(
@@ -125,7 +123,6 @@ fn notes(store: Store) -> Router {
             "/unauthorized",
             post(|| async { ApiError::unauthenticated() }),
         )
-        .with_state(store)
 }
 
 /// A component serving a public path that refuses, so that an anonymous request
@@ -146,26 +143,28 @@ impl Component for PublicRefusal {
     }
 }
 
-async fn started(database: &TestDatabase) -> (Router, Store, Audit) {
-    let store = database.store().await;
-    let audit = Audit::new(store.clone(), AuditPolicy::for_tests()).unwrap();
+async fn started() -> (Router, Embedded, Audit) {
+    let embedded = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let store = embedded.store();
+    let audit = Audit::new(
+        store.clone(),
+        Arc::new(embedded.clone()),
+        AuditPolicy::for_tests(),
+    )
+    .unwrap();
     let router = App::new()
-        .module(NOTES, notes(store.clone()))
-        .storage("notes", NOTES_SQL)
+        .module(NOTES, notes())
         .component(TestAuthentication)
         .component(PublicRefusal)
         .component(audit.clone())
         .start(&store)
         .await
         .expect("the application starts");
-    (router, store, audit)
+    (router, embedded, audit)
 }
 
-async fn count(store: &Store) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM trio_audit.events")
-        .fetch_one(store.pool())
-        .await
-        .unwrap()
+async fn count(store: &Embedded) -> usize {
+    store.events().len()
 }
 
 async fn events(router: &Router, query: &str) -> Value {
@@ -179,8 +178,7 @@ async fn events(router: &Router, query: &str) -> Value {
 
 #[tokio::test]
 async fn a_change_is_recorded_only_when_its_transaction_commits() {
-    let database = TestDatabase::new().await;
-    let (router, store, _audit) = started(&database).await;
+    let (router, store, _audit) = started().await;
     let ada = member("ada");
     let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
 
@@ -213,17 +211,13 @@ async fn a_change_is_recorded_only_when_its_transaction_commits() {
     let occurred_at = event["occurred_at"].as_str().unwrap();
     assert_eq!(occurred_at.len(), "2026-01-02T03:04:05.678Z".len());
     assert!(occurred_at.ends_with('Z') && occurred_at.as_bytes()[10] == b'T');
-    let notes: i64 = sqlx::query_scalar("SELECT count(*) FROM notes.notes")
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(notes, 1);
+    let notes: Vec<(String, String)> = store.read().unwrap().entries(NOTES_TABLE, "").unwrap();
+    assert_eq!(notes, [("000000".to_owned(), "second".to_owned())]);
 }
 
 #[tokio::test]
 async fn record_refuses_malformed_changes() {
-    let database = TestDatabase::new().await;
-    let (_router, store, audit) = started(&database).await;
+    let (_router, store, audit) = started().await;
     let actor = service("billing-robot");
     let long = "a".repeat(201);
     let huge = json!({"text": "x".repeat(audit.policy().max_detail_bytes)});
@@ -235,10 +229,10 @@ async fn record_refuses_malformed_changes() {
         ("notes.write", json!(null)),
         ("notes.write", huge),
     ] {
-        let mut connection = store.pool().acquire().await.unwrap();
+        let mut transaction = store.write().await.unwrap();
         let error = audit
             .record(
-                &mut connection,
+                &mut transaction,
                 &actor,
                 None,
                 Change {
@@ -250,16 +244,16 @@ async fn record_refuses_malformed_changes() {
             .await
             .unwrap_err();
         assert!(
-            matches!(error, sqlx::Error::InvalidArgument(_)),
+            matches!(error, StorageError::Invalid(_)),
             "{action:?}: {error}"
         );
     }
     // The longest action and a multi-byte one at the limit are accepted.
-    let mut connection = store.pool().acquire().await.unwrap();
+    let mut transaction = store.write().await.unwrap();
     for action in ["a".repeat(200), "ä".repeat(200)] {
         audit
             .record(
-                &mut connection,
+                &mut transaction,
                 &actor,
                 None,
                 Change {
@@ -271,62 +265,26 @@ async fn record_refuses_malformed_changes() {
             .await
             .unwrap();
     }
-    let kinds: Vec<String> = sqlx::query_scalar("SELECT actor_kind FROM trio_audit.events")
-        .fetch_all(store.pool())
-        .await
-        .unwrap();
+    transaction.commit().await.unwrap();
+    let events = store.events();
+    let kinds: Vec<&Value> = events
+        .iter()
+        .map(|(_, event)| &event["actor_kind"])
+        .collect();
     assert_eq!(kinds, ["service", "service"]);
-    let ids: Vec<String> = sqlx::query_scalar("SELECT DISTINCT actor_id FROM trio_audit.events")
-        .fetch_all(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(ids, ["service:billing-robot"]);
-}
-
-#[tokio::test]
-async fn events_are_append_only() {
-    let database = TestDatabase::new().await;
-    let (_router, store, audit) = started(&database).await;
-    audit
-        .record_refusal(
-            &member("ada"),
-            None,
-            Refusal {
-                action: "POST /api/v1/notes",
-                target: None,
-                code: "note_locked",
-                message: "This note is locked.",
-            },
-        )
-        .await;
-    assert_eq!(count(&store).await, 1);
-    for statement in [
-        "UPDATE trio_audit.events SET action = 'forged'",
-        "DELETE FROM trio_audit.events",
-        "TRUNCATE trio_audit.events",
-    ] {
-        let error = sqlx::query(statement)
-            .execute(store.pool())
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("audit events are append-only"),
-            "{statement}: {error}"
-        );
-    }
-    assert_eq!(count(&store).await, 1);
+    let ids: Vec<&Value> = events.iter().map(|(_, event)| &event["actor_id"]).collect();
+    assert_eq!(ids, ["service:billing-robot", "service:billing-robot"]);
 }
 
 #[tokio::test]
 async fn concurrent_records_all_land() {
-    let database = TestDatabase::new().await;
-    let (_router, store, audit) = started(&database).await;
+    let (_router, store, audit) = started().await;
     let tasks: Vec<_> = (0..20)
         .map(|index| {
             let store = store.clone();
             let audit = audit.clone();
             tokio::spawn(async move {
-                let mut transaction = store.pool().begin().await.unwrap();
+                let mut transaction = store.write().await.unwrap();
                 audit
                     .record(
                         &mut transaction,
@@ -352,8 +310,7 @@ async fn concurrent_records_all_land() {
 
 #[tokio::test]
 async fn the_layer_records_refused_changes() {
-    let database = TestDatabase::new().await;
-    let (router, store, _audit) = started(&database).await;
+    let (router, store, _audit) = started().await;
     let ada = member("ada");
 
     let reply = Call::new(Method::POST, "/api/v1/notes/locked")
@@ -410,8 +367,7 @@ async fn the_layer_records_refused_changes() {
 
 #[tokio::test]
 async fn the_layer_ignores_reads_other_statuses_and_anonymous_requests() {
-    let database = TestDatabase::new().await;
-    let (router, store, _audit) = started(&database).await;
+    let (router, store, _audit) = started().await;
     let ada = member("ada");
 
     let read = Call::new(Method::GET, "/api/v1/notes/locked")
@@ -449,8 +405,7 @@ async fn the_layer_ignores_reads_other_statuses_and_anonymous_requests() {
 
 #[tokio::test]
 async fn the_layer_falls_back_for_refusals_without_an_envelope() {
-    let database = TestDatabase::new().await;
-    let (router, _store, _audit) = started(&database).await;
+    let (router, _store, _audit) = started().await;
     let ada = member("ada");
 
     let plain = Call::new(Method::POST, "/api/v1/notes/plain")
@@ -479,12 +434,8 @@ async fn the_layer_falls_back_for_refusals_without_an_envelope() {
 
 #[tokio::test]
 async fn a_failed_write_leaves_the_refusal_unchanged() {
-    let database = TestDatabase::new().await;
-    let (router, store, _audit) = started(&database).await;
-    sqlx::query("DROP TABLE trio_audit.events")
-        .execute(store.pool())
-        .await
-        .unwrap();
+    let (router, store, _audit) = started().await;
+    store.break_storage();
     let reply = Call::new(Method::POST, "/api/v1/notes/locked")
         .acting(&member("ada"))
         .send(&router)
@@ -504,8 +455,7 @@ async fn a_failed_write_leaves_the_refusal_unchanged() {
 
 #[tokio::test]
 async fn long_paths_are_cut_to_the_action_limit() {
-    let database = TestDatabase::new().await;
-    let (router, _store, audit) = started(&database).await;
+    let (router, _store, audit) = started().await;
     // A refusal at a long path, as a switch or handler would give it.
     let path = format!("/api/v1/notes/{}", "ü".repeat(300));
     let action = format!("POST {path}");
@@ -540,8 +490,7 @@ async fn long_paths_are_cut_to_the_action_limit() {
 
 #[tokio::test]
 async fn the_trail_is_for_administrators_and_filters() {
-    let database = TestDatabase::new().await;
-    let (router, store, audit) = started(&database).await;
+    let (router, store, audit) = started().await;
 
     // Anonymous callers are refused by authentication.
     let reply = Call::new(Method::GET, EVENTS_PATH).send(&router).await;
@@ -556,7 +505,7 @@ async fn the_trail_is_for_administrators_and_filters() {
         assert_eq!(reply.body["error"]["code"], "administrators_only");
     }
 
-    let mut transaction = store.pool().begin().await.unwrap();
+    let mut transaction = store.write().await.unwrap();
     for (actor, action, target) in [
         (member("ada"), "notes.write", Some("one")),
         (member("bob"), "notes.write", Some("two")),
@@ -648,10 +597,9 @@ async fn the_trail_is_for_administrators_and_filters() {
 
 #[tokio::test]
 async fn a_read_returns_at_most_the_events_per_read() {
-    let database = TestDatabase::new().await;
-    let (router, store, audit) = started(&database).await;
+    let (router, store, audit) = started().await;
     let max = audit.policy().events_per_read;
-    let mut transaction = store.pool().begin().await.unwrap();
+    let mut transaction = store.write().await.unwrap();
     for index in 0..=max {
         audit
             .record(
@@ -682,12 +630,13 @@ async fn a_read_returns_at_most_the_events_per_read() {
 
 #[tokio::test]
 async fn a_policy_that_does_not_hold_together_is_refused() {
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
+    let embedded = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     let broken = AuditPolicy {
         events_per_read: 0,
         ..AuditPolicy::for_tests()
     };
-    let error = Audit::new(store, broken).err().unwrap();
+    let error = Audit::new(embedded.store(), Arc::new(embedded), broken)
+        .err()
+        .unwrap();
     assert!(error.contains("events_per_read"), "{error}");
 }

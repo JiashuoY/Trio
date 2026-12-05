@@ -22,8 +22,8 @@ An application is Trio plus a profile. Start from the template profile in [`prof
 cp -R profiles/template profiles/acme
 ```
 
-1. In `profiles/acme/Cargo.toml`, rename the package, such as `name = "acme"`.
-2. In `profiles/acme/src/main.rs`, replace every `compile_error!(…)` with your own value. Each one says what to choose, and the comments above it say what the value means, its unit, and, where a protection may be off, what leaving it off means.
+1. In `profiles/acme/Cargo.toml`, rename the package, such as `name = "acme"`, and turn on the storage adapter the profile chooses as its default feature, such as `default = ["embedded"]`: `embedded` keeps every record in one file, with no database server; `postgres` keeps them in PostgreSQL.
+2. In `profiles/acme/src/main.rs`, replace every `compile_error!(…)` with your own value, `STORAGE` with the adapter you turned on. Each one says what to choose, and the comments above it say what the value means, its unit, and, where a protection may be off, what leaving it off means.
 3. Add your modules in `assemble()`.
 4. Build. Until every value is chosen, the build fails and lists each blank left, such as `error: choose how long a session lasts`.
 
@@ -33,7 +33,7 @@ cargo build --locked --manifest-path profiles/acme/Cargo.toml
 
 A profile is its own Cargo workspace, so a copy builds wherever it sits in the checkout. The template's `Cargo.lock` pins the dependency versions Trio is tested with. When the application starts, Trio checks that the values hold together, such as an idle timeout no longer than the session lifetime, or audit caps with room for the events Trio records itself, and refuses to start with a message naming the value when they do not.
 
-To try it, run PostgreSQL and a development Keycloak with the realm in [`tools/keycloak/trio-realm.json`](tools/keycloak/trio-realm.json). The realm is for development only: its passwords and secrets are public.
+To try it, run a development Keycloak with the realm in [`tools/keycloak/trio-realm.json`](tools/keycloak/trio-realm.json), and PostgreSQL if the profile chose it. The realm is for development only: its passwords and secrets are public.
 
 ```sh
 docker run -d --name trio-postgres -p 127.0.0.1:5432:5432 \
@@ -51,6 +51,9 @@ export ACME_OIDC_ISSUER=http://127.0.0.1:8180/realms/trio
 export ACME_OIDC_CLIENT_ID=trio
 export ACME_OIDC_CLIENT_SECRET=test-only-trio-client-secret
 export ACME_ADMIN_GROUP=/trio-administrators
+# With the embedded adapter:
+export ACME_DATABASE_FILE=acme.redb
+# Or with PostgreSQL:
 export ACME_DATABASE_URL=postgres://trio:trio@127.0.0.1:5432/postgres
 export ACME_DATABASE_MAX_CONNECTIONS=<your pool size>
 export ACME_BIND_ADDR=127.0.0.1:8000
@@ -81,7 +84,7 @@ const GREETINGS: Module = Module {
 let app = App::new().module(GREETINGS, Router::new().route("/", get(|| async { "hello" })));
 ```
 
-A profile returns its modules from `Profile::assemble`, which runs once the service listens and has connected to the database, so a module can load what it needs before the first request; an error stops the start with its message. `App::fallback_service` answers the paths no module claims, such as with a server of static files, except under `/health`, `/api/v1/modules`, `/api/v1/trio`, and `/auth`, which keep Trio's JSON 404; the fallback is behind sign-in like everything else. A module that keeps records brings its schema with `App::storage`. Its handlers take the `trio_core::Store` as an extractor to reach that schema, the `trio_core::Actor` to know who is acting, and the `trio_audit::Audit` to record what they change, in the same transaction as the change. The [`trio` crate documentation](crates/trio/src/lib.rs) has a complete module.
+A profile returns its modules from `Profile::assemble`, which runs once the service listens and has opened the storage, so a module can load what it needs before the first request; an error stops the start with its message. `App::fallback_service` answers the paths no module claims, such as with a server of static files, except under `/health`, `/api/v1/modules`, `/api/v1/trio`, and `/auth`, which keep Trio's JSON 404; the fallback is behind sign-in like everything else. A module keeps its records through the storage adapter the profile chose, and its handlers take that adapter as an extractor: `trio_embedded::Embedded`, whose tables map text keys to JSON values, in tables named after the module such as `greetings.messages`; or `trio_postgres::Postgres`, with the connection pool, for a module that brings its SQL schema with `App::storage`. They take the `trio_core::Actor` to know who is acting, and the `trio_audit::Audit` to record what they change, in the same transaction as the change: a `trio_embedded::WriteTransaction` or a `trio_postgres::Transaction`. The [`trio` crate documentation](crates/trio/src/lib.rs) has a complete module.
 
 Trio refuses modules that do not fit together: duplicate or malformed IDs, IDs longer than 63 characters (the longest PostgreSQL schema name), overlapping prefixes, a prefix Trio serves itself, an active module without routes, or a planned one with routes.
 
@@ -93,18 +96,18 @@ Trio refuses modules that do not fit together: duplicate or malformed IDs, IDs l
 
 - **Nobody is served without signing in**, in development too. Every path except `/health/live` and `/auth/*` answers 401 to an anonymous request, unknown paths included. The application refuses to start without an OpenID Connect issuer. No setting turns sign-in off.
 - **Two roles.** A person is an administrator when the provider puts them in the administrators group; everyone else is a member. Applications add their own authorization on top: handlers take the acting [`Actor`](crates/trio-core/src/actor.rs) as an extractor.
-- **Server-side sessions that end.** The session cookie is `HttpOnly` and `SameSite=Lax` (and `Secure` over HTTPS); the database stores only its SHA-256 digest. A session ends at the profile's session lifetime, after the profile's idle timeout without a request, or at once when an administrator revokes it. A request that changes data from another origin is refused.
+- **Server-side sessions that end.** The session cookie is `HttpOnly` and `SameSite=Lax` (and `Secure` over HTTPS); the storage keeps only its SHA-256 digest. A session ends at the profile's session lifetime, after the profile's idle timeout without a request, or at once when an administrator revokes it. A request that changes data from another origin is refused.
 - **Service accounts.** Programs call the application with client-credentials bearer tokens, checked against the provider's keys for issuer, audience, and expiry. An administrator registers each client first; service accounts are always members.
-- **Storage.** PostgreSQL, one schema per module named after its ID with underscores, applied at start in module order. Trio's own tables live in `trio_identity`, `trio_audit`, and `trio_guard`. A schema whose SQL changed is refused: pre-alpha, there are no migrations.
+- **Storage.** An adapter the profile chooses at compile time. Trio's engines keep their records through small storage traits each adapter implements, never in an adapter's own language. The embedded adapter, on [redb](https://docs.rs/redb), keeps every record in one file the application opens itself, with Trio's tables named `trio_identity.*`, `trio_audit.*`, and `trio_guard.*`; one write runs at a time, and the next waits at most the profile's `write_wait_timeout`. Modules change records only through the adapter's table API, which refuses Trio's table names, so only Trio changes Trio's records and the audit trail is only ever appended to; the raw redb handle is offered for reads alone. A module is code linked into the application, not a sandbox, so this keeps mistakes out, not a hostile module. Some reads, such as a filtered read of the audit trail, scan every record, which suits trying an application out more than a large installation. The PostgreSQL adapter keeps Trio's tables in the schemas `trio_identity`, `trio_audit`, and `trio_guard`, where triggers keep the audit trail append-only, and one schema per module named after its ID with underscores, applied at start in module order; a schema whose SQL changed is refused. Pre-alpha, there are no migrations: a record Trio cannot read is reported, never converted.
 - **Audit trail.** Append-only events: who, when, from which client address, the action, the target, the outcome (`changed` or `refused`), and a JSON detail. Changes are recorded in the same transaction as the change itself; refused changes are recorded by a layer, which never changes the response. Administrators read it through the API. No setting turns it off.
-- **Bounded requests and connections.** A handler reads at most the profile's largest request body; a larger one answers 413. A request waits for a database connection at most the profile's acquire timeout.
+- **Bounded requests and connections.** A handler reads at most the profile's largest request body; a larger one answers 413. With PostgreSQL, a request waits for a database connection at most the profile's acquire timeout.
 
 ### What is off unless the profile turns it on
 
-- **Request limits.** A token bucket per client: the signed-in person, or the client address for anonymous requests (an IPv6 address counts as its network of the profile's prefix length). Forged credentials are throttled per client address before they reach the database, while credentials that authenticated recently still pass. Floods get 429 with `Retry-After`; requests past the timeout get 408. Administrators change the limits live, within the profile's bounds. `/health/live` is never limited and never reads a credential. Off, there are no rate limits, no request timeout, no refusal wait, and no limit endpoints.
+- **Request limits.** A token bucket per client: the signed-in person, or the client address for anonymous requests (an IPv6 address counts as its network of the profile's prefix length). Forged credentials are throttled per client address before they reach the storage, while credentials that authenticated recently still pass. Floods get 429 with `Retry-After`; requests past the timeout get 408. Administrators change the limits live, within the profile's bounds. `/health/live` is never limited and never reads a credential. Off, there are no rate limits, no request timeout, no refusal wait, and no limit endpoints.
 - **Switches and lockdown.** An administrator switches a module off by its ID, with a reason: its API answers members 403 with that reason. Lockdown does the same for every module. Administrators always pass, and Trio's own routes (sign-in, session, health, catalog, switches) are never switched off. Off, no module can be switched off and there are no switch endpoints.
 
-Limits and switches are stored in `trio_guard` and reread by every process at each one's refresh interval. A stored row that falls outside the profile's bounds, or is otherwise unusable, is ignored with a warning, and the last valid settings stay in force. A stored switch or lockdown reason longer than the profile allows stays in force, cut to the longest allowed.
+Limits and switches are stored in Trio's guard tables and reread by every process at each one's refresh interval. A stored row that falls outside the profile's bounds, or is otherwise unusable, is ignored with a warning, and the last valid settings stay in force. A stored switch or lockdown reason longer than the profile allows stays in force, cut to the longest allowed.
 
 Each request meets the layers in a fixed order: request limits, authentication, limits for the signed-in actor, switches, then the audit layer next to the handlers.
 
@@ -117,6 +120,7 @@ A profile implements [`trio::Profile`](crates/trio/src/lib.rs). Every method is 
 | `name` | The application's name, shown in the banner, the help, and the log |
 | `env_prefix` | The prefix of its environment variables: an uppercase ASCII letter, then uppercase ASCII letters, digits, and underscores |
 | `assemble` | Its application: modules, and a fallback or its own components if it brings any. Runs on the started service, with the store, the sign-in configuration, and the bound address in a `trio::Assembly` |
+| `storage` | Where the records are kept: `Storage::Embedded` with an `EmbeddedPolicy`, with the `embedded` feature, or `Storage::Postgres` with a `PoolPolicy`, with the `postgres` feature |
 | `hardened_core` | Where the hardened core comes from: `HardenedCore::Engines` with an `AuditPolicy`, a `SessionPolicy`, and a `GuardPolicy`, or `HardenedCore::Components` |
 | `service_policy` | A `ServicePolicy` |
 
@@ -138,7 +142,7 @@ With `HardenedCore::Engines`, Trio builds sign-in, the audit trail, and the guar
 | `max_return_to_chars` | The longest page, in characters, sign-in may be asked to return to afterwards. At least one |
 | `service_account_use_precision` | How precisely a service account's last use is kept: a request writes it again only once this has passed. Zero writes it at every request |
 
-The lengths in whole seconds, and the precision of a service account's last use, are at most 210,866,803,200 seconds, the time between the earliest time PostgreSQL holds and 1970, so the database can always compare times with them.
+The lengths in whole seconds, and the precision of a service account's last use, are at most 210,866,803,200 seconds, the time between the earliest time PostgreSQL holds and 1970, so every storage adapter can compare times with them.
 
 ### `AuditPolicy`: always on, every value required
 
@@ -156,7 +160,7 @@ The lengths in whole seconds, and the precision of a service account's last use,
 | `limits` | `Some(LimitPolicy)` turns request limits on; `None` leaves them off |
 | `switches` | `Some(SwitchPolicy)` turns module switches and lockdown on; `None` leaves them off |
 
-`LimitPolicy`, when limits are on. The initial values are what a new database starts with; administrators change them live within the bounds.
+`LimitPolicy`, when limits are on. The initial values are what new storage starts with; administrators change them live within the bounds.
 
 | Field | Meaning |
 |---|---|
@@ -188,14 +192,25 @@ The lengths in whole seconds, and the precision of a service account's last use,
 | Field | Meaning |
 |---|---|
 | `max_request_body_bytes` | The largest request body a handler reads, in bytes; a larger one answers 413. At least one |
-| `database.acquire_timeout` | How long a request may wait for a database connection, opening one included. Above zero |
-| `database.connection_idle_timeout` | How long an unused connection stays open: `Some` above zero, or `None` to keep it open |
-| `database.connection_max_lifetime` | How long a connection is used before it is replaced: `Some` above zero, or `None` to keep it while it works |
-| `listen` | Which addresses the service may listen on: `Listen::Loopback` refuses a `PREFIX_BIND_ADDR` that is not a loopback address before listening or touching the database; `Listen::AnyAddress` listens wherever it says |
+| `listen` | Which addresses the service may listen on: `Listen::Loopback` refuses a `PREFIX_BIND_ADDR` that is not a loopback address before listening or opening the storage; `Listen::AnyAddress` listens wherever it says |
+
+### `EmbeddedPolicy`: with `Storage::Embedded`, every value required
+
+| Field | Meaning |
+|---|---|
+| `write_wait_timeout` | How long a write may wait for the write before it to end before it fails, so one slow write cannot hold up every request that writes. Above zero |
+
+### `PoolPolicy`: with `Storage::Postgres`, every value required
+
+| Field | Meaning |
+|---|---|
+| `acquire_timeout` | How long a request may wait for a database connection, opening one included. Above zero |
+| `connection_idle_timeout` | How long an unused connection stays open: `Some` above zero, or `None` to keep it open |
+| `connection_max_lifetime` | How long a connection is used before it is replaced: `Some` above zero, or `None` to keep it while it works |
 
 ## Configuration
 
-Where and how the application runs is read from environment variables named after the profile's prefix: with the prefix `ACME`, `PREFIX_DATABASE_URL` below is `ACME_DATABASE_URL`.
+Where and how the application runs is read from environment variables named after the profile's prefix: with the prefix `ACME`, `PREFIX_BIND_ADDR` below is `ACME_BIND_ADDR`. The help lists only the variables the profile's choices read.
 
 | Variable | Meaning | Without it |
 |---|---|---|
@@ -204,8 +219,9 @@ Where and how the application runs is read from environment variables named afte
 | `PREFIX_OIDC_CLIENT_SECRET` | The application's client secret at the provider | refuses to start |
 | `PREFIX_ADMIN_GROUP` | The provider group whose members are administrators, as the provider writes it in the `groups` claim | refuses to start |
 | `PREFIX_PUBLIC_URL` | The address people open the application at; sign-in returns there | refuses to start |
-| `PREFIX_DATABASE_URL` | The PostgreSQL database | refuses to start |
-| `PREFIX_DATABASE_MAX_CONNECTIONS` | The most database connections the application opens, at least 1 | refuses to start |
+| `PREFIX_DATABASE_FILE` | With `Storage::Embedded`: the file the records are kept in, created when it does not exist | refuses to start |
+| `PREFIX_DATABASE_URL` | With `Storage::Postgres`: the PostgreSQL database | refuses to start |
+| `PREFIX_DATABASE_MAX_CONNECTIONS` | With `Storage::Postgres`: the most database connections the application opens, at least 1 | refuses to start |
 | `PREFIX_BIND_ADDR` | The socket address to listen on; a loopback one with `Listen::Loopback` | refuses to start |
 | `PREFIX_TRUSTED_PROXIES` | Reverse proxies whose `X-Forwarded-For` header is believed: comma-separated addresses or CIDR networks | no proxy is believed |
 | `PREFIX_LOG` | A tracing filter for the log on stderr, such as `info` | refuses to start |
@@ -257,15 +273,15 @@ The toolchain is pinned in `rust-toolchain.toml`.
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-targets --all-features
-cargo test --locked --workspace --doc
+cargo test --locked --workspace --doc --all-features
 python3 tools/license_check.py
 python3 tools/cla_check.py origin/main HEAD
 tools/check_template.sh
 ```
 
-Tests that need PostgreSQL read `TRIO_TEST_DATABASE_URL`, such as `postgres://trio:trio@127.0.0.1:5432/postgres`, and fail without it. Each test creates a fresh database and drops it afterwards, and signs people in against an in-process OpenID Connect provider, so no Keycloak is needed. The tests use made-up policy values, defined only in test code, behind `cfg(test)` or the engines' `testing` feature; they are not a recommendation, and no profile assembled from them ships.
+Most tests keep their records in an in-memory database of the embedded adapter. The PostgreSQL adapter's own tests, and the one end-to-end test on it, read `TRIO_TEST_DATABASE_URL`, such as `postgres://trio:trio@127.0.0.1:5432/postgres`, and fail without it; each creates a fresh database and drops it afterwards. Tests sign people in against an in-process OpenID Connect provider, so no Keycloak is needed. The tests use made-up policy values, defined only in test code, behind `cfg(test)` or the engines' `testing` feature; they are not a recommendation, and no profile assembled from them ships.
 
-`tools/check_template.sh` checks that the template profile's lockfile matches the workspace's, that the template stops the build at every blank, and that copies with every blank filled build and hold together, both with request limits and switches on and with them off. After changing `Cargo.lock`, refresh the template's with `tools/check_template.sh --update-lock`.
+`tools/check_template.sh` checks that the template profile's lockfile matches the workspace's, that the template stops the build at every blank, and that two copies with every blank filled build and hold together: one on PostgreSQL with request limits and switches on, and one on the embedded adapter with them off. After changing `Cargo.lock`, refresh the template's with `tools/check_template.sh --update-lock`.
 
 ## Contributing
 

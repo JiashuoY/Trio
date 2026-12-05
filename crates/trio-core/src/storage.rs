@@ -1,42 +1,107 @@
-//! PostgreSQL storage: one connection pool, and one PostgreSQL schema per component
-//! and module.
+//! Storage: where Trio and the modules keep their records.
 //!
-//! Each schema is created from the SQL its owner brings, once, and marked with the MD5
-//! digest of that SQL. Trio is pre-alpha and has no migrations: SQL is edited in place,
-//! and a database whose schema came from different SQL is refused.
+//! Storage is an adapter the application's profile chooses at compile time, such as an
+//! embedded database in the application's own file or a PostgreSQL server. Trio's
+//! engines keep their records through small storage traits each adapter implements, and
+//! never through an adapter's own language; modules use their adapter's native access,
+//! which the adapter's own crate offers.
+//!
+//! This module holds what every adapter shares: the [`Store`] handle every request
+//! carries, the [`Adapter`] it wraps, the [`Transaction`] a change and its audit record
+//! share, and the [`StorageError`] adapters report.
 
-use std::{fmt, time::Duration};
+use std::{any::Any, fmt, future::Future, pin::Pin, sync::Arc};
 
 use axum::{extract::FromRequestParts, http::request::Parts};
-use sqlx::{
-    AssertSqlSafe, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 
-/// The namespace of Trio's advisory locks, so they cannot collide with other users of
-/// the same database. The value spells "TRIO" in ASCII.
-pub const LOCK_NAMESPACE: i32 = 0x5452_494f;
+/// A future a storage operation returns.
+pub type StorageFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StorageError>> + Send + 'a>>;
 
-/// The PostgreSQL connection pool every component and module shares.
+/// A storage adapter: one kind of storage Trio's engines and the modules keep their
+/// records in.
+///
+/// An adapter's crate implements this trait and the storage traits of Trio's engines, and
+/// offers modules its native access, such as a connection pool or a table API.
+pub trait Adapter: Any + Send + Sync {
+    /// The adapter's name, for messages, such as `PostgreSQL`.
+    fn name(&self) -> &'static str;
+
+    /// Prepares the schemas components and modules bring, in the given order. An adapter
+    /// that keeps no schemas refuses any with [`StorageError::Unsupported`].
+    fn apply<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()>;
+
+    /// Begins a transaction: changes made in it, and the audit records made with them,
+    /// are kept together when it commits, and discarded together when it is dropped.
+    fn begin(&self) -> StorageFuture<'_, Box<dyn Transaction>>;
+}
+
+/// A transaction of a storage adapter, which the engines' storage traits and the audit
+/// trail take so that a change and its record are kept or discarded together.
+///
+/// Dropping a transaction without committing it discards its changes. An adapter's crate
+/// offers its own transaction type with native access; it is this trait's
+/// implementation, so a module passes it where a `&mut dyn Transaction` is asked for.
+pub trait Transaction: Any + Send {
+    /// Commits the changes.
+    fn commit(self: Box<Self>) -> StorageFuture<'static, ()>;
+}
+
+/// The adapter's own transaction behind `transaction`, or
+/// [`StorageError::ForeignTransaction`] when another adapter began it. Adapters use this
+/// to reach their native transaction in their implementations of the storage traits.
+pub fn downcast<T: Transaction>(transaction: &mut dyn Transaction) -> Result<&mut T, StorageError> {
+    let any: &mut dyn Any = transaction;
+    any.downcast_mut::<T>()
+        .ok_or(StorageError::ForeignTransaction)
+}
+
+/// The storage every component and module shares: the adapter the profile chose.
 ///
 /// Under [`App::start`](crate::App::start) every request carries the store, so a
-/// module's handlers take it as an extractor and reach their own schema, and open the
-/// transaction an audit record goes into:
-///
-/// ```no_run
-/// use trio_core::{ApiError, Store};
-///
-/// async fn count(store: Store) -> Result<String, ApiError> {
-///     let count: i64 = trio_core::sqlx::query_scalar("SELECT count(*) FROM greetings.greetings")
-///         .fetch_one(store.pool())
-///         .await
-///         .map_err(|error| ApiError::storage(&error))?;
-///     Ok(count.to_string())
-/// }
-/// ```
-#[derive(Clone, Debug)]
+/// handler takes it as an extractor; the adapter's crate offers an extractor of its own
+/// with native access.
+#[derive(Clone)]
 pub struct Store {
-    pool: PgPool,
+    adapter: Arc<dyn Adapter>,
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Store")
+            .field("adapter", &self.adapter.name())
+            .finish()
+    }
+}
+
+impl Store {
+    /// A store kept by `adapter`.
+    pub fn new(adapter: impl Adapter) -> Store {
+        Store {
+            adapter: Arc::new(adapter),
+        }
+    }
+
+    /// The adapter's name, such as `PostgreSQL`.
+    pub fn name(&self) -> &'static str {
+        self.adapter.name()
+    }
+
+    /// The adapter, when it is an `A`.
+    pub fn adapter<A: Adapter>(&self) -> Option<&A> {
+        let any: &dyn Any = &*self.adapter;
+        any.downcast_ref::<A>()
+    }
+
+    /// Prepares these schemas, in order; see [`Adapter::apply`].
+    pub async fn apply(&self, schemas: &[Schema]) -> Result<(), StorageError> {
+        self.adapter.apply(schemas).await
+    }
+
+    /// Begins a transaction; see [`Adapter::begin`].
+    pub async fn begin(&self) -> Result<Box<dyn Transaction>, StorageError> {
+        self.adapter.begin().await
+    }
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Store {
@@ -52,67 +117,10 @@ impl<S: Send + Sync> FromRequestParts<S> for Store {
     }
 }
 
-/// How the pool keeps its database connections. Trio holds no values of its own: the
-/// application chooses each, and the pool library's own defaults never apply.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PoolPolicy {
-    /// How long a request may wait for a connection, opening one included, before it
-    /// fails. Above zero.
-    pub acquire_timeout: Duration,
-    /// How long a connection may stay unused before it is closed; `None` keeps unused
-    /// connections open. Above zero when set.
-    pub connection_idle_timeout: Option<Duration>,
-    /// How long a connection is used before it is closed and replaced; `None` keeps it
-    /// for as long as it works. Above zero when set.
-    pub connection_max_lifetime: Option<Duration>,
-}
-
-impl PoolPolicy {
-    /// Checks that the values hold together: no duration is zero.
-    pub fn validate(&self) -> Result<(), String> {
-        let mut problems = Vec::new();
-        if self.acquire_timeout.is_zero() {
-            problems.push("acquire_timeout must be above zero");
-        }
-        if self
-            .connection_idle_timeout
-            .is_some_and(|idle| idle.is_zero())
-        {
-            problems.push("connection_idle_timeout must be above zero when set");
-        }
-        if self
-            .connection_max_lifetime
-            .is_some_and(|lifetime| lifetime.is_zero())
-        {
-            problems.push("connection_max_lifetime must be above zero when set");
-        }
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "the pool policy does not hold together: {}",
-                problems.join("; ")
-            ))
-        }
-    }
-
-    /// Made-up values for Trio's own tests. They are not a recommendation: an
-    /// application chooses its own.
-    #[cfg(any(test, feature = "testing"))]
-    #[doc(hidden)]
-    pub fn for_tests() -> PoolPolicy {
-        PoolPolicy {
-            acquire_timeout: Duration::from_secs(23),
-            connection_idle_timeout: Some(Duration::from_secs(97)),
-            connection_max_lifetime: None,
-        }
-    }
-}
-
-/// A PostgreSQL schema to create from SQL.
+/// A SQL schema to create, for an adapter that keeps SQL schemas.
 ///
-/// The SQL must not create its own schema: Trio creates it and runs the SQL with the
-/// schema first on the search path. It may qualify names, and may reference schemas
+/// The SQL must not create its own schema: the adapter creates it and runs the SQL with
+/// the schema first on the search path. It may qualify names, and may reference schemas
 /// applied before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Schema {
@@ -123,11 +131,11 @@ pub struct Schema {
     pub sql: &'static str,
 }
 
-/// Why storage could not be opened or prepared.
+/// Why storage could not be opened, prepared, read, or changed.
 #[derive(Debug)]
 pub enum StorageError {
-    /// PostgreSQL could not be reached.
-    Connect(sqlx::Error),
+    /// The storage could not be reached, or failed.
+    Failed(Box<dyn std::error::Error + Send + Sync>),
     /// A schema name Trio does not accept.
     InvalidName(String),
     /// The schema exists but was created from different SQL.
@@ -139,15 +147,30 @@ pub enum StorageError {
     Apply {
         /// The schema's name.
         schema: String,
-        /// What PostgreSQL said.
-        error: sqlx::Error,
+        /// What the storage said.
+        error: Box<dyn std::error::Error + Send + Sync>,
     },
+    /// A record the storage refuses to keep, such as an audit event over the policy's
+    /// caps.
+    Invalid(String),
+    /// Something the adapter does not keep, such as a SQL schema in an adapter without
+    /// SQL.
+    Unsupported(String),
+    /// A transaction another adapter began.
+    ForeignTransaction,
+}
+
+impl StorageError {
+    /// A failure of the storage, with the error it reported.
+    pub fn failed(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StorageError {
+        StorageError::Failed(error.into())
+    }
 }
 
 impl fmt::Display for StorageError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Connect(error) => write!(formatter, "could not connect to PostgreSQL: {error}"),
+            Self::Failed(error) => write!(formatter, "storage failed: {error}"),
             Self::InvalidName(name) => write!(
                 formatter,
                 "{name:?} is not a valid schema name; use a lowercase letter followed by up to \
@@ -155,14 +178,15 @@ impl fmt::Display for StorageError {
             ),
             Self::Mismatch { schema } => write!(
                 formatter,
-                "PostgreSQL schema {schema} was created from different SQL; Trio is pre-alpha \
-                 and has no migrations, so drop the schema (or the database) and start again"
+                "schema {schema} was created from different SQL; Trio is pre-alpha and has no \
+                 migrations, so drop the schema (or the database) and start again"
             ),
             Self::Apply { schema, error } => {
-                write!(
-                    formatter,
-                    "could not create PostgreSQL schema {schema}: {error}"
-                )
+                write!(formatter, "could not create schema {schema}: {error}")
+            }
+            Self::Invalid(message) | Self::Unsupported(message) => formatter.write_str(message),
+            Self::ForeignTransaction => {
+                formatter.write_str("the transaction was begun by another storage adapter")
             }
         }
     }
@@ -171,8 +195,8 @@ impl fmt::Display for StorageError {
 impl std::error::Error for StorageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Connect(error) | Self::Apply { error, .. } => Some(error),
-            Self::InvalidName(_) | Self::Mismatch { .. } => None,
+            Self::Failed(error) | Self::Apply { error, .. } => Some(&**error),
+            _ => None,
         }
     }
 }
@@ -185,117 +209,43 @@ pub fn valid_schema_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-impl Store {
-    /// Connects a pool of at most `max_connections`, kept as `policy` says. Connections
-    /// are opened as they are needed. A superuser role is accepted with a warning, since
-    /// it can bypass the triggers that keep the audit trail append-only.
-    pub async fn connect(
-        options: PgConnectOptions,
-        max_connections: u32,
-        policy: &PoolPolicy,
-    ) -> Result<Store, StorageError> {
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .min_connections(0)
-            .acquire_timeout(policy.acquire_timeout)
-            .idle_timeout(policy.connection_idle_timeout)
-            .max_lifetime(policy.connection_max_lifetime)
-            .connect_with(options)
-            .await
-            .map_err(StorageError::Connect)?;
-        let superuser: bool =
-            sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
-                .fetch_one(&pool)
-                .await
-                .map_err(StorageError::Connect)?;
-        if superuser {
-            tracing::warn!(
-                "the database role is a superuser, which can bypass the append-only audit \
-                 trail; connect as an ordinary role"
-            );
-        }
-        Ok(Self { pool })
-    }
+/// The text Trio answers times with: UTC with milliseconds, such as
+/// `2026-12-05T10:00:00.000Z`, from milliseconds since 1970. Adapters that keep times
+/// as numbers write them with it.
+pub fn utc_text(milliseconds: i64) -> String {
+    let days = milliseconds.div_euclid(86_400_000);
+    let in_day = milliseconds.rem_euclid(86_400_000);
+    let (year, month, day) = civil_date(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        in_day / 3_600_000,
+        in_day / 60_000 % 60,
+        in_day / 1_000 % 60,
+        in_day % 1_000
+    )
+}
 
-    /// A store around an existing pool.
-    pub fn from_pool(pool: PgPool) -> Store {
-        Self { pool }
-    }
-
-    /// The connection pool.
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
-    /// Creates each schema that does not exist yet, in the given order, in one
-    /// transaction. A schema that exists must have been created from the same SQL.
-    /// Concurrent calls wait for each other on an advisory lock.
-    pub async fn apply(&self, schemas: &[Schema]) -> Result<(), StorageError> {
-        let failed = |schema: &str| {
-            let schema = schema.to_owned();
-            move |error| StorageError::Apply { schema, error }
-        };
-        let mut transaction = self.pool.begin().await.map_err(StorageError::Connect)?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1, 0)")
-            .bind(LOCK_NAMESPACE)
-            .execute(&mut *transaction)
-            .await
-            .map_err(StorageError::Connect)?;
-        for schema in schemas {
-            if !valid_schema_name(&schema.name) {
-                return Err(StorageError::InvalidName(schema.name.clone()));
-            }
-            let name = schema.name.as_str();
-            let mark = format!(
-                "trio-schema md5:{}",
-                sqlx::query_scalar::<_, String>("SELECT md5($1)")
-                    .bind(schema.sql)
-                    .fetch_one(&mut *transaction)
-                    .await
-                    .map_err(failed(name))?
-            );
-            let existing: Option<Option<String>> = sqlx::query_scalar(
-                "SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = $1",
-            )
-            .bind(name)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(failed(name))?;
-            match existing {
-                Some(found) if found.as_deref() == Some(mark.as_str()) => continue,
-                Some(_) => {
-                    return Err(StorageError::Mismatch {
-                        schema: name.to_owned(),
-                    });
-                }
-                None => {}
-            }
-            // The name was validated above, so it is safe to splice into SQL.
-            for statement in [
-                format!("CREATE SCHEMA {name}"),
-                format!("SET LOCAL search_path TO {name}, pg_catalog"),
-            ] {
-                sqlx::query(AssertSqlSafe(statement))
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(failed(name))?;
-            }
-            sqlx::raw_sql(schema.sql)
-                .execute(&mut *transaction)
-                .await
-                .map_err(failed(name))?;
-            for statement in [
-                format!("COMMENT ON SCHEMA {name} IS '{mark}'"),
-                "SET LOCAL search_path TO DEFAULT".to_owned(),
-            ] {
-                sqlx::query(AssertSqlSafe(statement))
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(failed(name))?;
-            }
-        }
-        transaction.commit().await.map_err(StorageError::Connect)
-    }
+/// The proleptic Gregorian date `days` after 1970-01-01. The Gregorian calendar repeats
+/// every 400 years, 146,097 days, so the date is counted in 400-year eras starting on
+/// 1 March, which puts the leap day at the end of each year.
+fn civil_date(days: i64) -> (i64, i64, i64) {
+    // 719,468 days lie between 0000-03-01 and 1970-01-01.
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    // Months from March, each 30 or 31 days, by the 153-day pattern of five months.
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = if month_from_march < 10 {
+        month_from_march + 3
+    } else {
+        month_from_march - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
 }
 
 #[cfg(test)]
@@ -311,141 +261,46 @@ mod tests {
             assert!(!valid_schema_name(bad), "{bad}");
         }
     }
-}
-
-#[cfg(all(test, feature = "testing"))]
-mod database_tests {
-    use super::*;
-    use crate::testing::TestDatabase;
 
     #[test]
-    fn a_pool_policy_must_hold_together() {
-        let good = PoolPolicy::for_tests();
-        assert_eq!(good.validate(), Ok(()));
-        let off = PoolPolicy {
-            connection_idle_timeout: None,
-            connection_max_lifetime: None,
-            ..good.clone()
-        };
-        assert_eq!(off.validate(), Ok(()));
-        for broken in [
-            PoolPolicy {
-                acquire_timeout: Duration::ZERO,
-                ..good.clone()
-            },
-            PoolPolicy {
-                connection_idle_timeout: Some(Duration::ZERO),
-                ..good.clone()
-            },
-            PoolPolicy {
-                connection_max_lifetime: Some(Duration::ZERO),
-                ..good.clone()
-            },
-        ] {
-            assert!(broken.validate().is_err(), "{broken:?}");
+    fn times_are_written_in_utc_with_milliseconds() {
+        assert_eq!(utc_text(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc_text(951_782_400_000), "2000-02-29T00:00:00.000Z");
+        assert_eq!(utc_text(951_868_799_999), "2000-02-29T23:59:59.999Z");
+        assert_eq!(utc_text(1_798_243_200_123), "2026-12-26T00:00:00.123Z");
+        assert_eq!(utc_text(-1), "1969-12-31T23:59:59.999Z");
+        assert_eq!(utc_text(4_107_542_400_000), "2100-03-01T00:00:00.000Z");
+        // Every day of four centuries counts up by one, across month and year ends.
+        let mut previous = civil_date(-1);
+        for days in 0..146_097 {
+            let date = civil_date(days);
+            let next_day = date.2 == previous.2 + 1 && date.1 == previous.1;
+            let next_month = date.2 == 1 && (date.1 == previous.1 + 1 || date.1 == 1);
+            assert!(next_day || next_month, "{previous:?} then {date:?}");
+            previous = date;
         }
+        assert_eq!(previous, (2369, 12, 31));
     }
 
-    fn schema(name: &str, sql: &'static str) -> Schema {
-        Schema {
-            name: name.to_owned(),
-            sql,
+    #[test]
+    fn a_transaction_of_another_adapter_is_refused() {
+        struct Mine;
+        struct Theirs;
+        impl Transaction for Mine {
+            fn commit(self: Box<Self>) -> StorageFuture<'static, ()> {
+                Box::pin(async { Ok(()) })
+            }
         }
-    }
-
-    #[tokio::test]
-    async fn applies_schemas_once_in_order() {
-        let database = TestDatabase::new().await;
-        let store = database.store().await;
-        let schemas = [
-            schema("first", "CREATE TABLE things (id integer PRIMARY KEY);"),
-            schema(
-                "second",
-                "CREATE TABLE uses (id integer REFERENCES first.things);
-                 INSERT INTO first.things VALUES (1); INSERT INTO uses VALUES (1);",
-            ),
-        ];
-        store.apply(&schemas).await.unwrap();
-        // A restarted process applies the same SQL again without effect.
-        let again = database.store().await;
-        again.apply(&schemas).await.unwrap();
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM second.uses")
-            .fetch_one(again.pool())
-            .await
-            .unwrap();
-        assert_eq!(count, 1);
-        // The search path is back to the default afterwards.
-        let path: String = sqlx::query_scalar("SHOW search_path")
-            .fetch_one(again.pool())
-            .await
-            .unwrap();
-        assert!(!path.contains("second"), "{path}");
-
-        // Order matters: a schema cannot reference one applied after it.
-        let other = TestDatabase::new().await;
-        let error = other
-            .store()
-            .await
-            .apply(&[schemas[1].clone(), schemas[0].clone()])
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&error, StorageError::Apply { schema, .. } if schema == "second"),
-            "{error}"
-        );
-        // The failed transaction left nothing behind.
-        let left: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_namespace WHERE nspname IN ('first', 'second')",
-        )
-        .fetch_one(other.store().await.pool())
-        .await
-        .unwrap();
-        assert_eq!(left, 0);
-    }
-
-    #[tokio::test]
-    async fn refuses_changed_sql_and_invalid_names() {
-        let database = TestDatabase::new().await;
-        let store = database.store().await;
-        store
-            .apply(&[schema("first", "CREATE TABLE things (id integer);")])
-            .await
-            .unwrap();
-        let error = store
-            .apply(&[schema("first", "CREATE TABLE things (id bigint);")])
-            .await
-            .unwrap_err();
-        assert!(matches!(&error, StorageError::Mismatch { schema } if schema == "first"));
-        assert!(error.to_string().contains("no migrations"), "{error}");
-
-        // A schema made by hand, without Trio's mark, is refused too.
-        sqlx::query("CREATE SCHEMA by_hand")
-            .execute(store.pool())
-            .await
-            .unwrap();
+        impl Transaction for Theirs {
+            fn commit(self: Box<Self>) -> StorageFuture<'static, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let mut mine: Box<dyn Transaction> = Box::new(Mine);
+        assert!(downcast::<Mine>(&mut *mine).is_ok());
         assert!(matches!(
-            store.apply(&[schema("by_hand", "SELECT 1;")]).await,
-            Err(StorageError::Mismatch { .. })
+            downcast::<Theirs>(&mut *mine),
+            Err(StorageError::ForeignTransaction)
         ));
-
-        for name in ["Bad", "x; DROP SCHEMA first", ""] {
-            assert!(matches!(
-                store.apply(&[schema(name, "SELECT 1;")]).await,
-                Err(StorageError::InvalidName(found)) if found == name
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn concurrent_starts_both_succeed() {
-        let database = TestDatabase::new().await;
-        let schemas = [
-            schema("first", "CREATE TABLE things (id integer);"),
-            schema("second", "CREATE TABLE more (id integer);"),
-        ];
-        let (one, two) = (database.store().await, database.store().await);
-        let (left, right) = tokio::join!(one.apply(&schemas), two.apply(&schemas));
-        left.unwrap();
-        right.unwrap();
     }
 }

@@ -1,6 +1,7 @@
 //! The whole hardened core end to end: `trio::hardened` composing identity, audit, and
-//! guard around a sample module, against a fresh PostgreSQL database and an in-process
-//! OpenID Connect provider, or keeping the components an application brings itself.
+//! guard around a sample module, on the embedded adapter (and once on a fresh PostgreSQL
+//! database) and an in-process OpenID Connect provider, or keeping the components an
+//! application brings itself.
 //! Other tests run the command a profile's `main` hands over to, with a made-up
 //! environment.
 
@@ -19,17 +20,19 @@ use axum::{
 use serde_json::{Value, json};
 use trio::{
     AssembleFuture, Assembly, Config, HardenedCore, Listen, OidcConfig, PoolPolicy, Profile,
-    ServicePolicy,
+    ServicePolicy, Storage, StorageConfig,
 };
 use trio_audit::{Audit, AuditPolicy, Change};
 use trio_core::{
     Actor, ApiError, App, Catalog, ClientAddress, Component, MAX_MODULE_ID_CHARS, Module, Stage,
-    StartError, Status, StorageError, Store, is_public,
-    testing::{Call, Reply, TestDatabase, member},
+    StartError, Status, StorageError, is_public,
+    testing::{Call, Reply, member},
 };
+use trio_embedded::{Embedded, EmbeddedPolicy};
 use trio_guard::GuardPolicy;
 use trio_identity::SessionPolicy;
 use trio_identity::testing::{Account, FakeProvider, PUBLIC_URL, account};
+use trio_postgres::{Postgres, testing::TestDatabase};
 
 /// A profile for these tests alone, with every protection on and made-up values from
 /// each engine's test policy. The values are not a recommendation; an application
@@ -50,6 +53,10 @@ impl Profile for TestProfile {
         Box::pin(async { Ok(App::new()) })
     }
 
+    fn storage(&self) -> Storage {
+        Storage::Embedded(EmbeddedPolicy::for_tests())
+    }
+
     fn hardened_core(&self) -> HardenedCore {
         HardenedCore::Engines {
             audit: AuditPolicy::for_tests(),
@@ -61,7 +68,6 @@ impl Profile for TestProfile {
     fn service_policy(&self) -> ServicePolicy {
         ServicePolicy {
             max_request_body_bytes: 3_210,
-            database: PoolPolicy::for_tests(),
             listen: Listen::AnyAddress,
         }
     }
@@ -76,50 +82,55 @@ const GREETINGS: Module = Module {
     api_prefix: Some("/api/v1/greetings"),
 };
 
+const GREETINGS_TABLE: &str = "greetings.greetings";
+
 const GREETINGS_SQL: &str = "CREATE TABLE greetings (text text NOT NULL);";
 
-// The module reaches its schema the way every module does under `serve`: through
-// the `Store` extractor the hardened core attaches to each request, with no store of its
-// own.
-async fn list(store: Store) -> Json<Value> {
-    let texts: Vec<String> = sqlx::query_scalar("SELECT text FROM greetings.greetings")
-        .fetch_all(store.pool())
-        .await
-        .unwrap();
-    Json(json!({"greetings": texts}))
+/// The change a greeting records.
+fn greeting() -> Change<'static> {
+    Change {
+        action: "greetings.send",
+        target: Some("hello"),
+        detail: json!({}),
+    }
+}
+
+// The module reaches its records the way every module does under `serve`: through its
+// adapter's extractor, from the store the hardened core attaches to each request, with
+// no store of its own.
+async fn list(embedded: Embedded) -> Result<Json<Value>, ApiError> {
+    let read = embedded.read().map_err(ApiError::storage)?;
+    let texts: Vec<(String, String)> = read
+        .entries(GREETINGS_TABLE, "")
+        .map_err(ApiError::storage)?;
+    let texts: Vec<String> = texts.into_iter().map(|(_, text)| text).collect();
+    Ok(Json(json!({"greetings": texts})))
 }
 
 /// Stores a greeting and its audit record in one transaction; `?fail` rolls both back.
 async fn send(
-    store: Store,
+    embedded: Embedded,
     audit: Audit,
     actor: Actor,
     ClientAddress(address): ClientAddress,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<StatusCode, ApiError> {
-    let storage = |error: sqlx::Error| ApiError::storage(&error);
-    let mut transaction = store.pool().begin().await.map_err(storage)?;
-    sqlx::query("INSERT INTO greetings.greetings (text) VALUES ('hello')")
-        .execute(&mut *transaction)
-        .await
-        .map_err(storage)?;
+    let mut transaction = embedded.write().await.map_err(ApiError::storage)?;
+    let sent = transaction
+        .entries::<String>(GREETINGS_TABLE, "")
+        .map_err(ApiError::storage)?
+        .len();
+    transaction
+        .put(GREETINGS_TABLE, &format!("{sent:06}"), &"hello")
+        .map_err(ApiError::storage)?;
     audit
-        .record(
-            &mut transaction,
-            &actor,
-            address,
-            Change {
-                action: "greetings.send",
-                target: Some("hello"),
-                detail: json!({}),
-            },
-        )
+        .record(&mut transaction, &actor, address, greeting())
         .await
-        .map_err(storage)?;
+        .map_err(ApiError::storage)?;
     if query.contains_key("fail") {
         return Err(ApiError::conflict("greeting_refused", "Not this one."));
     }
-    transaction.commit().await.map_err(storage)?;
+    transaction.commit().await.map_err(ApiError::storage)?;
     Ok(StatusCode::CREATED)
 }
 
@@ -128,10 +139,45 @@ async fn slow() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-fn application(sql: &'static str) -> App {
+/// The greetings module on the embedded adapter.
+fn application() -> App {
     let routes = Router::new()
         .route("/", get(list).post(send))
         .route("/slow", get(slow));
+    App::new().module(GREETINGS, routes)
+}
+
+async fn list_in_postgres(postgres: Postgres) -> Result<Json<Value>, ApiError> {
+    let texts: Vec<String> =
+        trio_postgres::sqlx::query_scalar("SELECT text FROM greetings.greetings")
+            .fetch_all(postgres.pool())
+            .await
+            .map_err(ApiError::storage)?;
+    Ok(Json(json!({"greetings": texts})))
+}
+
+async fn send_in_postgres(
+    postgres: Postgres,
+    audit: Audit,
+    actor: Actor,
+    ClientAddress(address): ClientAddress,
+) -> Result<StatusCode, ApiError> {
+    let mut transaction = postgres.begin().await.map_err(ApiError::storage)?;
+    trio_postgres::sqlx::query("INSERT INTO greetings.greetings (text) VALUES ('hello')")
+        .execute(&mut *transaction)
+        .await
+        .map_err(ApiError::storage)?;
+    audit
+        .record(&mut transaction, &actor, address, greeting())
+        .await
+        .map_err(ApiError::storage)?;
+    transaction.commit().await.map_err(ApiError::storage)?;
+    Ok(StatusCode::CREATED)
+}
+
+/// The greetings module on PostgreSQL, with its schema created from `sql`.
+fn postgres_application(sql: &'static str) -> App {
+    let routes = Router::new().route("/", get(list_in_postgres).post(send_in_postgres));
     App::new()
         .module(GREETINGS, routes)
         .storage("greetings", sql)
@@ -148,18 +194,16 @@ fn ben() -> Account {
 struct Trio {
     router: Router,
     provider: FakeProvider,
-    store: Store,
-    _database: TestDatabase,
+    store: Embedded,
 }
 
 async fn trio() -> Trio {
     let provider = FakeProvider::start().await;
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     let router = trio::hardened(
         &TestProfile,
-        application(GREETINGS_SQL),
-        store.clone(),
+        application(),
+        store.store(),
         provider.config(PUBLIC_URL),
     )
     .await
@@ -168,7 +212,6 @@ async fn trio() -> Trio {
         router,
         provider,
         store,
-        _database: database,
     }
 }
 
@@ -473,18 +516,17 @@ async fn service_accounts_must_be_registered() {
 }
 
 #[tokio::test]
-async fn restarting_is_idempotent_and_changed_sql_is_refused() {
+async fn restarting_keeps_the_records_and_the_sessions() {
     let trio = trio().await;
     let ben = trio.sign_in(&ben()).await;
     trio.call(Method::POST, "/api/v1/greetings", &ben, None)
         .await;
 
-    // A restarted process on the same database keeps the records and the session.
-    let store = trio._database.store().await;
+    // A restarted process on the same storage keeps the records and the session.
     let restarted = trio::hardened(
         &TestProfile,
-        application(GREETINGS_SQL),
-        store.clone(),
+        application(),
+        trio.store.store(),
         trio.provider.config(PUBLIC_URL),
     )
     .await
@@ -495,11 +537,64 @@ async fn restarting_is_idempotent_and_changed_sql_is_refused() {
         .await;
     assert_eq!(listed.body, json!({"greetings": ["hello"]}));
 
+    // The embedded adapter keeps no SQL, so a module that brings some is refused.
+    let with_sql = trio::hardened(
+        &TestProfile,
+        application().storage("greetings", GREETINGS_SQL),
+        trio.store.store(),
+        trio.provider.config(PUBLIC_URL),
+    )
+    .await;
+    match with_sql {
+        Err(StartError::Storage(StorageError::Unsupported(message))) => {
+            assert!(message.contains("greetings"), "{message}");
+        }
+        other => panic!("expected the SQL to be refused, got {:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn on_postgresql_restarting_is_idempotent_and_changed_sql_is_refused() {
+    let provider = FakeProvider::start().await;
+    let database = TestDatabase::new().await;
+    let store = database.store().await;
+    let started = || async {
+        trio::hardened(
+            &TestProfile,
+            postgres_application(GREETINGS_SQL),
+            store.clone(),
+            provider.config(PUBLIC_URL),
+        )
+        .await
+        .unwrap()
+    };
+    let router = started().await;
+    let ben = provider.sign_in(&router, &ben()).await.unwrap();
+    let sent = Call::new(Method::POST, "/api/v1/greetings")
+        .header("cookie", &ben)
+        .send(&router)
+        .await;
+    assert_eq!(sent.status, StatusCode::CREATED, "{}", sent.body);
+
+    // A restarted process on the same database keeps the records and the session.
+    let restarted = started().await;
+    let listed = Call::get("/api/v1/greetings")
+        .header("cookie", &ben)
+        .send(&restarted)
+        .await;
+    assert_eq!(listed.body, json!({"greetings": ["hello"]}));
+    let ada = provider.sign_in(&restarted, &ada()).await.unwrap();
+    let events = Call::get("/api/v1/trio/audit/events?action=greetings.send")
+        .header("cookie", &ada)
+        .send(&restarted)
+        .await;
+    assert_eq!(events.body.as_array().unwrap().len(), 1, "{}", events.body);
+
     let changed = trio::hardened(
         &TestProfile,
-        application("CREATE TABLE greetings (body text NOT NULL);"),
+        postgres_application("CREATE TABLE greetings (body text NOT NULL);"),
         store.clone(),
-        trio.provider.config(PUBLIC_URL),
+        provider.config(PUBLIC_URL),
     )
     .await;
     match changed {
@@ -544,9 +639,9 @@ async fn a_module_writes_its_schema_and_the_audit_trail_in_one_transaction() {
 async fn the_liveness_check_reads_no_credential() {
     let trio = trio().await;
     trio.limits(&trio.sign_in(&ada()).await, 4, 60).await;
-    // Without the database, any credential check would fail; the liveness check does
+    // Without the storage, any credential check would fail; the liveness check does
     // not make one, however many forged cookies or stray headers it is sent.
-    trio.store.pool().close().await;
+    trio.store.break_storage();
     for _ in 0..100 {
         let live = Call::get("/health/live")
             .header("cookie", "trio_session=forged")
@@ -561,7 +656,7 @@ async fn the_liveness_check_reads_no_credential() {
             .await;
         assert_eq!(live.status, StatusCode::OK, "{authorization}");
     }
-    // The same forged cookie anywhere else does reach the database.
+    // The same forged cookie anywhere else does reach the storage.
     let elsewhere = trio
         .get("/api/v1/trio/identity/me", "trio_session=forged")
         .await;
@@ -571,6 +666,7 @@ async fn the_liveness_check_reads_no_credential() {
 /// A profile whose policies are the test profile's, unless replaced.
 struct Custom {
     prefix: &'static str,
+    storage: Storage,
     audit: AuditPolicy,
     session: SessionPolicy,
     guard: GuardPolicy,
@@ -581,6 +677,7 @@ impl Custom {
     fn new() -> Custom {
         Custom {
             prefix: "ACME",
+            storage: Storage::Embedded(EmbeddedPolicy::for_tests()),
             audit: AuditPolicy::for_tests(),
             session: SessionPolicy::for_tests(),
             guard: GuardPolicy::for_tests(),
@@ -599,7 +696,11 @@ impl Profile for Custom {
     }
 
     fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
-        Box::pin(async { Ok(application(GREETINGS_SQL)) })
+        Box::pin(async { Ok(application()) })
+    }
+
+    fn storage(&self) -> Storage {
+        self.storage.clone()
     }
 
     fn hardened_core(&self) -> HardenedCore {
@@ -638,7 +739,12 @@ fn the_command_refuses_to_serve_without_an_issuer() {
         ("ACME_DATABASE_MAX_CONNECTIONS", "2"),
         ("ACME_BIND_ADDR", "127.0.0.1:0"),
     ]);
-    let error = Config::from_variables("ACME", &read).unwrap_err();
+    let error = Config::from_variables(
+        "ACME",
+        &Storage::Embedded(EmbeddedPolicy::for_tests()),
+        &read,
+    )
+    .unwrap_err();
     assert!(
         error.to_string().starts_with("set ACME_OIDC_ISSUER to"),
         "{error}"
@@ -652,12 +758,13 @@ fn the_command_refuses_to_serve_without_an_issuer() {
 }
 
 #[test]
-fn the_command_refuses_to_serve_without_a_database_or_an_address() {
+fn the_command_refuses_to_serve_without_its_storage_or_an_address() {
     let issuer = ("ACME_OIDC_ISSUER", "http://127.0.0.1:1/realms/acme");
     let url = ("ACME_DATABASE_URL", "postgres://trio:trio@127.0.0.1:1/trio");
     let pool = ("ACME_DATABASE_MAX_CONNECTIONS", "2");
     let bind = ("ACME_BIND_ADDR", "127.0.0.1:0");
     let log = ("ACME_LOG", "warn");
+    let postgres = Storage::Postgres(PoolPolicy::for_tests());
     for (variables, missing) in [
         (vec![issuer, pool, bind, log], "ACME_DATABASE_URL"),
         (
@@ -682,14 +789,50 @@ fn the_command_refuses_to_serve_without_a_database_or_an_address() {
         ),
         (vec![issuer, url, pool, bind, ("ACME_LOG", "[")], "ACME_LOG"),
     ] {
-        let error = Config::from_variables("ACME", &environment(&variables)).unwrap_err();
+        let error =
+            Config::from_variables("ACME", &postgres, &environment(&variables)).unwrap_err();
         assert!(error.to_string().contains(missing), "{missing}: {error}");
     }
-    let config =
-        Config::from_variables("ACME", &environment(&[issuer, url, pool, bind, log])).unwrap();
-    assert_eq!(config.database_max_connections, 2);
+    let config = Config::from_variables(
+        "ACME",
+        &postgres,
+        &environment(&[issuer, url, pool, bind, log]),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            config.storage,
+            StorageConfig::Postgres {
+                max_connections: 2,
+                ..
+            }
+        ),
+        "{config:?}"
+    );
     assert_eq!(config.bind.to_string(), "127.0.0.1:0");
     assert_eq!(config.log, "warn");
+
+    // The embedded adapter reads the file instead, and no database URL.
+    let file = ("ACME_DATABASE_FILE", "/var/lib/acme/records.redb");
+    let error = Config::from_variables(
+        "ACME",
+        &Storage::Embedded(EmbeddedPolicy::for_tests()),
+        &environment(&[issuer, url, pool, bind, log]),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("ACME_DATABASE_FILE"), "{error}");
+    let config = Config::from_variables(
+        "ACME",
+        &Storage::Embedded(EmbeddedPolicy::for_tests()),
+        &environment(&[issuer, file, bind, log]),
+    )
+    .unwrap();
+    match config.storage {
+        StorageConfig::Embedded { file } => {
+            assert_eq!(file.to_str(), Some("/var/lib/acme/records.redb"));
+        }
+        other => panic!("expected the embedded adapter, got {other:?}"),
+    }
 }
 
 #[test]
@@ -728,16 +871,22 @@ fn a_profile_that_does_not_hold_together_serves_nothing() {
         ),
         (
             Custom {
-                service: ServicePolicy {
-                    database: PoolPolicy {
-                        acquire_timeout: Duration::ZERO,
-                        ..PoolPolicy::for_tests()
-                    },
-                    ..TestProfile.service_policy()
-                },
+                storage: Storage::Postgres(PoolPolicy {
+                    acquire_timeout: Duration::ZERO,
+                    ..PoolPolicy::for_tests()
+                }),
                 ..Custom::new()
             },
             "acquire_timeout",
+        ),
+        (
+            Custom {
+                storage: Storage::Embedded(EmbeddedPolicy {
+                    write_wait_timeout: Duration::ZERO,
+                }),
+                ..Custom::new()
+            },
+            "write_wait_timeout",
         ),
     ] {
         let error = trio::validate(&broken).unwrap_err();
@@ -799,8 +948,7 @@ async fn a_body_over_the_profiles_limit_is_refused() {
 #[tokio::test]
 async fn hardened_refuses_a_profile_that_does_not_hold_together() {
     let provider = FakeProvider::start().await;
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     let broken = Custom {
         audit: AuditPolicy {
             max_detail_bytes: 0,
@@ -810,8 +958,8 @@ async fn hardened_refuses_a_profile_that_does_not_hold_together() {
     };
     let started = trio::hardened(
         &broken,
-        application(GREETINGS_SQL),
-        store.clone(),
+        application(),
+        store.store(),
         provider.config(PUBLIC_URL),
     )
     .await;
@@ -822,21 +970,14 @@ async fn hardened_refuses_a_profile_that_does_not_hold_together() {
         }
         other => panic!("expected a refused profile, got {:?}", other.err()),
     }
-    // Nothing touched the database.
-    let schemas: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM information_schema.schemata WHERE schema_name LIKE 'trio_%'",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(schemas, 0);
+    // Nothing touched the storage.
+    assert!(trio_tables(&store).is_empty());
 }
 
 #[tokio::test]
 async fn without_limits_or_switches_only_sign_in_and_the_audit_trail_remain() {
     let provider = FakeProvider::start().await;
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     let bare = Custom {
         guard: GuardPolicy {
             limits: None,
@@ -846,8 +987,8 @@ async fn without_limits_or_switches_only_sign_in_and_the_audit_trail_remain() {
     };
     let router = trio::hardened(
         &bare,
-        application(GREETINGS_SQL),
-        store.clone(),
+        application(),
+        store.store(),
         provider.config(PUBLIC_URL),
     )
     .await
@@ -900,14 +1041,24 @@ fn the_command_explains_its_usage() {
         "ACME_OIDC_CLIENT_ID",
         "ACME_OIDC_CLIENT_SECRET",
         "ACME_ADMIN_GROUP",
-        "ACME_DATABASE_URL",
-        "ACME_DATABASE_MAX_CONNECTIONS",
+        "ACME_DATABASE_FILE",
         "ACME_BIND_ADDR",
         "ACME_PUBLIC_URL",
         "ACME_LOG",
     ] {
         assert!(usage.contains(variable), "{variable}: {usage}");
     }
+    // The help lists the variables of the storage the profile chose, and no others.
+    assert!(!usage.contains("ACME_DATABASE_URL"), "{usage}");
+    let postgres = Custom {
+        storage: Storage::Postgres(PoolPolicy::for_tests()),
+        ..Custom::new()
+    };
+    let usage = trio::usage(&postgres);
+    for variable in ["ACME_DATABASE_URL", "ACME_DATABASE_MAX_CONNECTIONS"] {
+        assert!(usage.contains(variable), "{variable}: {usage}");
+    }
+    assert!(!usage.contains("ACME_DATABASE_FILE"), "{usage}");
 }
 
 /// The header the made-up sign-in below trusts: the ID of the member acting.
@@ -964,7 +1115,11 @@ impl Profile for OwnCore {
     }
 
     fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
-        Box::pin(async { Ok(application(GREETINGS_SQL).component(HeaderAuthentication)) })
+        Box::pin(async { Ok(application().component(HeaderAuthentication)) })
+    }
+
+    fn storage(&self) -> Storage {
+        Storage::Embedded(EmbeddedPolicy::for_tests())
     }
 
     fn hardened_core(&self) -> HardenedCore {
@@ -987,20 +1142,25 @@ fn unused_oidc() -> OidcConfig {
     }
 }
 
-async fn trio_schemas(store: &Store) -> Vec<String> {
-    sqlx::query_scalar(
-        "SELECT schema_name::text FROM information_schema.schemata \
-         WHERE schema_name LIKE 'trio\\_%' ORDER BY schema_name",
-    )
-    .fetch_all(store.pool())
-    .await
-    .unwrap()
+/// The tables of Trio's own engines in `store`.
+fn trio_tables(store: &Embedded) -> Vec<String> {
+    use trio_embedded::redb::TableHandle;
+    let read = store.read().unwrap();
+    let mut tables: Vec<String> = read
+        .redb()
+        .list_tables()
+        .unwrap()
+        .map(|table| table.name().to_owned())
+        .filter(|name| name.starts_with("trio_"))
+        .collect();
+    tables.sort();
+    tables
 }
 
 /// What a profile assembles, handed a store, an unused sign-in configuration, and a
 /// made-up address.
-async fn assembled<P: Profile>(profile: &P, store: &Store) -> App {
-    let assembly = Assembly::new(store.clone(), unused_oidc(), "127.0.0.1:1".parse().unwrap());
+async fn assembled<P: Profile>(profile: &P, store: &Embedded) -> App {
+    let assembly = Assembly::new(store.store(), unused_oidc(), "127.0.0.1:1".parse().unwrap());
     profile.assemble(&assembly).await.unwrap()
 }
 
@@ -1010,12 +1170,11 @@ fn fallback() -> axum::routing::MethodRouter {
 
 #[tokio::test]
 async fn an_application_may_bring_its_own_hardened_core() {
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     let app = assembled(&OwnCore, &store)
         .await
         .fallback_service(fallback());
-    let router = trio::hardened(&OwnCore, app, store.clone(), unused_oidc())
+    let router = trio::hardened(&OwnCore, app, store.store(), unused_oidc())
         .await
         .unwrap();
 
@@ -1056,8 +1215,8 @@ async fn an_application_may_bring_its_own_hardened_core() {
         assert_eq!(reply.code(), "not_found", "{path}");
     }
 
-    // Trio built none of its engines, so none of their schemas exist.
-    assert!(trio_schemas(&store).await.is_empty());
+    // Trio built none of its engines, so none of their tables exist.
+    assert!(trio_tables(&store).is_empty());
     // Trio's identity endpoints are not there either.
     let me = Call::get("/api/v1/trio/identity/me")
         .header(MADE_UP_PERSON, "ben")
@@ -1068,15 +1227,8 @@ async fn an_application_may_bring_its_own_hardened_core() {
 
 #[tokio::test]
 async fn an_application_core_without_sign_in_serves_nothing() {
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
-    let started = trio::hardened(
-        &OwnCore,
-        application(GREETINGS_SQL),
-        store.clone(),
-        unused_oidc(),
-    )
-    .await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let started = trio::hardened(&OwnCore, application(), store.store(), unused_oidc()).await;
     match started {
         Err(StartError::App(error)) => assert!(
             error.to_string().contains("authenticates requests"),
@@ -1089,12 +1241,11 @@ async fn an_application_core_without_sign_in_serves_nothing() {
 #[tokio::test]
 async fn trios_engines_do_not_mix_with_an_applications_own_components() {
     let provider = FakeProvider::start().await;
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     let started = trio::hardened(
         &TestProfile,
-        application(GREETINGS_SQL).component(HeaderAuthentication),
-        store.clone(),
+        application().component(HeaderAuthentication),
+        store.store(),
         provider.config(PUBLIC_URL),
     )
     .await;
@@ -1105,18 +1256,17 @@ async fn trios_engines_do_not_mix_with_an_applications_own_components() {
         }
         other => panic!("expected a refused application, got {:?}", other.err()),
     }
-    assert!(trio_schemas(&store).await.is_empty());
+    assert!(trio_tables(&store).is_empty());
 }
 
 #[tokio::test]
 async fn with_trios_engines_the_fallback_is_behind_sign_in() {
     let provider = FakeProvider::start().await;
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     let router = trio::hardened(
         &TestProfile,
-        application(GREETINGS_SQL).fallback_service(fallback()),
-        store.clone(),
+        application().fallback_service(fallback()),
+        store.store(),
         provider.config(PUBLIC_URL),
     )
     .await
@@ -1135,10 +1285,13 @@ async fn with_trios_engines_the_fallback_is_behind_sign_in() {
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
         assert_eq!(reply.code(), "not_found", "{path}");
     }
-    assert_eq!(
-        trio_schemas(&store).await,
-        ["trio_audit", "trio_guard", "trio_identity"]
-    );
+    let tables = trio_tables(&store);
+    for engine in ["trio_audit.", "trio_guard.", "trio_identity."] {
+        assert!(
+            tables.iter().any(|table| table.starts_with(engine)),
+            "{engine}: {tables:?}"
+        );
+    }
 }
 
 /// What a profile saw when it assembled its application: whether the store answered,
@@ -1161,16 +1314,18 @@ impl Profile for Refusing {
 
     fn assemble<'a>(&'a self, assembly: &'a Assembly) -> AssembleFuture<'a> {
         Box::pin(async move {
-            let answer: Result<i32, _> = sqlx::query_scalar("SELECT 1")
-                .fetch_one(assembly.store().pool())
-                .await;
-            *self.seen.lock().unwrap() = Some((
-                answer.is_ok_and(|one| one == 1),
-                assembly.oidc().issuer.clone(),
-                assembly.address(),
-            ));
+            let answered = assembly
+                .store()
+                .adapter::<Embedded>()
+                .is_some_and(|embedded| embedded.read().is_ok());
+            *self.seen.lock().unwrap() =
+                Some((answered, assembly.oidc().issuer.clone(), assembly.address()));
             Err("the made-up records could not be loaded".to_owned())
         })
+    }
+
+    fn storage(&self) -> Storage {
+        Storage::Embedded(EmbeddedPolicy::for_tests())
     }
 
     fn hardened_core(&self) -> HardenedCore {
@@ -1182,14 +1337,11 @@ impl Profile for Refusing {
     }
 }
 
-fn test_database_url() -> String {
-    std::env::var("TRIO_TEST_DATABASE_URL")
-        .expect("set TRIO_TEST_DATABASE_URL to a PostgreSQL URL for the tests")
-}
-
+/// The environment of a service with this prefix, the storage variables `storage`
+/// (named without the prefix), and this bind address.
 fn service_environment(
     prefix: &str,
-    database_url: &str,
+    storage: &[(&str, &str)],
     bind: &str,
 ) -> impl Fn(&str) -> io::Result<Option<String>> + use<> {
     let variables: Vec<(String, String)> = [
@@ -1198,13 +1350,12 @@ fn service_environment(
         ("OIDC_CLIENT_SECRET", "made-up-secret"),
         ("ADMIN_GROUP", "made-up-administrators"),
         ("PUBLIC_URL", "http://127.0.0.1:1"),
-        ("DATABASE_URL", database_url),
-        ("DATABASE_MAX_CONNECTIONS", "2"),
         ("BIND_ADDR", bind),
         ("LOG", "warn"),
     ]
-    .into_iter()
-    .map(|(name, value)| (format!("{prefix}_{name}"), value.to_owned()))
+    .iter()
+    .chain(storage)
+    .map(|(name, value)| (format!("{prefix}_{name}"), (*value).to_owned()))
     .collect();
     let variables: Vec<(&str, &str)> = variables
         .iter()
@@ -1247,7 +1398,14 @@ fn assembly_refusal_stops_the_start() {
     let profile = Refusing {
         seen: Mutex::new(None),
     };
-    let read = service_environment("REFUSING", &test_database_url(), "127.0.0.1:0");
+    let directory = std::env::temp_dir().join(format!("trio-refusing-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("records.redb");
+    let read = service_environment(
+        "REFUSING",
+        &[("DATABASE_FILE", file.to_str().unwrap())],
+        "127.0.0.1:0",
+    );
     let error = trio::serve(&profile, &read).unwrap_err();
     assert!(
         error
@@ -1265,11 +1423,15 @@ fn assembly_refusal_stops_the_start() {
         trio::run(&profile, &arguments(&["serve"]), &read),
         ExitCode::FAILURE
     );
+    // The file was created when the storage was opened.
+    assert!(file.exists());
+    std::fs::remove_dir_all(&directory).unwrap();
 }
 
 #[test]
 fn a_loopback_profile_refuses_any_other_bind_address() {
     let profile = Custom {
+        storage: Storage::Postgres(PoolPolicy::for_tests()),
         service: ServicePolicy {
             listen: Listen::Loopback,
             ..TestProfile.service_policy()
@@ -1277,7 +1439,11 @@ fn a_loopback_profile_refuses_any_other_bind_address() {
         ..Custom::new()
     };
     // Nothing listens on port 1, so reaching the database would fail differently.
-    let unreachable = "postgres://trio:trio@127.0.0.1:1/trio";
+    let unreachable = [
+        ("DATABASE_URL", "postgres://trio:trio@127.0.0.1:1/trio"),
+        ("DATABASE_MAX_CONNECTIONS", "2"),
+    ];
+    let unreachable = &unreachable[..];
     for bind in ["0.0.0.0:0", "[::]:0", "192.0.2.1:8000"] {
         let error =
             trio::serve(&profile, &service_environment("ACME", unreachable, bind)).unwrap_err();

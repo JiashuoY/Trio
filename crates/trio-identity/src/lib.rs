@@ -9,8 +9,9 @@
 //! configured administrators group, and a member otherwise; service accounts are always
 //! members.
 //!
-//! [`Identity`] is a [`Component`]: it brings the `trio_identity` schema, serves
-//! `/auth/*` and `/api/v1/trio/identity/*`, and authenticates every request at
+//! [`Identity`] is a [`Component`]: it keeps its records through the [`IdentityStore`]
+//! of the application's storage adapter, serves `/auth/*` and
+//! `/api/v1/trio/identity/*`, and authenticates every request at
 //! [`Stage::Authentication`], inserting the [`Actor`](trio_core::Actor) handlers read.
 
 use std::sync::Arc;
@@ -26,6 +27,7 @@ mod endpoints;
 mod oidc;
 mod policy;
 mod sessions;
+pub mod store;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -34,11 +36,11 @@ pub use oidc::{
     PUBLIC_URL_VARIABLE, variable_name,
 };
 pub use policy::SessionPolicy;
+pub use store::IdentityStore;
 
-/// The PostgreSQL schema identity keeps its records in.
-pub const SCHEMA_NAME: &str = "trio_identity";
-/// The SQL that creates the identity schema.
-pub const SCHEMA_SQL: &str = include_str!("../schema.sql");
+/// The longest person ID, in characters: a letter or digit, then letters, digits, and
+/// `.`, `_`, `@`, or `-`.
+pub const MAX_PERSON_ID_CHARS: usize = sessions::MAX_PERSON_ID_CHARS;
 
 /// The identity component: sign-in, sessions, service accounts, and the layer that
 /// authenticates every request.
@@ -47,18 +49,21 @@ pub struct Identity(Arc<Inner>);
 
 struct Inner {
     store: Store,
+    records: Arc<dyn IdentityStore>,
     audit: Audit,
     policy: SessionPolicy,
     provider: oidc::Provider,
 }
 
 impl Identity {
-    /// Identity signing people in through the provider `config` names, keeping
-    /// sessions as `policy` says and recording sign-ins and changes in `audit`. There
+    /// Identity signing people in through the provider `config` names, keeping its
+    /// records in `records`, in the storage `store` opens transactions on, keeping
+    /// sessions as `policy` says, and recording sign-ins and changes in `audit`. There
     /// is no identity without a provider; a policy that does not hold together, or that
     /// the audit trail's caps leave no room for, is refused.
     pub fn new(
         store: Store,
+        records: Arc<dyn IdentityStore>,
         config: OidcConfig,
         audit: Audit,
         policy: SessionPolicy,
@@ -68,6 +73,7 @@ impl Identity {
         let provider = oidc::Provider::new(config, &policy)?;
         Ok(Self(Arc::new(Inner {
             store,
+            records,
             audit,
             policy,
             provider,
@@ -92,8 +98,12 @@ impl Identity {
         &self.0.provider
     }
 
-    pub(crate) fn pool(&self) -> &sqlx::PgPool {
-        self.0.store.pool()
+    pub(crate) fn store(&self) -> &Store {
+        &self.0.store
+    }
+
+    pub(crate) fn records(&self) -> &dyn IdentityStore {
+        &*self.0.records
     }
 }
 
@@ -103,10 +113,7 @@ impl Component for Identity {
     }
 
     fn schema(&self) -> Option<Schema> {
-        Some(Schema {
-            name: SCHEMA_NAME.to_owned(),
-            sql: SCHEMA_SQL,
-        })
+        self.0.records.schema()
     }
 
     fn paths(&self) -> &'static [&'static str] {

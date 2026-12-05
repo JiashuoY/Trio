@@ -8,8 +8,8 @@
 //! Protections that can safely be off (request limits, module switches and lockdown)
 //! are off unless you turn them on with your values. Protections that cannot be off
 //! (sign-in, sessions that end, the audit trail's size caps, the largest request body,
-//! and how long a request waits for a database connection) are always on, and their
-//! values are required.
+//! and, with PostgreSQL, how long a request waits for a database connection) are always
+//! on, and their values are required. Where the records are kept is required too.
 //!
 //! `validate` checks when the application starts that the values hold together, such
 //! as the idle timeout fitting in the session lifetime, or the audit trail's caps
@@ -20,7 +20,7 @@ use std::{process::ExitCode, time::Duration};
 
 use trio::{
     AssembleFuture, Assembly, AuditPolicy, GuardPolicy, HardenedCore, LimitPolicy, Listen,
-    PoolPolicy, Profile, ServicePolicy, SessionPolicy, SwitchPolicy,
+    Profile, ServicePolicy, SessionPolicy, Storage, SwitchPolicy,
 };
 use trio_core::App;
 
@@ -31,8 +31,32 @@ const NAME: &str = compile_error!("choose the application's name");
 
 /// The prefix of the application's environment variables: an uppercase ASCII letter,
 /// then uppercase ASCII letters, digits, and underscores. With the prefix `ACME`, the
-/// database is read from `ACME_DATABASE_URL`.
+/// address to listen on is read from `ACME_BIND_ADDR`.
 const ENV_PREFIX: &str = compile_error!("choose the prefix of the environment variables");
+
+// Storage. Where the records are kept: choose one adapter, and turn on the matching
+// feature of `trio` in Cargo.toml.
+//
+// - `Storage::Embedded(trio::EmbeddedPolicy { .. })` (feature "embedded") keeps every
+//   record in one file, named by `<prefix>_DATABASE_FILE`, with no database server.
+//   Modules keep their records in tables of their own through `trio_embedded::Embedded`.
+//   One write runs at a time. The policy's value is required:
+//   - `write_wait_timeout`: how long a write may wait for the write before it to end
+//     before it fails, so one slow write cannot hold up every request that writes.
+//     Above zero.
+// - `Storage::Postgres(trio::PoolPolicy { .. })` (feature "postgres") keeps them in the
+//   PostgreSQL database named by `<prefix>_DATABASE_URL`, through a pool of at most
+//   `<prefix>_DATABASE_MAX_CONNECTIONS` connections. Modules bring their SQL with
+//   `App::storage` and run it through `trio_postgres::Postgres`. The pool policy's
+//   values are required:
+//   - `acquire_timeout`: how long a request may wait for a database connection,
+//     opening one included, before it fails. Above zero.
+//   - `connection_idle_timeout`: how long a connection may stay unused before it is
+//     closed: `Some(duration)`, above zero, or `None` to keep unused connections open.
+//   - `connection_max_lifetime`: how long a connection is used before it is replaced:
+//     `Some(duration)`, above zero, or `None` to keep it while it works.
+
+const STORAGE: Storage = compile_error!("choose where the application keeps its records");
 
 // Sessions and sign-in. Always on: nobody is served without signing in, and every
 // session ends.
@@ -152,28 +176,16 @@ const SWITCHES: Option<SwitchPolicy> = Some(SwitchPolicy {
     refresh_interval: compile_error!("choose how often the stored switches are reread"),
 });
 
-// Requests, the database, and where the service listens. Always on: every request body
-// and every wait for a database connection is bounded, and the addresses the service may
-// listen on are chosen.
+// Requests and where the service listens. Always on: every request body is bounded, and
+// the addresses the service may listen on are chosen.
 
 const SERVICE_POLICY: ServicePolicy = ServicePolicy {
     // The largest request body a handler reads, in bytes; a larger one answers 413. At
     // least one.
     max_request_body_bytes: compile_error!("choose the largest request body, in bytes"),
-    database: PoolPolicy {
-        // How long a request may wait for a database connection, opening one
-        // included, before it fails. Above zero.
-        acquire_timeout: compile_error!("choose how long a request waits for a connection"),
-        // How long a database connection may stay unused before it is closed:
-        // `Some(duration)`, above zero, or `None` to keep unused connections open.
-        connection_idle_timeout: compile_error!("choose how long an unused connection stays open"),
-        // How long a database connection is used before it is replaced:
-        // `Some(duration)`, above zero, or `None` to keep it while it works.
-        connection_max_lifetime: compile_error!("choose how long a connection is used"),
-    },
     // Which addresses the service may listen on: `Listen::Loopback` refuses any bind
     // address but a loopback one, such as 127.0.0.1, before the service listens or
-    // touches the database; `Listen::AnyAddress` listens wherever the bind address
+    // opens the storage; `Listen::AnyAddress` listens wherever the bind address
     // variable says.
     listen: compile_error!("choose which addresses the service may listen on"),
 };
@@ -193,11 +205,15 @@ impl Profile for Application {
     fn assemble<'a>(&'a self, assembly: &'a Assembly) -> AssembleFuture<'a> {
         // Add the application's modules here with `App::module` and `App::storage`, and
         // a fallback for the paths no module claims with `App::fallback_service`. This
-        // runs once the service listens: `assembly` holds the database, the sign-in
+        // runs once the service listens: `assembly` holds the storage, the sign-in
         // configuration, and the address listened on, for modules that need them
         // before the first request. An `Err` stops the start with its message.
         let _ = assembly;
         Box::pin(async { Ok(App::new()) })
+    }
+
+    fn storage(&self) -> Storage {
+        STORAGE
     }
 
     fn hardened_core(&self) -> HardenedCore {

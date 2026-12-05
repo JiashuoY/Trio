@@ -1,9 +1,9 @@
 //! Components: the parts of the hardened core, such as identity, audit, and guard.
 //!
-//! A component may bring a PostgreSQL schema, serve routes under `/auth` or
-//! `/api/v1/trio`, and wrap the whole application in layers at fixed stages. Trio
-//! applies the stages in one order whatever order the components are added in, so every
-//! request meets the layers the same way.
+//! A component may bring a SQL schema, for a storage adapter that keeps them, serve
+//! routes under `/auth` or `/api/v1/trio`, and wrap the whole application in layers at
+//! fixed stages. Trio applies the stages in one order whatever order the components are
+//! added in, so every request meets the layers the same way.
 
 use std::{future::Future, pin::Pin};
 
@@ -46,7 +46,8 @@ pub trait Component: Send + Sync + 'static {
     /// The component's name, such as `identity`; unique in an application.
     fn name(&self) -> &'static str;
 
-    /// The PostgreSQL schema the component keeps its records in, if any.
+    /// The SQL schema the component keeps its records in, if any, for a storage adapter
+    /// that keeps SQL schemas.
     fn schema(&self) -> Option<Schema> {
         None
     }

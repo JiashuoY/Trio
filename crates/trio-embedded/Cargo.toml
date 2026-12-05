@@ -1,0 +1,34 @@
+[package]
+name = "trio-embedded"
+description = "The embedded storage adapter of Trio: Trio's records and the modules' tables in one file, with no database server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[features]
+# Helpers that reach Trio's own tables, for Trio's tests.
+testing = []
+
+[dependencies]
+trio-core.workspace = true
+trio-audit.workspace = true
+trio-identity.workspace = true
+trio-guard.workspace = true
+axum.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+trio-core = { workspace = true, features = ["testing"] }
+trio-audit = { workspace = true, features = ["testing"] }
+trio-embedded = { path = ".", features = ["testing"] }
+tower.workspace = true
+
+[lints]
+workspace = true

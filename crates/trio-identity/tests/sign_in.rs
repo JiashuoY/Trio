@@ -1,7 +1,7 @@
 //! Sign-in, sessions, and service accounts through the real flow, against an in-process
-//! OpenID Connect provider and a fresh PostgreSQL database, composed with App::start.
+//! OpenID Connect provider and the embedded adapter, composed with App::start.
 
-use std::{collections::HashMap, net::Ipv4Addr};
+use std::{collections::HashMap, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -12,9 +12,10 @@ use reqwest::Url;
 use serde_json::{Value, json};
 use trio_audit::{Audit, AuditPolicy};
 use trio_core::{
-    App, Component, Module, Schema, Status, Store,
-    testing::{Call, Reply, TestDatabase},
+    App, Module, Status,
+    testing::{Call, Reply},
 };
+use trio_embedded::{Embedded, EmbeddedPolicy, testing::now};
 use trio_identity::{
     Identity, OidcConfig, SessionPolicy,
     testing::{Account, FakeProvider, PUBLIC_URL, account},
@@ -29,44 +30,38 @@ const GREETINGS: Module = Module {
     api_prefix: Some("/api/v1/greetings"),
 };
 
-/// The audit trail's schema, standing in for the audit component.
-struct AuditStorage;
-
-impl Component for AuditStorage {
-    fn name(&self) -> &'static str {
-        "audit"
-    }
-
-    fn schema(&self) -> Option<Schema> {
-        Some(Schema {
-            name: trio_audit::SCHEMA_NAME.into(),
-            sql: trio_audit::SCHEMA_SQL,
-        })
-    }
-}
-
 /// Identity with the made-up test policy, recording in the audit trail of `store`.
-fn identity(store: &Store, config: OidcConfig) -> Identity {
-    let audit = Audit::new(store.clone(), AuditPolicy::for_tests()).unwrap();
-    Identity::new(store.clone(), config, audit, SessionPolicy::for_tests()).unwrap()
+fn identity(store: &Embedded, config: OidcConfig) -> Identity {
+    let audit = Audit::new(
+        store.store(),
+        Arc::new(store.clone()),
+        AuditPolicy::for_tests(),
+    )
+    .unwrap();
+    Identity::new(
+        store.store(),
+        Arc::new(store.clone()),
+        config,
+        audit,
+        SessionPolicy::for_tests(),
+    )
+    .unwrap()
 }
 
-/// A duration as a PostgreSQL interval literal.
-fn interval(duration: std::time::Duration) -> String {
-    format!("interval '{} seconds'", duration.as_secs())
+/// Whether a kept time is within `within` of now.
+fn recent(time: &Value, within: Duration) -> bool {
+    time.as_i64().unwrap() > now() - i64::try_from(within.as_millis()).unwrap()
 }
 
 struct Trio {
     app: Router,
     provider: FakeProvider,
-    store: Store,
-    _database: TestDatabase,
+    store: Embedded,
 }
 
 async fn trio() -> Trio {
     let provider = FakeProvider::start().await;
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     let identity = identity(&store, provider.config(PUBLIC_URL));
     let app = App::new()
         .module(
@@ -74,15 +69,13 @@ async fn trio() -> Trio {
             Router::new().route("/", get(|| async { "hello" }).post(|| async { "posted" })),
         )
         .component(identity)
-        .component(AuditStorage)
-        .start(&store)
+        .start(&store.store())
         .await
         .unwrap();
     Trio {
         app,
         provider,
         store,
-        _database: database,
     }
 }
 
@@ -113,23 +106,21 @@ impl Trio {
             .await
     }
 
-    async fn execute(&self, statement: &str) {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement.to_owned()))
-            .execute(self.store.pool())
-            .await
-            .unwrap();
-    }
-
     /// The audit events with this action: actor, target, outcome, detail.
     async fn events(&self, action: &str) -> Vec<(String, Option<String>, String, Value)> {
-        sqlx::query_as(
-            "SELECT actor_id, target, outcome, detail FROM trio_audit.events
-             WHERE action = $1 ORDER BY position",
-        )
-        .bind(action)
-        .fetch_all(self.store.pool())
-        .await
-        .unwrap()
+        self.store
+            .events()
+            .into_iter()
+            .filter(|(_, event)| event["action"] == action)
+            .map(|(_, event)| {
+                (
+                    event["actor_id"].as_str().unwrap().to_owned(),
+                    event["target"].as_str().map(str::to_owned),
+                    event["outcome"].as_str().unwrap().to_owned(),
+                    event["detail"].clone(),
+                )
+            })
+            .collect()
     }
 
     /// Signs `account` in with the next ID token changed, and returns the refusal.
@@ -181,12 +172,13 @@ async fn administrators_come_from_the_provider_group() {
     assert_eq!(people.body[0]["open_sessions"], 1);
     assert_eq!(people.body[1]["email"], "ben@example.test");
 
-    // The browser holds the token; the database holds only its digest.
-    let digests: Vec<String> =
-        sqlx::query_scalar("SELECT token_digest FROM trio_identity.sessions")
-            .fetch_all(trio.store.pool())
-            .await
-            .unwrap();
+    // The browser holds the token; the storage holds only its digest.
+    let digests: Vec<String> = trio
+        .store
+        .records("trio_identity.sessions")
+        .into_iter()
+        .map(|(digest, _)| digest)
+        .collect();
     assert_eq!(digests.len(), 2);
     for digest in digests {
         assert_eq!(digest.len(), 64);
@@ -298,11 +290,7 @@ async fn bad_id_tokens_are_refused() {
     // An unknown key ID does not make Trio read the keys again within
     // the policy's `provider_key_min_refresh` of the last read.
     assert_eq!(trio.provider.key_reads(), 1);
-    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM trio_identity.sessions")
-        .fetch_one(trio.store.pool())
-        .await
-        .unwrap();
-    assert_eq!(sessions, 1);
+    assert_eq!(trio.store.records("trio_identity.sessions").len(), 1);
 }
 
 #[tokio::test]
@@ -342,11 +330,13 @@ async fn sign_in_attempts_are_single_use_and_tied_to_the_browser() {
     // An attempt older than the policy's attempt lifetime has expired.
     let lifetime = SessionPolicy::for_tests().sign_in_attempt_lifetime;
     let (callback, attempt) = trio.provider.authorize(&trio.app, &ben()).await;
-    trio.execute(&format!(
-        "UPDATE trio_identity.pending_sign_ins SET started_at = now() - {}",
-        interval(lifetime + std::time::Duration::from_secs(1))
-    ))
-    .await;
+    trio.store
+        .set_time(
+            "trio_identity.pending_sign_ins",
+            "started_at",
+            lifetime + Duration::from_secs(1),
+        )
+        .await;
     expired(
         &Call::get(&callback)
             .header("cookie", &attempt)
@@ -355,10 +345,7 @@ async fn sign_in_attempts_are_single_use_and_tied_to_the_browser() {
     );
     // Starting a new attempt deletes the old ones.
     trio.provider.authorize(&trio.app, &ben()).await;
-    let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM trio_identity.pending_sign_ins")
-        .fetch_one(trio.store.pool())
-        .await
-        .unwrap();
+    let pending = trio.store.records("trio_identity.pending_sign_ins").len();
     assert_eq!(pending, 1, "only the new attempt remains");
 
     // The provider's own refusals.
@@ -445,38 +432,41 @@ async fn sessions_end_when_idle_or_old() {
     let trio = trio().await;
     let session = trio.sign_in(&ben()).await;
     let policy = SessionPolicy::for_tests();
-    let second = std::time::Duration::from_secs(1);
+    let second = Duration::from_secs(1);
     // A request moves the last use forward once half the idle timeout has passed. A
     // session last used just inside the idle timeout is still open.
-    trio.execute(&format!(
-        "UPDATE trio_identity.sessions SET last_seen_at = now() - {}",
-        interval(policy.idle_timeout - 5 * second)
-    ))
-    .await;
+    trio.store
+        .set_time(
+            "trio_identity.sessions",
+            "last_seen_at",
+            policy.idle_timeout - 5 * second,
+        )
+        .await;
     assert_eq!(
         trio.get("/api/v1/trio/identity/me", &session).await.status,
         StatusCode::OK
     );
-    let recent: bool = sqlx::query_scalar(
-        "SELECT last_seen_at > now() - interval '1 minute' FROM trio_identity.sessions",
-    )
-    .fetch_one(trio.store.pool())
-    .await
-    .unwrap();
-    assert!(recent);
+    let sessions = trio.store.records("trio_identity.sessions");
+    assert!(recent(
+        &sessions[0].1["last_seen_at"],
+        Duration::from_secs(60)
+    ));
 
     // Past the idle timeout it is closed.
-    trio.execute(&format!(
-        "UPDATE trio_identity.sessions SET last_seen_at = now() - {}",
-        interval(policy.idle_timeout + second)
-    ))
-    .await;
+    trio.store
+        .set_time(
+            "trio_identity.sessions",
+            "last_seen_at",
+            policy.idle_timeout + second,
+        )
+        .await;
     let idle = trio.get("/api/v1/trio/identity/me", &session).await;
     assert_eq!(idle.status, StatusCode::UNAUTHORIZED);
     assert_eq!(idle.code(), "unauthenticated");
 
     let session = trio.sign_in(&ben()).await;
-    trio.execute("UPDATE trio_identity.sessions SET expires_at = now() - interval '1 second'")
+    trio.store
+        .set_time("trio_identity.sessions", "expires_at", second)
         .await;
     assert_eq!(
         trio.get("/api/v1/trio/identity/me", &session).await.status,
@@ -580,13 +570,12 @@ async fn administrators_revoke_sessions_at_once() {
             json!({"revoked_sessions": 2})
         )]
     );
-    let address: Option<String> = sqlx::query_scalar(
-        "SELECT client_address FROM trio_audit.events WHERE action = 'identity.revoke_sessions'",
-    )
-    .fetch_one(trio.store.pool())
-    .await
-    .unwrap();
-    assert_eq!(address.as_deref(), Some("192.0.2.9"));
+    let events = trio.store.events();
+    let (_, revoked) = events
+        .iter()
+        .find(|(_, event)| event["action"] == "identity.revoke_sessions")
+        .unwrap();
+    assert_eq!(revoked["client_address"], "192.0.2.9");
 
     let unknown = Call::new(
         Method::DELETE,
@@ -698,22 +687,16 @@ async fn service_accounts_act_as_members_once_registered() {
     );
     // The last use is written again only once the policy's precision has passed.
     let precision = SessionPolicy::for_tests().service_account_use_precision;
-    let second = std::time::Duration::from_secs(1);
+    let second = Duration::from_secs(1);
     for (age, written) in [(precision - 5 * second, false), (precision + second, true)] {
-        trio.execute(&format!(
-            "UPDATE trio_identity.service_accounts SET last_used_at = now() - {}",
-            interval(age)
-        ))
-        .await;
+        trio.store
+            .set_time("trio_identity.service_accounts", "last_used_at", age)
+            .await;
         trio.bearer(Method::GET, "/api/v1/trio/identity/me", &token)
             .await;
-        let recent: bool = sqlx::query_scalar(
-            "SELECT last_used_at > now() - interval '2 seconds' FROM trio_identity.service_accounts",
-        )
-        .fetch_one(trio.store.pool())
-        .await
-        .unwrap();
-        assert_eq!(recent, written, "{age:?}");
+        let accounts = trio.store.records("trio_identity.service_accounts");
+        let used = recent(&accounts[0].1["last_used_at"], Duration::from_secs(2));
+        assert_eq!(used, written, "{age:?}");
     }
 
     let renamed = put(&admin, "robot", json!({"name": "Robot two"}))
@@ -865,8 +848,7 @@ async fn nobody_is_served_without_signing_in() {
 
 #[tokio::test]
 async fn an_unreachable_provider_makes_sign_in_unavailable() {
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     // A port nothing listens on.
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let issuer = format!("http://{}/realms/none", closed.local_addr().unwrap());
@@ -880,8 +862,7 @@ async fn an_unreachable_provider_makes_sign_in_unavailable() {
     };
     let app = App::new()
         .component(identity(&store, config))
-        .component(AuditStorage)
-        .start(&store)
+        .start(&store.store())
         .await
         .unwrap();
     let reply = Call::get("/auth/sign-in").send(&app).await;
@@ -897,12 +878,10 @@ async fn an_unreachable_provider_makes_sign_in_unavailable() {
 #[tokio::test]
 async fn cookies_are_secure_over_https() {
     let provider = FakeProvider::start().await;
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     let app = App::new()
         .component(identity(&store, provider.config("https://trio.test")))
-        .component(AuditStorage)
-        .start(&store)
+        .start(&store.store())
         .await
         .unwrap();
     let started = Call::get("/auth/sign-in").send(&app).await;
@@ -913,16 +892,26 @@ async fn cookies_are_secure_over_https() {
 #[tokio::test]
 async fn a_policy_that_does_not_hold_together_is_refused() {
     let provider = FakeProvider::start().await;
-    let database = TestDatabase::new().await;
-    let store = database.store().await;
-    let audit = Audit::new(store.clone(), AuditPolicy::for_tests()).unwrap();
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let audit = Audit::new(
+        store.store(),
+        Arc::new(store.clone()),
+        AuditPolicy::for_tests(),
+    )
+    .unwrap();
     let policy = SessionPolicy::for_tests();
     let broken = SessionPolicy {
-        idle_timeout: policy.session_lifetime + std::time::Duration::from_secs(1),
+        idle_timeout: policy.session_lifetime + Duration::from_secs(1),
         ..policy
     };
-    let error = Identity::new(store, provider.config(PUBLIC_URL), audit, broken)
-        .err()
-        .unwrap();
+    let error = Identity::new(
+        store.store(),
+        Arc::new(store),
+        provider.config(PUBLIC_URL),
+        audit,
+        broken,
+    )
+    .err()
+    .unwrap();
     assert!(error.contains("idle_timeout"), "{error}");
 }

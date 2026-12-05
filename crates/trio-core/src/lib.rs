@@ -12,10 +12,10 @@
 //! serves the module catalog and a liveness check beside them.
 //!
 //! The hardened core adds [components](Component): sign-in, the audit trail, and
-//! request limits and switches. [`App::start`] applies the PostgreSQL schema of every
-//! component and module through a [`Store`] and wraps the application in the
-//! components' layers. Handlers learn who is acting through the [`Actor`] extractor and
-//! answer errors with [`ApiError`].
+//! request limits and switches. [`App::start`] prepares the storage of every component
+//! and module through a [`Store`], the storage adapter the application chose, and wraps
+//! the application in the components' layers. Handlers learn who is acting through the
+//! [`Actor`] extractor and answer errors with [`ApiError`].
 
 pub mod actor;
 pub mod app;
@@ -37,6 +37,7 @@ pub use app::{
 pub use component::{Component, Stage, StartFuture};
 pub use error::{ApiError, Payload};
 pub use module::{MAX_MODULE_ID_CHARS, Module, Status};
-pub use storage::{LOCK_NAMESPACE, PoolPolicy, Schema, StorageError, Store};
-
-pub use sqlx;
+pub use storage::{
+    Adapter, Schema, StorageError, StorageFuture, Store, Transaction, downcast, utc_text,
+    valid_schema_name,
+};

@@ -10,24 +10,32 @@
 //! switches are on and with which values. Trio has no values of its own and no
 //! defaults, and has no binary: a profile's `main` is one line, [`main`].
 //!
-//! The profile assembles its application on the started service, with the database,
+//! The profile also chooses at compile time where the records are kept, with
+//! [`Profile::storage`] and the matching feature of this crate: `embedded` keeps them in
+//! one file with no database server, through `trio-embedded`, and `postgres` keeps them
+//! in a PostgreSQL server, through `trio-postgres`.
+//!
+//! The profile assembles its application on the started service, with the storage,
 //! the sign-in configuration, and the address it listens on at hand, so its modules
 //! can load what they need before the first request. The hardened core comes either
 //! from Trio's engines, built from the profile's policies, or from components the
 //! application brings itself; either way a component must authenticate every request.
 //!
-//! A module's handlers take the [`Store`] as an extractor to reach the schema the
-//! module brings, the [`Actor`](trio_core::Actor) to know who is acting, and the
+//! A module's handlers take their storage adapter as an extractor to reach the
+//! module's records, the [`Actor`](trio_core::Actor) to know who is acting, and the
 //! [`Audit`] to record what they change; a change and its audit record share one
-//! transaction:
+//! transaction. With the `embedded` feature:
 //!
 //! ```no_run
+//! # #[cfg(feature = "embedded")]
+//! # mod example {
 //! use std::process::ExitCode;
 //!
 //! use axum::{Router, http::StatusCode, routing::post};
-//! use trio::{AssembleFuture, Assembly, HardenedCore, Profile, ServicePolicy};
+//! use trio::{AssembleFuture, Assembly, HardenedCore, Profile, ServicePolicy, Storage};
 //! use trio_audit::Audit;
-//! use trio_core::{Actor, ApiError, App, ClientAddress, Module, Status, Store};
+//! use trio_core::{Actor, ApiError, App, ClientAddress, Module, Status};
+//! use trio_embedded::Embedded;
 //!
 //! const GREETINGS: Module = Module {
 //!     id: "greetings",
@@ -39,17 +47,15 @@
 //! };
 //!
 //! async fn send(
-//!     store: Store,
+//!     embedded: Embedded,
 //!     audit: Audit,
 //!     actor: Actor,
 //!     ClientAddress(address): ClientAddress,
 //! ) -> Result<StatusCode, ApiError> {
-//!     let storage = |error: trio_core::sqlx::Error| ApiError::storage(&error);
-//!     let mut transaction = store.pool().begin().await.map_err(storage)?;
-//!     trio_core::sqlx::query("INSERT INTO greetings.greetings (text) VALUES ('hello')")
-//!         .execute(&mut *transaction)
-//!         .await
-//!         .map_err(storage)?;
+//!     let mut transaction = embedded.write().await.map_err(ApiError::storage)?;
+//!     transaction
+//!         .put("greetings.greetings", &actor.id, &"hello")
+//!         .map_err(ApiError::storage)?;
 //!     let change = trio_audit::Change {
 //!         action: "greetings.send",
 //!         target: None,
@@ -58,8 +64,8 @@
 //!     audit
 //!         .record(&mut transaction, &actor, address, change)
 //!         .await
-//!         .map_err(storage)?;
-//!     transaction.commit().await.map_err(storage)?;
+//!         .map_err(ApiError::storage)?;
+//!     transaction.commit().await.map_err(ApiError::storage)?;
 //!     Ok(StatusCode::CREATED)
 //! }
 //!
@@ -76,10 +82,12 @@
 //!
 //!     fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
 //!         Box::pin(async {
-//!             Ok(App::new()
-//!                 .module(GREETINGS, Router::new().route("/", post(send)))
-//!                 .storage("greetings", "CREATE TABLE greetings (text text NOT NULL);"))
+//!             Ok(App::new().module(GREETINGS, Router::new().route("/", post(send))))
 //!         })
+//!     }
+//!
+//!     fn storage(&self) -> Storage {
+//!         todo!("choose Storage::Embedded with how long a write may wait for the one before it")
 //!     }
 //!
 //!     // Every policy value is the application's own choice; Trio offers none.
@@ -88,31 +96,43 @@
 //!     }
 //!
 //!     fn service_policy(&self) -> ServicePolicy {
-//!         todo!("choose the largest request body, the database pool, and where to listen")
+//!         todo!("choose the largest request body and where to listen")
 //!     }
 //! }
 //!
 //! fn main() -> ExitCode {
 //!     trio::main(Greeter)
 //! }
+//! # }
 //! ```
 //!
 //! `serve` reads its configuration from environment variables named after the
-//! profile's prefix and refuses to start without an OpenID Connect issuer or a
-//! database: Trio serves nobody who has not signed in, in development too.
+//! profile's prefix and refuses to start without an OpenID Connect issuer or the
+//! storage: Trio serves nobody who has not signed in, in development too.
 
-use std::{future::Future, io, net::SocketAddr, pin::Pin, process::ExitCode, str::FromStr};
+// Built without a storage adapter, as for its own documentation, the crate has no
+// `Storage` to choose, so whatever follows that choice cannot be reached.
+#![cfg_attr(
+    not(any(feature = "embedded", feature = "postgres")),
+    allow(unreachable_code, unused_imports, unused_mut, unused_variables)
+)]
+
+use std::{
+    future::Future, io, net::SocketAddr, pin::Pin, process::ExitCode, str::FromStr, sync::Arc,
+};
 
 use axum::{Router, extract::DefaultBodyLimit};
-use sqlx::postgres::PgConnectOptions;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
-use trio_audit::Audit;
+use trio_audit::{Audit, AuditStore};
 use trio_core::{App, StartError, Store, TrustedProxies};
+use trio_guard::{Guard, GuardStore};
+use trio_identity::{Identity, IdentityStore};
 
-pub use trio_core::PoolPolicy;
-use trio_guard::Guard;
-use trio_identity::Identity;
+#[cfg(feature = "embedded")]
+pub use trio_embedded::EmbeddedPolicy;
+#[cfg(feature = "postgres")]
+pub use trio_postgres::PoolPolicy;
 
 pub use trio_audit::AuditPolicy;
 pub use trio_guard::{GuardPolicy, LimitPolicy, SwitchPolicy};
@@ -126,7 +146,7 @@ pub use trio_identity::{
 pub type AssembleFuture<'a> = Pin<Box<dyn Future<Output = Result<App, String>> + Send + 'a>>;
 
 /// What a profile has at hand when it assembles its application: the service has
-/// started listening, connected to the database, and read the sign-in configuration.
+/// started listening, opened the storage, and read the sign-in configuration.
 #[derive(Clone, Debug)]
 pub struct Assembly {
     store: Store,
@@ -145,7 +165,8 @@ impl Assembly {
         }
     }
 
-    /// The database, before any schema is applied.
+    /// The storage, before any schema is applied. A module reaches its adapter's
+    /// native access with [`Store::adapter`].
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -185,8 +206,39 @@ pub enum HardenedCore {
     Components,
 }
 
+/// Where the records are kept: the storage adapter a profile chooses. Each adapter is
+/// a feature of this crate, so a profile builds only the one it chooses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Storage {
+    /// One file the application opens itself, with no database server, named by the
+    /// file variable. Modules keep their records in tables of their own through
+    /// `trio_embedded::Embedded`; a module that brings SQL is refused at start. Writes
+    /// take turns as the policy says.
+    #[cfg(feature = "embedded")]
+    Embedded(EmbeddedPolicy),
+    /// A PostgreSQL server, named by the URL variable, through a pool of connections
+    /// kept as the policy says. Modules bring SQL schemas with
+    /// [`App::storage`](trio_core::App::storage) and run their SQL through
+    /// `trio_postgres::Postgres`.
+    #[cfg(feature = "postgres")]
+    Postgres(PoolPolicy),
+}
+
+impl Storage {
+    /// Checks that the adapter's values hold together.
+    pub fn validate(&self) -> Result<(), String> {
+        match *self {
+            #[cfg(feature = "embedded")]
+            Storage::Embedded(ref embedded) => embedded.validate(),
+            #[cfg(feature = "postgres")]
+            Storage::Postgres(ref pool) => pool.validate(),
+        }
+    }
+}
+
 /// An application built on Trio: its name, where its configuration comes from, its
-/// modules, and every policy value the hardened core keeps to.
+/// modules, where it keeps its records, and every policy value the hardened core keeps
+/// to.
 ///
 /// The methods have no default bodies: Trio holds no policy values, so an application
 /// states each of its own.
@@ -200,31 +252,30 @@ pub trait Profile {
     fn env_prefix(&self) -> &str;
 
     /// The application's modules, and its fallback and components if it brings any,
-    /// served behind the hardened core. It runs once the service listens, has
-    /// connected to the database, and has read the sign-in configuration, inside the
-    /// service's runtime, before any schema is applied. An error stops the start with
-    /// its message.
+    /// served behind the hardened core. It runs once the service listens, has opened
+    /// the storage, and has read the sign-in configuration, inside the service's
+    /// runtime, before any schema is applied. An error stops the start with its
+    /// message.
     fn assemble<'a>(&'a self, assembly: &'a Assembly) -> AssembleFuture<'a>;
+
+    /// Where the records are kept.
+    fn storage(&self) -> Storage;
 
     /// Where the hardened core comes from: Trio's engines with the profile's policies,
     /// or the application's own components.
     fn hardened_core(&self) -> HardenedCore;
 
-    /// The largest request body, how database connections are kept, and which
-    /// addresses the service may listen on.
+    /// The largest request body, and which addresses the service may listen on.
     fn service_policy(&self) -> ServicePolicy;
 }
 
-/// How the service takes requests and keeps its database connections. None of it can
-/// be off, so every value is required; Trio holds no values of its own and has no
-/// defaults.
+/// How the service takes requests. None of it can be off, so every value is required;
+/// Trio holds no values of its own and has no defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServicePolicy {
     /// The largest request body a handler reads, in bytes; a larger one answers 413.
     /// At least one.
     pub max_request_body_bytes: usize,
-    /// How the database connections are kept.
-    pub database: PoolPolicy,
     /// Which addresses the service may listen on.
     pub listen: Listen,
 }
@@ -234,7 +285,7 @@ pub struct ServicePolicy {
 pub enum Listen {
     /// Only a loopback address, such as `127.0.0.1` or `::1`: the service is reached
     /// through a reverse proxy on the same host. `serve` refuses any other bind
-    /// address before it listens or touches the database.
+    /// address before it listens or opens the storage.
     Loopback,
     /// Any address the bind address variable names.
     AnyAddress,
@@ -261,9 +312,6 @@ impl ServicePolicy {
         if self.max_request_body_bytes == 0 {
             problems.push("max_request_body_bytes must be at least 1".to_owned());
         }
-        if let Err(problem) = self.database.validate() {
-            problems.push(format!("database: {problem}"));
-        }
         if problems.is_empty() {
             Ok(())
         } else {
@@ -276,11 +324,15 @@ impl ServicePolicy {
 }
 
 /// The variable holding the PostgreSQL connection URL, after the profile's prefix and
-/// `_`. Required.
+/// `_`. Required with [`Storage::Postgres`].
 pub const DATABASE_URL_VARIABLE: &str = "DATABASE_URL";
 /// The variable holding the most database connections the application opens, at least
-/// 1, after the profile's prefix and `_`. Required.
+/// 1, after the profile's prefix and `_`. Required with [`Storage::Postgres`].
 pub const DATABASE_MAX_CONNECTIONS_VARIABLE: &str = "DATABASE_MAX_CONNECTIONS";
+/// The variable holding the path of the file the records are kept in, after the
+/// profile's prefix and `_`; the file is created when it does not exist. Required with
+/// [`Storage::Embedded`].
+pub const DATABASE_FILE_VARIABLE: &str = "DATABASE_FILE";
 /// The variable holding the socket address the application listens on, after the
 /// profile's prefix and `_`. Required.
 pub const BIND_ADDR_VARIABLE: &str = "BIND_ADDR";
@@ -315,7 +367,10 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
              then uppercase ASCII letters, digits, and underscores"
         ));
     }
-    let mut checks = vec![profile.service_policy().validate()];
+    let mut checks = vec![
+        profile.service_policy().validate(),
+        profile.storage().validate(),
+    ];
     if let HardenedCore::Engines {
         audit,
         sessions,
@@ -347,13 +402,14 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
 /// take it as an extractor.
 ///
 /// The profile is checked first; a profile that does not hold together stops the
-/// start before anything touches the database.
+/// start before anything touches the storage.
 ///
 /// With [`HardenedCore::Engines`], Trio adds identity, audit, and guard, built from the
 /// profile's policies, and every request also carries the audit trail. An `app` that
-/// brings components of its own is refused. Schemas are applied in the order
-/// `trio_identity`, `trio_audit`, `trio_guard`, then the modules' schemas in catalog
-/// order. Requests meet the layers from the outermost inward: guard limits, identity
+/// brings components of its own is refused. The engines keep their records through
+/// `store`'s adapter; with an adapter that keeps SQL schemas, they are applied in the
+/// order `trio_identity`, `trio_audit`, `trio_guard`, then the modules' schemas in
+/// catalog order. Requests meet the layers from the outermost inward: guard limits, identity
 /// authentication, guard admission, guard switches, and audit refusals.
 ///
 /// With [`HardenedCore::Components`], Trio adds no component and creates none of its
@@ -385,11 +441,19 @@ pub async fn hardened<P: Profile + ?Sized>(
                         .to_owned(),
                 ));
             }
-            let audit = Audit::new(store.clone(), audit).map_err(refused("audit"))?;
-            let identity = Identity::new(store.clone(), oidc, audit.clone(), sessions)
-                .map_err(refused("identity"))?;
-            let guard =
-                Guard::new(store.clone(), audit.clone(), guard).map_err(refused("guard"))?;
+            let records = EngineStores::of(&store).map_err(refused("storage"))?;
+            let audit =
+                Audit::new(store.clone(), records.audit, audit).map_err(refused("audit"))?;
+            let identity = Identity::new(
+                store.clone(),
+                records.identity,
+                oidc,
+                audit.clone(),
+                sessions,
+            )
+            .map_err(refused("identity"))?;
+            let guard = Guard::new(store.clone(), records.guard, audit.clone(), guard)
+                .map_err(refused("guard"))?;
             app.component(identity).component(audit).component(guard)
         }
         HardenedCore::Components => app,
@@ -400,16 +464,105 @@ pub async fn hardened<P: Profile + ?Sized>(
     )))
 }
 
+/// Where Trio's engines keep their records: the adapter of the store, seen through
+/// each engine's storage trait.
+struct EngineStores {
+    audit: Arc<dyn AuditStore>,
+    identity: Arc<dyn IdentityStore>,
+    guard: Arc<dyn GuardStore>,
+}
+
+impl EngineStores {
+    fn of(store: &Store) -> Result<EngineStores, String> {
+        #[cfg(feature = "embedded")]
+        if let Some(embedded) = store.adapter::<trio_embedded::Embedded>() {
+            return Ok(EngineStores {
+                audit: Arc::new(embedded.clone()),
+                identity: Arc::new(embedded.clone()),
+                guard: Arc::new(embedded.clone()),
+            });
+        }
+        #[cfg(feature = "postgres")]
+        if let Some(postgres) = store.adapter::<trio_postgres::Postgres>() {
+            return Ok(EngineStores {
+                audit: Arc::new(postgres.clone()),
+                identity: Arc::new(postgres.clone()),
+                guard: Arc::new(postgres.clone()),
+            });
+        }
+        Err(format!(
+            "Trio's engines cannot keep their records in {} storage; choose an adapter \
+             Trio offers",
+            store.name()
+        ))
+    }
+}
+
+/// Where the storage the profile chose is, read from the environment.
+#[derive(Clone, Debug)]
+pub enum StorageConfig {
+    /// The file the embedded adapter keeps the records in.
+    #[cfg(feature = "embedded")]
+    Embedded {
+        /// The file's path.
+        file: std::path::PathBuf,
+    },
+    /// The PostgreSQL database.
+    #[cfg(feature = "postgres")]
+    Postgres {
+        /// Where the database is.
+        options: Box<trio_postgres::sqlx::postgres::PgConnectOptions>,
+        /// The most connections to open.
+        max_connections: u32,
+    },
+}
+
+impl StorageConfig {
+    /// Opens the storage the configuration names, as the profile's choice says.
+    pub async fn open(self, storage: &Storage) -> io::Result<Store> {
+        match (self, storage) {
+            #[cfg(feature = "embedded")]
+            (StorageConfig::Embedded { file }, Storage::Embedded(policy)) => {
+                let embedded = trio_embedded::Embedded::open(&file, policy).map_err(|error| {
+                    io::Error::other(format!("cannot open {}: {error}", file.display()))
+                })?;
+                Ok(embedded.store())
+            }
+            #[cfg(feature = "postgres")]
+            (
+                StorageConfig::Postgres {
+                    options,
+                    max_connections,
+                },
+                Storage::Postgres(pool),
+            ) => {
+                let postgres = trio_postgres::Postgres::connect(*options, max_connections, pool)
+                    .await
+                    .map_err(|error| {
+                        let error = match error {
+                            trio_core::StorageError::Failed(error) => error.to_string(),
+                            other => other.to_string(),
+                        };
+                        io::Error::other(format!("could not connect to PostgreSQL: {error}"))
+                    })?;
+                Ok(postgres.store())
+            }
+            #[allow(unreachable_patterns)]
+            _ => Err(invalid(
+                "the storage configuration does not match the profile's storage".to_owned(),
+            )),
+        }
+    }
+}
+
 /// How the service is run, read from the environment variables named after the
 /// profile's prefix.
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The socket address to listen on.
     pub bind: SocketAddr,
-    /// The PostgreSQL database.
-    pub database: PgConnectOptions,
-    /// The most database connections to open.
-    pub database_max_connections: u32,
+    /// Where the records are kept.
+    pub storage: StorageConfig,
     /// The reverse proxies whose `X-Forwarded-For` header is believed.
     pub trusted_proxies: TrustedProxies,
     /// The log filter.
@@ -421,11 +574,13 @@ fn invalid(message: String) -> io::Error {
 }
 
 impl Config {
-    /// Reads the configuration through `read`, which returns a variable's value by its
-    /// full name, or `None` when it is not set. The OpenID Connect issuer is checked
-    /// first: nobody is served without signing in, so nothing else matters without it.
+    /// Reads the configuration for the profile's `storage` through `read`, which
+    /// returns a variable's value by its full name, or `None` when it is not set. The
+    /// OpenID Connect issuer is checked first: nobody is served without signing in, so
+    /// nothing else matters without it.
     pub fn from_variables(
         prefix: &str,
+        storage: &Storage,
         read: &dyn Fn(&str) -> io::Result<Option<String>>,
     ) -> io::Result<Config> {
         let name = |variable: &str| variable_name(prefix, variable);
@@ -445,36 +600,60 @@ impl Config {
                 name(ISSUER_VARIABLE)
             )));
         }
-        let url = read(DATABASE_URL_VARIABLE)?.ok_or_else(|| {
-            invalid(format!(
-                "set {} to the PostgreSQL database the application keeps its records in",
-                name(DATABASE_URL_VARIABLE)
-            ))
-        })?;
-        // The parser's message could repeat the URL and its password, so it is not shown.
-        let database = PgConnectOptions::from_str(&url).map_err(|_| {
-            invalid(format!(
-                "{} is not a PostgreSQL URL such as \
-                 postgres://user:password@host:5432/database",
-                name(DATABASE_URL_VARIABLE)
-            ))
-        })?;
-        let database_max_connections = read(DATABASE_MAX_CONNECTIONS_VARIABLE)?
-            .ok_or_else(|| {
-                invalid(format!(
-                    "set {} to the most database connections the application opens",
-                    name(DATABASE_MAX_CONNECTIONS_VARIABLE)
-                ))
-            })?
-            .parse::<u32>()
-            .ok()
-            .filter(|count| *count >= 1)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "{} must be a whole number of at least 1",
-                    name(DATABASE_MAX_CONNECTIONS_VARIABLE)
-                ))
-            })?;
+        let storage = match *storage {
+            #[cfg(feature = "embedded")]
+            Storage::Embedded(_) => {
+                let file = read(DATABASE_FILE_VARIABLE)?.ok_or_else(|| {
+                    invalid(format!(
+                        "set {} to the file the application keeps its records in",
+                        name(DATABASE_FILE_VARIABLE)
+                    ))
+                })?;
+                StorageConfig::Embedded {
+                    file: std::path::PathBuf::from(file),
+                }
+            }
+            #[cfg(feature = "postgres")]
+            Storage::Postgres(_) => {
+                let url = read(DATABASE_URL_VARIABLE)?.ok_or_else(|| {
+                    invalid(format!(
+                        "set {} to the PostgreSQL database the application keeps its records \
+                         in",
+                        name(DATABASE_URL_VARIABLE)
+                    ))
+                })?;
+                // The parser's message could repeat the URL and its password, so it is
+                // not shown.
+                let options = trio_postgres::sqlx::postgres::PgConnectOptions::from_str(&url)
+                    .map_err(|_| {
+                        invalid(format!(
+                            "{} is not a PostgreSQL URL such as \
+                             postgres://user:password@host:5432/database",
+                            name(DATABASE_URL_VARIABLE)
+                        ))
+                    })?;
+                let max_connections = read(DATABASE_MAX_CONNECTIONS_VARIABLE)?
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "set {} to the most database connections the application opens",
+                            name(DATABASE_MAX_CONNECTIONS_VARIABLE)
+                        ))
+                    })?
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|count| *count >= 1)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "{} must be a whole number of at least 1",
+                            name(DATABASE_MAX_CONNECTIONS_VARIABLE)
+                        ))
+                    })?;
+                StorageConfig::Postgres {
+                    options: Box::new(options),
+                    max_connections,
+                }
+            }
+        };
         let bind = read(BIND_ADDR_VARIABLE)?.ok_or_else(|| {
             invalid(format!(
                 "set {} to the socket address the application listens on",
@@ -506,8 +685,7 @@ impl Config {
         })?;
         Ok(Config {
             bind,
-            database,
-            database_max_connections,
+            storage,
             trusted_proxies,
             log,
         })
@@ -528,7 +706,7 @@ pub fn environment(name: &str) -> io::Result<Option<String>> {
 pub fn usage<P: Profile + ?Sized>(profile: &P) -> String {
     let prefix = profile.env_prefix();
     let name = |variable: &str| variable_name(prefix, variable);
-    let rows = [
+    let mut rows = vec![
         (name(ISSUER_VARIABLE), "OpenID Connect issuer (required)"),
         (
             name(CLIENT_ID_VARIABLE),
@@ -546,11 +724,23 @@ pub fn usage<P: Profile + ?Sized>(profile: &P) -> String {
             name(PUBLIC_URL_VARIABLE),
             "Address people open the application at (required)",
         ),
-        (name(DATABASE_URL_VARIABLE), "PostgreSQL URL (required)"),
-        (
-            name(DATABASE_MAX_CONNECTIONS_VARIABLE),
-            "Database pool size, at least 1 (required)",
-        ),
+    ];
+    match profile.storage() {
+        #[cfg(feature = "embedded")]
+        Storage::Embedded(_) => rows.push((
+            name(DATABASE_FILE_VARIABLE),
+            "File the records are kept in (required)",
+        )),
+        #[cfg(feature = "postgres")]
+        Storage::Postgres(_) => rows.extend([
+            (name(DATABASE_URL_VARIABLE), "PostgreSQL URL (required)"),
+            (
+                name(DATABASE_MAX_CONNECTIONS_VARIABLE),
+                "Database pool size, at least 1 (required)",
+            ),
+        ]),
+    }
+    rows.extend([
         (
             name(BIND_ADDR_VARIABLE),
             "Socket address to listen on (required)",
@@ -560,7 +750,7 @@ pub fn usage<P: Profile + ?Sized>(profile: &P) -> String {
             "Reverse proxies whose X-Forwarded-For is believed (none when unset)",
         ),
         (name(LOG_VARIABLE), "Log filter for stderr (required)"),
-    ];
+    ]);
     let width = rows.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
     let mut text = format!(
         "{} on Trio\n\nUsage: <program> <command>\n\nCommands:\n  serve       Serve the application behind the hardened core\n  help        Show this help\n  --version   Show the version\n\nConfiguration comes from the environment:\n",
@@ -616,9 +806,9 @@ pub fn serve<P: Profile + ?Sized>(
     read: &dyn Fn(&str) -> io::Result<Option<String>>,
 ) -> io::Result<()> {
     // Refuse before starting anything: a profile that does not hold together, or a
-    // configuration without an issuer or a database, serves nobody.
+    // configuration without an issuer or the storage, serves nobody.
     validate(profile).map_err(invalid)?;
-    let config = Config::from_variables(profile.env_prefix(), read)?;
+    let config = Config::from_variables(profile.env_prefix(), &profile.storage(), read)?;
     profile
         .service_policy()
         .listen
@@ -655,13 +845,7 @@ async fn run_service<P: Profile + ?Sized>(
         })?;
     let bound = listener.local_addr()?;
     let oidc = OidcConfig::from_variables(profile.env_prefix(), read)?;
-    let store = Store::connect(
-        config.database,
-        config.database_max_connections,
-        &profile.service_policy().database,
-    )
-    .await
-    .map_err(io::Error::other)?;
+    let store = config.storage.open(&profile.storage()).await?;
     let assembly = Assembly::new(store, oidc, bound);
     let app = profile
         .assemble(&assembly)

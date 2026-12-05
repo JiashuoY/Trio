@@ -1,16 +1,12 @@
-//! Test support, with the `testing` feature: a fresh PostgreSQL database per test,
+//! Test support, with the `testing` feature: a storage adapter that keeps nothing,
 //! actors, an authenticator that trusts a test header, and a request builder.
 //!
-//! Tests that need PostgreSQL read the server from `TRIO_TEST_DATABASE_URL`, an account
-//! allowed to create databases, and panic when it is not set: they are never skipped
-//! quietly.
+//! The adapters' own crates bring test support for real storage.
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    process,
     str::FromStr,
-    sync::atomic::{AtomicUsize, Ordering},
-    thread,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use axum::{
@@ -22,10 +18,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::Value;
-use sqlx::{
-    AssertSqlSafe, Connection, PgConnection,
-    postgres::{PgConnectOptions, PgPoolOptions},
-};
 use tower::ServiceExt;
 
 use crate::{
@@ -33,96 +25,66 @@ use crate::{
     app::{Catalog, is_public},
     component::{Component, Stage},
     error::ApiError,
-    storage::Store,
+    storage::{Adapter, Schema, StorageError, StorageFuture, Store, Transaction},
 };
 
-/// The variable naming the PostgreSQL server tests create their databases on, such as
-/// `postgres://trio:trio@127.0.0.1:5432/postgres`.
-pub const TEST_DATABASE_URL_VARIABLE: &str = "TRIO_TEST_DATABASE_URL";
-
-static NEXT_DATABASE: AtomicUsize = AtomicUsize::new(0);
-
-/// A database that exists for the lifetime of one test, dropped when it is.
-pub struct TestDatabase {
-    server: PgConnectOptions,
-    name: String,
+/// A storage adapter for tests of the application's composition: it remembers the
+/// schemas it was asked to prepare and keeps no records. Clones share what they
+/// remember.
+#[derive(Clone, Debug, Default)]
+pub struct TestAdapter {
+    applied: Arc<Mutex<Vec<String>>>,
 }
 
-impl TestDatabase {
-    /// Creates an empty database named after the process and a counter.
-    pub async fn new() -> Self {
-        let url = std::env::var(TEST_DATABASE_URL_VARIABLE).unwrap_or_else(|_| {
-            panic!(
-                "set {TEST_DATABASE_URL_VARIABLE} to a PostgreSQL URL whose account can create \
-                 databases, for example postgres://trio:trio@127.0.0.1:5432/postgres"
-            )
-        });
-        let server = PgConnectOptions::from_str(&url)
-            .unwrap_or_else(|error| panic!("{TEST_DATABASE_URL_VARIABLE} is invalid: {error}"));
-        let name = format!(
-            "trio_test_{}_{}",
-            process::id(),
-            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
-        );
-        let mut connection = PgConnection::connect_with(&server)
-            .await
-            .expect("connect to the test database server");
-        sqlx::query(AssertSqlSafe(format!(
-            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
-        )))
-        .execute(&mut connection)
-        .await
-        .expect("remove a stale test database");
-        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(&mut connection)
-            .await
-            .expect("create a test database");
-        let _ = connection.close().await;
-        Self { server, name }
+impl TestAdapter {
+    /// A store kept by a new adapter, and the adapter to look into.
+    pub fn store() -> (Store, TestAdapter) {
+        let adapter = TestAdapter::default();
+        (Store::new(adapter.clone()), adapter)
     }
 
-    /// How to connect to the database.
-    pub fn options(&self) -> PgConnectOptions {
-        self.server.clone().database(&self.name)
-    }
-
-    /// A new pool of five connections and no schemas applied, as a freshly restarted
-    /// process would have.
-    pub async fn store(&self) -> Store {
-        let pool = PgPoolOptions::new()
-            .max_connections(5)
-            .connect_with(self.options())
-            .await
-            .expect("connect to the test database");
-        Store::from_pool(pool)
+    /// The names of the schemas prepared so far, in order.
+    pub fn applied(&self) -> Vec<String> {
+        self.applied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
-impl Drop for TestDatabase {
-    fn drop(&mut self) {
-        let server = self.server.clone();
-        let name = self.name.clone();
-        // The test's runtime may be the one dropping this value, so drop the database
-        // from a separate thread with its own runtime.
-        let result = thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("build a cleanup runtime")
-                .block_on(async move {
-                    let mut connection = PgConnection::connect_with(&server).await?;
-                    sqlx::query(AssertSqlSafe(format!(
-                        "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
-                    )))
-                    .execute(&mut connection)
-                    .await?;
-                    connection.close().await
-                })
+/// A transaction of the [`TestAdapter`], which keeps nothing.
+#[derive(Debug)]
+pub struct TestTransaction;
+
+impl Transaction for TestTransaction {
+    fn commit(self: Box<Self>) -> StorageFuture<'static, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl Adapter for TestAdapter {
+    fn name(&self) -> &'static str {
+        "test"
+    }
+
+    fn apply<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(schema) = schemas
+                .iter()
+                .find(|schema| !crate::storage::valid_schema_name(&schema.name))
+            {
+                return Err(StorageError::InvalidName(schema.name.clone()));
+            }
+            self.applied
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(schemas.iter().map(|schema| schema.name.clone()));
+            Ok(())
         })
-        .join();
-        if !matches!(result, Ok(Ok(()))) && !thread::panicking() {
-            eprintln!("could not drop test database {}", self.name);
-        }
+    }
+
+    fn begin(&self) -> StorageFuture<'_, Box<dyn Transaction>> {
+        Box::pin(async { Ok(Box::new(TestTransaction) as Box<dyn Transaction>) })
     }
 }
 

@@ -1,0 +1,35 @@
+[package]
+name = "trio-postgres"
+description = "The PostgreSQL storage adapter of Trio: Trio's records in PostgreSQL schemas, and the connection pool for modules."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[features]
+# A fresh database per test; needs TRIO_TEST_DATABASE_URL.
+testing = []
+
+[dependencies]
+trio-core.workspace = true
+trio-audit.workspace = true
+trio-identity.workspace = true
+trio-guard.workspace = true
+axum.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+trio-core = { workspace = true, features = ["testing"] }
+trio-audit = { workspace = true, features = ["testing"] }
+trio-identity = { workspace = true, features = ["testing"] }
+trio-guard = { workspace = true, features = ["testing"] }
+trio-postgres = { path = ".", features = ["testing"] }
+tower.workspace = true
+
+[lints]
+workspace = true
