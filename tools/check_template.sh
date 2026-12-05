@@ -134,6 +134,7 @@ fill_always_on() {
     fill "$1" acquire_timeout 'Duration::from_secs(17)'
     fill "$1" connection_idle_timeout 'Some(Duration::from_secs(444))'
     fill "$1" connection_max_lifetime 'None'
+    fill "$1" listen 'Listen::Loopback'
 }
 
 # Builds the copy at $1 and checks that its profile holds together: `serve` checks the

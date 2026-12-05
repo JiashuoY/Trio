@@ -1,23 +1,31 @@
 //! The whole hardened core end to end: `trio::hardened` composing identity, audit, and
 //! guard around a sample module, against a fresh PostgreSQL database and an in-process
-//! OpenID Connect provider. The last tests run the command a profile's `main` hands
-//! over to, with a made-up environment.
+//! OpenID Connect provider, or keeping the components an application brings itself.
+//! Other tests run the command a profile's `main` hands over to, with a made-up
+//! environment.
 
-use std::{collections::HashMap, io, process::ExitCode, time::Duration};
+use std::{
+    collections::HashMap, io, net::SocketAddr, process::ExitCode, sync::Mutex, time::Duration,
+};
 
 use axum::{
     Json, Router,
-    extract::Query,
+    extract::{Query, Request},
     http::{Method, StatusCode, header::RETRY_AFTER},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use serde_json::{Value, json};
-use trio::{Config, PoolPolicy, Profile, ServicePolicy};
+use trio::{
+    AssembleFuture, Assembly, Config, HardenedCore, Listen, OidcConfig, PoolPolicy, Profile,
+    ServicePolicy,
+};
 use trio_audit::{Audit, AuditPolicy, Change};
 use trio_core::{
-    Actor, ApiError, App, ClientAddress, MAX_MODULE_ID_CHARS, Module, StartError, Status,
-    StorageError, Store,
-    testing::{Call, Reply, TestDatabase},
+    Actor, ApiError, App, Catalog, ClientAddress, Component, MAX_MODULE_ID_CHARS, Module, Stage,
+    StartError, Status, StorageError, Store, is_public,
+    testing::{Call, Reply, TestDatabase, member},
 };
 use trio_guard::GuardPolicy;
 use trio_identity::SessionPolicy;
@@ -38,26 +46,23 @@ impl Profile for TestProfile {
         "TRIO_TEST"
     }
 
-    fn app(&self) -> App {
-        App::new()
+    fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
+        Box::pin(async { Ok(App::new()) })
     }
 
-    fn audit_policy(&self) -> AuditPolicy {
-        AuditPolicy::for_tests()
-    }
-
-    fn session_policy(&self) -> SessionPolicy {
-        SessionPolicy::for_tests()
-    }
-
-    fn guard_policy(&self) -> GuardPolicy {
-        GuardPolicy::for_tests()
+    fn hardened_core(&self) -> HardenedCore {
+        HardenedCore::Engines {
+            audit: AuditPolicy::for_tests(),
+            sessions: SessionPolicy::for_tests(),
+            guard: GuardPolicy::for_tests(),
+        }
     }
 
     fn service_policy(&self) -> ServicePolicy {
         ServicePolicy {
             max_request_body_bytes: 3_210,
             database: PoolPolicy::for_tests(),
+            listen: Listen::AnyAddress,
         }
     }
 }
@@ -576,9 +581,9 @@ impl Custom {
     fn new() -> Custom {
         Custom {
             prefix: "ACME",
-            audit: TestProfile.audit_policy(),
-            session: TestProfile.session_policy(),
-            guard: TestProfile.guard_policy(),
+            audit: AuditPolicy::for_tests(),
+            session: SessionPolicy::for_tests(),
+            guard: GuardPolicy::for_tests(),
             service: TestProfile.service_policy(),
         }
     }
@@ -593,20 +598,16 @@ impl Profile for Custom {
         self.prefix
     }
 
-    fn app(&self) -> App {
-        application(GREETINGS_SQL)
+    fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
+        Box::pin(async { Ok(application(GREETINGS_SQL)) })
     }
 
-    fn audit_policy(&self) -> AuditPolicy {
-        self.audit.clone()
-    }
-
-    fn session_policy(&self) -> SessionPolicy {
-        self.session.clone()
-    }
-
-    fn guard_policy(&self) -> GuardPolicy {
-        self.guard.clone()
+    fn hardened_core(&self) -> HardenedCore {
+        HardenedCore::Engines {
+            audit: self.audit.clone(),
+            sessions: self.session.clone(),
+            guard: self.guard.clone(),
+        }
     }
 
     fn service_policy(&self) -> ServicePolicy {
@@ -696,7 +697,7 @@ fn a_profile_that_does_not_hold_together_serves_nothing() {
     let broken = Custom {
         session: SessionPolicy {
             idle_timeout: Duration::ZERO,
-            ..TestProfile.session_policy()
+            ..SessionPolicy::for_tests()
         },
         ..Custom::new()
     };
@@ -751,7 +752,7 @@ fn the_audit_trail_must_have_room_for_the_hardened_cores_own_events() {
     let short = Custom {
         audit: AuditPolicy {
             max_target_chars: MAX_MODULE_ID_CHARS - 1,
-            ..TestProfile.audit_policy()
+            ..AuditPolicy::for_tests()
         },
         ..Custom::new()
     };
@@ -762,10 +763,10 @@ fn the_audit_trail_must_have_room_for_the_hardened_cores_own_events() {
     let reasons = Custom {
         guard: GuardPolicy {
             switches: Some(trio_guard::SwitchPolicy {
-                max_reason_chars: TestProfile.audit_policy().max_detail_bytes,
+                max_reason_chars: AuditPolicy::for_tests().max_detail_bytes,
                 ..trio_guard::SwitchPolicy::for_tests()
             }),
-            ..TestProfile.guard_policy()
+            ..GuardPolicy::for_tests()
         },
         ..Custom::new()
     };
@@ -803,7 +804,7 @@ async fn hardened_refuses_a_profile_that_does_not_hold_together() {
     let broken = Custom {
         audit: AuditPolicy {
             max_detail_bytes: 0,
-            ..TestProfile.audit_policy()
+            ..AuditPolicy::for_tests()
         },
         ..Custom::new()
     };
@@ -907,4 +908,413 @@ fn the_command_explains_its_usage() {
     ] {
         assert!(usage.contains(variable), "{variable}: {usage}");
     }
+}
+
+/// The header the made-up sign-in below trusts: the ID of the member acting.
+const MADE_UP_PERSON: &str = "x-made-up-person";
+
+/// A component for these tests alone, standing in for an application's own sign-in: it
+/// trusts the `x-made-up-person` header and answers 401 without it, except on public
+/// paths.
+struct HeaderAuthentication;
+
+impl Component for HeaderAuthentication {
+    fn name(&self) -> &'static str {
+        "header-authentication"
+    }
+
+    fn stages(&self) -> &'static [Stage] {
+        &[Stage::Authentication]
+    }
+
+    fn wrap(&self, stage: Stage, router: Router, _catalog: Catalog) -> Router {
+        match stage {
+            Stage::Authentication => router.layer(middleware::from_fn(header_authenticate)),
+            _ => router,
+        }
+    }
+}
+
+async fn header_authenticate(mut request: Request, next: Next) -> Response {
+    let person = request
+        .headers()
+        .get(MADE_UP_PERSON)
+        .and_then(|value| value.to_str().ok())
+        .map(member);
+    match person {
+        Some(actor) => {
+            request.extensions_mut().insert(actor);
+        }
+        None if is_public(request.uri().path()) => {}
+        None => return ApiError::unauthenticated().into_response(),
+    }
+    next.run(request).await
+}
+
+/// A profile whose application brings its own hardened-core components.
+struct OwnCore;
+
+impl Profile for OwnCore {
+    fn name(&self) -> &str {
+        "Own core"
+    }
+
+    fn env_prefix(&self) -> &str {
+        "OWN_CORE"
+    }
+
+    fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
+        Box::pin(async { Ok(application(GREETINGS_SQL).component(HeaderAuthentication)) })
+    }
+
+    fn hardened_core(&self) -> HardenedCore {
+        HardenedCore::Components
+    }
+
+    fn service_policy(&self) -> ServicePolicy {
+        TestProfile.service_policy()
+    }
+}
+
+/// A sign-in configuration nobody signs in through, for profiles that bring their own.
+fn unused_oidc() -> OidcConfig {
+    OidcConfig {
+        issuer: "http://127.0.0.1:1/realms/nowhere".to_owned(),
+        client_id: "nobody".to_owned(),
+        client_secret: "nothing".to_owned(),
+        public_url: "http://127.0.0.1:1".to_owned(),
+        admin_group: "nobody".to_owned(),
+    }
+}
+
+async fn trio_schemas(store: &Store) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT schema_name::text FROM information_schema.schemata \
+         WHERE schema_name LIKE 'trio\\_%' ORDER BY schema_name",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap()
+}
+
+/// What a profile assembles, handed a store, an unused sign-in configuration, and a
+/// made-up address.
+async fn assembled<P: Profile>(profile: &P, store: &Store) -> App {
+    let assembly = Assembly::new(store.clone(), unused_oidc(), "127.0.0.1:1".parse().unwrap());
+    profile.assemble(&assembly).await.unwrap()
+}
+
+fn fallback() -> axum::routing::MethodRouter {
+    get(|| async { "the application's fallback" })
+}
+
+#[tokio::test]
+async fn an_application_may_bring_its_own_hardened_core() {
+    let database = TestDatabase::new().await;
+    let store = database.store().await;
+    let app = assembled(&OwnCore, &store)
+        .await
+        .fallback_service(fallback());
+    let router = trio::hardened(&OwnCore, app, store.clone(), unused_oidc())
+        .await
+        .unwrap();
+
+    // Its own sign-in decides who is served.
+    let anonymous = Call::get("/api/v1/greetings").send(&router).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    let listed = Call::get("/api/v1/greetings")
+        .header(MADE_UP_PERSON, "ben")
+        .send(&router)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body, json!({"greetings": []}));
+    let catalog = Call::get("/api/v1/modules")
+        .header(MADE_UP_PERSON, "ben")
+        .send(&router)
+        .await;
+    assert_eq!(catalog.body[0]["id"], "greetings");
+    assert_eq!(
+        Call::get("/health/live").send(&router).await.status,
+        StatusCode::OK
+    );
+
+    // The fallback answers unclaimed paths, outside Trio's prefixes, to whom the
+    // application's sign-in lets through.
+    let page = Call::get("/reports/weekly")
+        .header(MADE_UP_PERSON, "ben")
+        .send(&router)
+        .await;
+    assert_eq!(page.body, json!("the application's fallback"));
+    let refused = Call::get("/reports/weekly").send(&router).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    for path in ["/auth/x", "/health/x", "/api/v1/trio/x"] {
+        let reply = Call::get(path)
+            .header(MADE_UP_PERSON, "ben")
+            .send(&router)
+            .await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(reply.code(), "not_found", "{path}");
+    }
+
+    // Trio built none of its engines, so none of their schemas exist.
+    assert!(trio_schemas(&store).await.is_empty());
+    // Trio's identity endpoints are not there either.
+    let me = Call::get("/api/v1/trio/identity/me")
+        .header(MADE_UP_PERSON, "ben")
+        .send(&router)
+        .await;
+    assert_eq!(me.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_application_core_without_sign_in_serves_nothing() {
+    let database = TestDatabase::new().await;
+    let store = database.store().await;
+    let started = trio::hardened(
+        &OwnCore,
+        application(GREETINGS_SQL),
+        store.clone(),
+        unused_oidc(),
+    )
+    .await;
+    match started {
+        Err(StartError::App(error)) => assert!(
+            error.to_string().contains("authenticates requests"),
+            "{error}"
+        ),
+        other => panic!("expected a refused application, got {:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn trios_engines_do_not_mix_with_an_applications_own_components() {
+    let provider = FakeProvider::start().await;
+    let database = TestDatabase::new().await;
+    let store = database.store().await;
+    let started = trio::hardened(
+        &TestProfile,
+        application(GREETINGS_SQL).component(HeaderAuthentication),
+        store.clone(),
+        provider.config(PUBLIC_URL),
+    )
+    .await;
+    match started {
+        Err(StartError::Component { component, message }) => {
+            assert_eq!(component, "profile");
+            assert!(message.contains("HardenedCore::Components"), "{message}");
+        }
+        other => panic!("expected a refused application, got {:?}", other.err()),
+    }
+    assert!(trio_schemas(&store).await.is_empty());
+}
+
+#[tokio::test]
+async fn with_trios_engines_the_fallback_is_behind_sign_in() {
+    let provider = FakeProvider::start().await;
+    let database = TestDatabase::new().await;
+    let store = database.store().await;
+    let router = trio::hardened(
+        &TestProfile,
+        application(GREETINGS_SQL).fallback_service(fallback()),
+        store.clone(),
+        provider.config(PUBLIC_URL),
+    )
+    .await
+    .unwrap();
+    let anonymous = Call::get("/reports/weekly").send(&router).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.code(), "unauthenticated");
+    let ben = provider.sign_in(&router, &ben()).await.unwrap();
+    let page = Call::get("/reports/weekly")
+        .header("cookie", &ben)
+        .send(&router)
+        .await;
+    assert_eq!(page.body, json!("the application's fallback"));
+    for path in ["/auth/x", "/health/x", "/api/v1/trio/x"] {
+        let reply = Call::get(path).header("cookie", &ben).send(&router).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(reply.code(), "not_found", "{path}");
+    }
+    assert_eq!(
+        trio_schemas(&store).await,
+        ["trio_audit", "trio_guard", "trio_identity"]
+    );
+}
+
+/// What a profile saw when it assembled its application: whether the store answered,
+/// the issuer, and the address.
+type Seen = (bool, String, SocketAddr);
+
+/// A profile that records what it was handed, then refuses to assemble.
+struct Refusing {
+    seen: Mutex<Option<Seen>>,
+}
+
+impl Profile for Refusing {
+    fn name(&self) -> &str {
+        "Refusing"
+    }
+
+    fn env_prefix(&self) -> &str {
+        "REFUSING"
+    }
+
+    fn assemble<'a>(&'a self, assembly: &'a Assembly) -> AssembleFuture<'a> {
+        Box::pin(async move {
+            let answer: Result<i32, _> = sqlx::query_scalar("SELECT 1")
+                .fetch_one(assembly.store().pool())
+                .await;
+            *self.seen.lock().unwrap() = Some((
+                answer.is_ok_and(|one| one == 1),
+                assembly.oidc().issuer.clone(),
+                assembly.address(),
+            ));
+            Err("the made-up records could not be loaded".to_owned())
+        })
+    }
+
+    fn hardened_core(&self) -> HardenedCore {
+        TestProfile.hardened_core()
+    }
+
+    fn service_policy(&self) -> ServicePolicy {
+        TestProfile.service_policy()
+    }
+}
+
+fn test_database_url() -> String {
+    std::env::var("TRIO_TEST_DATABASE_URL")
+        .expect("set TRIO_TEST_DATABASE_URL to a PostgreSQL URL for the tests")
+}
+
+fn service_environment(
+    prefix: &str,
+    database_url: &str,
+    bind: &str,
+) -> impl Fn(&str) -> io::Result<Option<String>> + use<> {
+    let variables: Vec<(String, String)> = [
+        ("OIDC_ISSUER", "http://127.0.0.1:1/realms/made-up"),
+        ("OIDC_CLIENT_ID", "made-up"),
+        ("OIDC_CLIENT_SECRET", "made-up-secret"),
+        ("ADMIN_GROUP", "made-up-administrators"),
+        ("PUBLIC_URL", "http://127.0.0.1:1"),
+        ("DATABASE_URL", database_url),
+        ("DATABASE_MAX_CONNECTIONS", "2"),
+        ("BIND_ADDR", bind),
+        ("LOG", "warn"),
+    ]
+    .into_iter()
+    .map(|(name, value)| (format!("{prefix}_{name}"), value.to_owned()))
+    .collect();
+    let variables: Vec<(&str, &str)> = variables
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    environment(&variables)
+}
+
+/// Set in the copy of the test process that
+/// [`the_profile_assembles_on_the_started_service_and_may_refuse`] starts to watch its
+/// standard output.
+const REFUSING_CHILD_VARIABLE: &str = "TRIO_TEST_REFUSING_CHILD";
+
+#[test]
+fn the_profile_assembles_on_the_started_service_and_may_refuse() {
+    if std::env::var_os(REFUSING_CHILD_VARIABLE).is_some() {
+        assembly_refusal_stops_the_start();
+        return;
+    }
+    // Run the start in a copy of this test process, so its standard output can show
+    // that no banner was printed.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "the_profile_assembles_on_the_started_service_and_may_refuse",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(REFUSING_CHILD_VARIABLE, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+    assert!(!stdout.contains("listening at"), "{stdout}");
+}
+
+fn assembly_refusal_stops_the_start() {
+    let profile = Refusing {
+        seen: Mutex::new(None),
+    };
+    let read = service_environment("REFUSING", &test_database_url(), "127.0.0.1:0");
+    let error = trio::serve(&profile, &read).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the made-up records could not be loaded"),
+        "{error}"
+    );
+    let (store_answered, issuer, address) = profile.seen.lock().unwrap().clone().unwrap();
+    assert!(store_answered);
+    assert_eq!(issuer, "http://127.0.0.1:1/realms/made-up");
+    // The bound address, with the port the system chose.
+    assert_eq!(address.ip().to_string(), "127.0.0.1");
+    assert_ne!(address.port(), 0);
+    assert_eq!(
+        trio::run(&profile, &arguments(&["serve"]), &read),
+        ExitCode::FAILURE
+    );
+}
+
+#[test]
+fn a_loopback_profile_refuses_any_other_bind_address() {
+    let profile = Custom {
+        service: ServicePolicy {
+            listen: Listen::Loopback,
+            ..TestProfile.service_policy()
+        },
+        ..Custom::new()
+    };
+    // Nothing listens on port 1, so reaching the database would fail differently.
+    let unreachable = "postgres://trio:trio@127.0.0.1:1/trio";
+    for bind in ["0.0.0.0:0", "[::]:0", "192.0.2.1:8000"] {
+        let error =
+            trio::serve(&profile, &service_environment("ACME", unreachable, bind)).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("ACME_BIND_ADDR"), "{bind}: {error}");
+        assert!(error.contains("loopback"), "{bind}: {error}");
+    }
+    // A loopback address passes the check: the service listens and goes on to the
+    // database, which nothing answers.
+    let error = trio::serve(
+        &profile,
+        &service_environment("ACME", unreachable, "127.0.0.1:0"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.starts_with("could not connect to PostgreSQL"),
+        "{error}"
+    );
+    // A host without IPv6 cannot listen on ::1; either way the check let it through.
+    let error = trio::serve(
+        &profile,
+        &service_environment("ACME", unreachable, "[::1]:0"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.starts_with("could not connect to PostgreSQL")
+            || error.starts_with("cannot listen on [::1]:0"),
+        "{error}"
+    );
+    assert_eq!(
+        Listen::Loopback.check("[::ffff:127.0.0.1]:80".parse().unwrap(), "ACME_BIND_ADDR"),
+        Ok(())
+    );
+    assert_eq!(
+        Listen::AnyAddress.check("0.0.0.0:80".parse().unwrap(), "ACME_BIND_ADDR"),
+        Ok(())
+    );
 }

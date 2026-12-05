@@ -51,8 +51,9 @@ pub(crate) const MAX_NAME_CHARS: usize = 200;
 /// The longest email address there can be.
 const MAX_EMAIL_CHARS: usize = 254;
 
-/// How Trio reaches the OpenID Connect provider.
-#[derive(Clone, Debug)]
+/// How Trio reaches the OpenID Connect provider. Its `Debug` output hides the client
+/// secret.
+#[derive(Clone)]
 pub struct OidcConfig {
     /// The provider's issuer, without a trailing slash.
     pub issuer: String,
@@ -64,6 +65,19 @@ pub struct OidcConfig {
     pub public_url: String,
     /// The provider group whose members are administrators.
     pub admin_group: String,
+}
+
+impl std::fmt::Debug for OidcConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OidcConfig")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<hidden>")
+            .field("public_url", &self.public_url)
+            .field("admin_group", &self.admin_group)
+            .finish()
+    }
 }
 
 fn invalid(message: String) -> io::Error {
@@ -635,6 +649,18 @@ mod tests {
         (ADMIN_GROUP_VARIABLE, "acme-administrators"),
         (PUBLIC_URL_VARIABLE, PUBLIC),
     ];
+
+    #[test]
+    fn debug_output_hides_the_client_secret() {
+        let mut variables = REQUIRED.to_vec();
+        variables.retain(|(variable, _)| *variable != CLIENT_SECRET_VARIABLE);
+        variables.push((CLIENT_SECRET_VARIABLE, "made-up-client-secret"));
+        let config = from(&variables).unwrap();
+        let printed = format!("{config:?}");
+        assert!(!printed.contains("made-up-client-secret"), "{printed}");
+        assert!(printed.contains("client_secret: \"<hidden>\""), "{printed}");
+        assert!(printed.contains("acme-administrators"), "{printed}");
+    }
 
     #[test]
     fn the_issuer_client_administrators_group_and_public_url_are_required() {

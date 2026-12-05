@@ -8,6 +8,7 @@ use serde::Serialize;
 
 /// The public description of one module boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct Module {
     /// Stable kebab-case identifier, also the name of the module's notes page.
     pub id: &'static str,
@@ -25,6 +26,7 @@ pub struct Module {
 
 /// Whether a module serves features.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     /// The module serves features.
@@ -180,5 +182,33 @@ mod tests {
             module("notes-archive", Some("/api/v1/notes-archive")),
         ];
         assert!(check_modules(&modules).is_empty());
+    }
+
+    #[cfg(feature = "schemars")]
+    #[test]
+    fn the_json_schema_lists_every_field() {
+        let schema = serde_json::to_value(schemars::schema_for!(Module)).unwrap();
+        let mut properties: Vec<&str> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        properties.sort_unstable();
+        assert_eq!(
+            properties,
+            [
+                "api_prefix",
+                "id",
+                "name",
+                "requirements",
+                "status",
+                "summary"
+            ]
+        );
+        let status = serde_json::to_string(&schemars::schema_for!(Status)).unwrap();
+        for value in ["\"active\"", "\"planned\""] {
+            assert!(status.contains(value), "{value}: {status}");
+        }
     }
 }
