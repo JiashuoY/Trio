@@ -151,7 +151,7 @@ use trio_identity::{Identity, IdentityStore};
 #[cfg(feature = "embedded")]
 pub use trio_embedded::EmbeddedPolicy;
 #[cfg(feature = "postgres")]
-pub use trio_postgres::PoolPolicy;
+pub use trio_postgres::{PoolPolicy, RefusedRoles};
 
 pub use trio_audit::AuditPolicy;
 pub use trio_guard::{GuardPolicy, LimitPolicy, LockdownPolicy, SwitchPolicy};
@@ -301,7 +301,8 @@ pub enum Storage {
     #[cfg(feature = "embedded")]
     Embedded(EmbeddedPolicy),
     /// A PostgreSQL server, named by the URL variable, through a pool of connections
-    /// kept as the policy says. Modules bring their SQL with
+    /// kept as the policy says, which refuses to open when it connects as a role the
+    /// policy refuses. Modules bring their SQL with
     /// [`App::postgres_sql`](trio_core::App::postgres_sql) and run their SQL through
     /// `trio_postgres::Postgres`; a module that brings only tables is refused at start.
     #[cfg(feature = "postgres")]
@@ -760,6 +761,10 @@ impl StorageConfig {
                     .await
                     .map_err(|error| {
                         let error = match error {
+                            // A refusal says itself what to do.
+                            trio_core::StorageError::Refused(message) => {
+                                return io::Error::other(message);
+                            }
                             trio_core::StorageError::Failed(error) => error.to_string(),
                             other => other.to_string(),
                         };

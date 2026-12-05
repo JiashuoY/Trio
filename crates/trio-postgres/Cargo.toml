@@ -9,7 +9,9 @@ repository.workspace = true
 readme = "../../README.md"
 
 [features]
-# A fresh database per test; needs TRIO_TEST_DATABASE_URL.
+# Test helpers: a fresh database per test, which needs TRIO_TEST_DATABASE_URL, and
+# checks of the schemas, tables, row-level security, and triggers a database holds, for
+# an application's tests too.
 testing = []
 
 [dependencies]

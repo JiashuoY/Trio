@@ -59,6 +59,11 @@ const ENV_PREFIX: &str = compile_error!("choose the prefix of the environment va
 //     closed: `Some(duration)`, above zero, or `None` to keep unused connections open.
 //   - `connection_max_lifetime`: how long a connection is used before it is replaced:
 //     `Some(duration)`, above zero, or `None` to keep it while it works.
+//   - `refused_roles`: `trio::RefusedRoles { superuser, bypass_row_level_security }`:
+//     whether to refuse to connect as a superuser, and as a role with BYPASSRLS.
+//     Row-level security, if the modules' SQL uses it, holds for neither, and a
+//     superuser can switch triggers off. `true` refuses; `false` leaves that protection
+//     off.
 
 const STORAGE: Storage = compile_error!("choose where the application keeps its records");
 

@@ -1,6 +1,7 @@
 //! The PostgreSQL adapter against a fresh database per test: schemas and their reset,
-//! the append-only audit trail, and Trio's engines keeping their records through it,
-//! composed with `App::start`. Needs `TRIO_TEST_DATABASE_URL`.
+//! refused database roles, the schema checks it offers tests, the append-only audit
+//! trail, and Trio's engines keeping their records through it, composed with
+//! `App::start`. Needs `TRIO_TEST_DATABASE_URL`.
 
 use std::sync::Arc;
 
@@ -21,7 +22,11 @@ use trio_identity::{
     AccountInput, Identity, LocalAccountConfig, SessionPolicy, SignIn, SignInConfig,
     testing::{Account, FakeProvider, PUBLIC_URL, account},
 };
-use trio_postgres::{Postgres, sqlx, testing::TestDatabase};
+use trio_postgres::{
+    PoolPolicy, Postgres, RefusedRoles,
+    sqlx::{self, Connection},
+    testing::{self, TestDatabase},
+};
 
 fn schema(name: &str, sql: &'static str) -> Schema {
     Schema {
@@ -350,6 +355,272 @@ async fn concurrent_starts_both_succeed() {
     let (left, right) = tokio::join!(one.apply(&schemas), two.apply(&schemas));
     left.unwrap();
     right.unwrap();
+}
+
+#[tokio::test]
+async fn refused_roles_follow_the_policy() {
+    let database = TestDatabase::new().await;
+    let brought = database.postgres().await;
+    let (role, rolsuper, rolbypassrls): (String, bool, bool) = sqlx::query_as(
+        "SELECT current_user::text, rolsuper, rolbypassrls FROM pg_roles \
+         WHERE rolname = current_user",
+    )
+    .fetch_one(brought.pool())
+    .await
+    .unwrap();
+    // The test role decides which branch runs: CI connects as a superuser, which also
+    // has BYPASSRLS, and a local ordinary role is refused by no policy.
+    for (superuser, bypass_row_level_security) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let refused_roles = RefusedRoles {
+            superuser,
+            bypass_row_level_security,
+        };
+        let expected = if superuser && rolsuper {
+            Some(format!(
+                "the database role {role} is a superuser, which bypasses row-level security; \
+                 the profile refuses it, so connect as an ordinary role"
+            ))
+        } else if bypass_row_level_security && rolbypassrls {
+            Some(format!(
+                "the database role {role} has BYPASSRLS, which bypasses row-level security; the \
+                 profile refuses it, so connect as a role without it"
+            ))
+        } else {
+            None
+        };
+        let policy = PoolPolicy {
+            refused_roles,
+            ..PoolPolicy::for_tests()
+        };
+        let connected = Postgres::connect(database.options(), 2, &policy)
+            .await
+            .map(|_| ());
+        // A pool the application brought is checked only when it asks, and agrees.
+        let checked = brought.refuse_roles(&refused_roles).await;
+        for (how, result) in [("connect", connected), ("refuse_roles", checked)] {
+            match (&expected, result) {
+                (None, Ok(())) => {}
+                (Some(message), Err(StorageError::Refused(found))) => {
+                    assert_eq!(&found, message, "{how} with {refused_roles:?}");
+                    assert_eq!(StorageError::Refused(found).to_string(), *message);
+                }
+                (expected, result) => panic!(
+                    "{how} with {refused_roles:?} for role {role}: expected {expected:?}, got \
+                     {result:?}"
+                ),
+            }
+        }
+    }
+}
+
+/// Owners, and a trigger function that notes changes.
+const CHECKED_OWNERS_SQL: &str = "CREATE TABLE people (owner_id text PRIMARY KEY);
+    CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;";
+
+/// Things, each table kept apart by `owner_id` in another way, or not at all.
+const CHECKED_THINGS_SQL: &str = "
+    CREATE TABLE scoped (owner_id text NOT NULL REFERENCES owners.people);
+    ALTER TABLE scoped ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+    CREATE POLICY owned ON scoped USING (owner_id = current_user::text);
+    CREATE TRIGGER changes_noted AFTER INSERT OR UPDATE OR DELETE ON scoped
+        FOR EACH ROW EXECUTE FUNCTION owners.note();
+
+    CREATE TABLE unforced (owner_id text NOT NULL);
+    ALTER TABLE unforced ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY owned ON unforced USING (owner_id = current_user::text);
+    CREATE TRIGGER a AFTER INSERT ON unforced FOR EACH ROW EXECUTE FUNCTION owners.note();
+
+    CREATE TABLE disabled (owner_id text NOT NULL);
+    ALTER TABLE disabled FORCE ROW LEVEL SECURITY;
+    CREATE POLICY owned ON disabled USING (owner_id = current_user::text);
+
+    CREATE TABLE loose (owner_id text NOT NULL);
+    ALTER TABLE loose ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+    CREATE POLICY open ON loose USING (true);
+
+    CREATE TABLE unpolicied (owner_id text NOT NULL);
+    ALTER TABLE unpolicied ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+
+    CREATE TABLE unowned (b integer);";
+
+#[tokio::test]
+async fn testing_helpers_find_unscoped_tables_missing_triggers_and_references() {
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    let pool = postgres.pool();
+    assert!(testing::schemas(pool).await.is_empty());
+    postgres
+        .apply(&[
+            schema("owners", CHECKED_OWNERS_SQL),
+            schema("things", CHECKED_THINGS_SQL),
+        ])
+        .await
+        .unwrap();
+
+    assert_eq!(testing::schemas(pool).await, ["owners", "things"]);
+    assert_eq!(
+        testing::tables(pool, "things").await,
+        [
+            "disabled",
+            "loose",
+            "scoped",
+            "unforced",
+            "unowned",
+            "unpolicied"
+        ]
+    );
+    assert_eq!(testing::tables(pool, "owners").await, ["people"]);
+    assert!(testing::tables(pool, "missing").await.is_empty());
+
+    // Each unscoped table lacks one of: row-level security enabled, forced, and a
+    // policy on the column.
+    assert_eq!(
+        testing::unscoped_tables(pool, &["things"], "owner_id").await,
+        [
+            "things.disabled",
+            "things.loose",
+            "things.unforced",
+            "things.unpolicied"
+        ]
+    );
+    assert_eq!(
+        testing::unscoped_tables(pool, &["owners", "things"], "owner_id").await,
+        [
+            "owners.people",
+            "things.disabled",
+            "things.loose",
+            "things.unforced",
+            "things.unpolicied"
+        ]
+    );
+    assert!(
+        testing::unscoped_tables(pool, &["things"], "b")
+            .await
+            .contains(&"things.unowned".to_owned())
+    );
+    assert!(
+        testing::unscoped_tables(pool, &["things"], "c")
+            .await
+            .is_empty()
+    );
+
+    // Only a trigger of that name counts.
+    assert_eq!(
+        testing::tables_without_trigger(
+            pool,
+            &["things.scoped", "things.unforced", "things.missing"],
+            "changes_noted"
+        )
+        .await,
+        ["things.missing", "things.unforced"]
+    );
+
+    assert_eq!(
+        testing::referenced_schemas(pool, "things").await,
+        ["owners"]
+    );
+    assert!(testing::referenced_schemas(pool, "owners").await.is_empty());
+    assert!(
+        testing::referenced_schemas(pool, "missing")
+            .await
+            .is_empty()
+    );
+
+    // Each kind of reference is followed on its own; the body of a function is text,
+    // and is not.
+    sqlx::query("CREATE FUNCTION owners.someone() RETURNS text LANGUAGE sql AS 'SELECT ''a'''")
+        .execute(pool)
+        .await
+        .unwrap();
+    for (kind, sql, expected) in [
+        (
+            "a foreign key",
+            "CREATE TABLE a.b (owner_id text REFERENCES owners.people);",
+            &["owners"][..],
+        ),
+        (
+            "a trigger's function",
+            "CREATE TABLE a.b (c integer);
+             CREATE TRIGGER c AFTER INSERT ON a.b FOR EACH ROW EXECUTE FUNCTION owners.note();",
+            &["owners"],
+        ),
+        (
+            "a policy",
+            "CREATE TABLE a.b (owner_id text);
+             CREATE POLICY c ON a.b USING (owner_id = owners.someone());",
+            &["owners"],
+        ),
+        (
+            "a default",
+            "CREATE TABLE a.b (owner_id text DEFAULT owners.someone());",
+            &["owners"],
+        ),
+        (
+            "a view",
+            "CREATE VIEW a.b AS SELECT owner_id FROM owners.people;",
+            &["owners"],
+        ),
+        (
+            "a function's body",
+            "CREATE FUNCTION a.b() RETURNS bigint LANGUAGE plpgsql
+                 AS 'BEGIN RETURN (SELECT count(*) FROM owners.people); END';",
+            &[],
+        ),
+    ] {
+        sqlx::query("CREATE SCHEMA a").execute(pool).await.unwrap();
+        sqlx::raw_sql(sql).execute(pool).await.unwrap();
+        assert_eq!(
+            testing::referenced_schemas(pool, "a").await,
+            expected,
+            "{kind}"
+        );
+        sqlx::query("DROP SCHEMA a CASCADE")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    // A partitioned table counts as a table, as each of its partitions does, and a
+    // partition is checked on its own.
+    sqlx::raw_sql(
+        "CREATE SCHEMA a;
+         CREATE TABLE a.b (owner_id text NOT NULL) PARTITION BY LIST (owner_id);
+         ALTER TABLE a.b ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY;
+         CREATE POLICY owned ON a.b USING (owner_id = current_user::text);
+         CREATE TABLE a.c PARTITION OF a.b DEFAULT;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(testing::tables(pool, "a").await, ["b", "c"]);
+    assert_eq!(
+        testing::unscoped_tables(pool, &["a"], "owner_id").await,
+        ["a.c"]
+    );
+    sqlx::query("DROP SCHEMA a CASCADE")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // A temporary table brings schemas of PostgreSQL's own, which are left out.
+    let mut connection = sqlx::PgConnection::connect_with(&database.options())
+        .await
+        .unwrap();
+    sqlx::query("CREATE TEMPORARY TABLE a (b integer)")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    let temporary: Vec<String> = sqlx::query_scalar(
+        "SELECT nspname::text FROM pg_namespace WHERE nspname LIKE 'pg\\_%temp\\_%'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(!temporary.is_empty());
+    assert_eq!(testing::schemas(pool).await, ["owners", "things"]);
+    connection.close().await.unwrap();
 }
 
 const NOTES: Module = Module {
