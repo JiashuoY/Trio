@@ -1,4 +1,5 @@
-//! Components: the parts of the hardened core, such as identity, audit, and guard.
+//! Components: the parts around the modules, such as identity, the audit trail, and the
+//! guard.
 //!
 //! A component may bring a SQL schema, for a storage adapter that keeps them, serve
 //! routes under `/auth` or `/api/v1/trio`, and wrap the whole application in layers at
@@ -41,7 +42,7 @@ impl Stage {
 /// A future a component returns from [`Component::start`].
 pub type StartFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
-/// A part of the hardened core.
+/// A part around the modules, such as sign-in or a hardening option.
 pub trait Component: Send + Sync + 'static {
     /// The component's name, such as `identity`; unique in an application.
     fn name(&self) -> &'static str;

@@ -5,11 +5,13 @@
 //! stops the build with a message saying what to choose. Copy this directory, replace
 //! every `compile_error!` with your own value, and build.
 //!
-//! Protections that can safely be off (request limits, module switches and lockdown)
-//! are off unless you turn them on with your values. Protections that cannot be off
-//! (sign-in, sessions that end, the audit trail's size caps, the largest request body,
-//! and, with PostgreSQL, how long a request waits for a database connection) are always
-//! on, and their values are required. Where the records are kept is required too.
+//! Trio's core cannot be off: sign-in, which you choose explicitly, sessions that end,
+//! the largest request body, and, with PostgreSQL, how long a request waits for a
+//! database connection. Their values are required, and so is where the records are
+//! kept. Around the core, four hardening options can safely be off: the audit trail,
+//! request limits, module switches, and lockdown. Each is off unless you turn it on
+//! with your values; the template offers each with its values blank, and `None` leaves
+//! it off.
 //!
 //! `validate` checks when the application starts that the values hold together, such
 //! as the idle timeout fitting in the session lifetime, or the audit trail's caps
@@ -19,8 +21,9 @@
 use std::{process::ExitCode, time::Duration};
 
 use trio::{
-    AssembleFuture, Assembly, AuditPolicy, GuardPolicy, HardenedCore, LimitPolicy, Listen,
-    Profile, ServicePolicy, SessionPolicy, Storage, SwitchPolicy,
+    AssembleFuture, Assembly, AuditPolicy, Components, ForwardedFor, LimitPolicy, Listen,
+    LockdownPolicy, Profile, ServicePolicy, SessionPolicy, SignIn, Storage, SwitchPolicy,
+    TrioComponents,
 };
 use trio_core::App;
 
@@ -58,8 +61,46 @@ const ENV_PREFIX: &str = compile_error!("choose the prefix of the environment va
 
 const STORAGE: Storage = compile_error!("choose where the application keeps its records");
 
-// Sessions and sign-in. Always on: nobody is served without signing in, and every
-// session ends.
+// Sign-in. The core of every application: nobody is served without signing in, and
+// Trio does not choose how for you. Choose one way:
+//
+// - `SignIn::OpenIdConnect(trio::OidcPolicy { .. })`: people sign in through an OpenID
+//   Connect provider, named by `<prefix>_OIDC_ISSUER`, `<prefix>_OIDC_CLIENT_ID`,
+//   `<prefix>_OIDC_CLIENT_SECRET`, and `<prefix>_PUBLIC_URL`; members of the provider
+//   group `<prefix>_ADMIN_GROUP` are administrators. Programs act as service accounts.
+//   The policy's values are required:
+//   - `sign_in_attempt_lifetime`: how long a person may take to sign in at the
+//     provider. Whole seconds, at least one.
+//   - `provider_key_lifetime`: how long the provider's signing keys are trusted
+//     before they are read again. Above zero.
+//   - `provider_key_min_refresh`: the shortest wait between two reads of the
+//     provider's keys, so tokens naming unknown keys cannot flood the provider. Above
+//     zero and shorter than the key lifetime.
+//   - `provider_request_timeout`: how long a request to the provider may take. Above
+//     zero.
+//   - `token_clock_leeway`: how far the clocks of the application and the provider
+//     may disagree when a token's times are checked. Zero allows no difference.
+//   - `service_account_use_precision`: how precisely a service account's last use is
+//     kept: a request writes it again only once this has passed since the last write.
+//     Zero writes it at every request.
+// - `SignIn::LocalAccounts(trio::LocalAccountPolicy { .. })`: people sign in with a
+//   person ID and a password the application keeps, hashed with Argon2id, at the address
+//   `<prefix>_PUBLIC_URL`. `<program> add-administrator <person-id> <name>` creates the
+//   first administrator, with the password read from stdin; administrators create the
+//   other accounts. There are no service accounts. The policy's values are required:
+//   - `min_password_chars`: the shortest password, in characters. At least one.
+//   - `max_password_chars`: the longest password, in characters, so a sign-in cannot
+//     ask for an unbounded hash. At least the shortest.
+//   - `hash_memory_kib`, `hash_iterations`, `hash_parallelism`: the memory in KiB,
+//     the passes, and the lanes of each Argon2id hash. Higher costs slow down guessing
+//     a stolen hash and every sign-in alike.
+//   - `max_concurrent_hashes`: the most passwords hashed or checked at once; more wait
+//     their turn. Each takes a thread and the hash's memory while it runs, so this
+//     bounds what a flood of sign-ins costs. At least one.
+
+const SIGN_IN: SignIn = compile_error!("choose how people sign in");
+
+// Sessions. Always on: every session ends.
 
 const SESSION_POLICY: SessionPolicy = SessionPolicy {
     // The longest a session lasts, however it is used. Whole seconds, at least one.
@@ -67,38 +108,21 @@ const SESSION_POLICY: SessionPolicy = SessionPolicy {
     // How long a session lasts without a request. Whole seconds, at least one, and no
     // longer than the session lifetime.
     idle_timeout: compile_error!("choose how long a session lasts without a request"),
-    // How long a person may take to sign in at the provider. Whole seconds, at least
-    // one.
-    sign_in_attempt_lifetime: compile_error!("choose how long a sign-in attempt may take"),
-    // How long the provider's signing keys are trusted before they are read again.
-    // Above zero.
-    provider_key_lifetime: compile_error!("choose how long the provider's keys are trusted"),
-    // The shortest wait between two reads of the provider's keys, so tokens naming
-    // unknown keys cannot flood the provider. Above zero and shorter than the key
-    // lifetime.
-    provider_key_min_refresh: compile_error!("choose the shortest wait between key reads"),
-    // How long a request to the provider may take. Above zero.
-    provider_request_timeout: compile_error!("choose how long a provider request may take"),
-    // How far the clocks of the application and the provider may disagree when a
-    // token's times are checked. Zero allows no difference.
-    token_clock_leeway: compile_error!("choose how far the provider's clock may differ"),
     // The longest page, in characters, sign-in may be asked to return to afterwards. At
     // least one.
     max_return_to_chars: compile_error!("choose the longest page sign-in returns to"),
-    // How precisely a service account's last use is kept: a request writes it again
-    // only once this has passed since the last write. Zero writes it at every request.
-    service_account_use_precision: compile_error!("choose how often a last use is written"),
 };
 
-// The audit trail. Always on: every value is a size cap and is required.
+// The audit trail. Off unless turned on: replace `Some(AuditPolicy { .. })` with `None`
+// to leave it off, so changes and refused requests are recorded nowhere.
 
-const AUDIT_POLICY: AuditPolicy = AuditPolicy {
+const AUDIT: Option<AuditPolicy> = Some(AuditPolicy {
     // The most events one read of the audit trail returns, and what a read that asks
     // for no number returns at most. At least one.
     events_per_read: compile_error!("choose the most audit events one read returns"),
     // The longest target an event keeps, in characters. A change with a longer target
     // is refused; a refusal's target is cut to fit. Long enough for the targets Trio
-    // records itself, such as a service account's client ID.
+    // records itself, such as a person ID or a service account's client ID.
     max_target_chars: compile_error!("choose the longest audit event target, in characters"),
     // The largest detail an event keeps, in bytes of JSON. A change with a larger
     // detail is refused; a refusal's message is cut to fit. Large enough for the
@@ -107,7 +131,7 @@ const AUDIT_POLICY: AuditPolicy = AuditPolicy {
     // The largest body of a 403 answer the audit trail reads for its code and message,
     // in bytes. A larger body passes through unread. At least one.
     max_refusal_body_bytes: compile_error!("choose the largest refusal body the audit reads"),
-};
+});
 
 // Request limits. Off unless turned on: replace `Some(LimitPolicy { .. })` with `None`
 // to leave them off, with no rate limits, no request timeout, and no refusal wait.
@@ -164,16 +188,26 @@ const REQUEST_LIMITS: Option<LimitPolicy> = Some(LimitPolicy {
     refresh_interval: compile_error!("choose how often the stored limits are reread"),
 });
 
-// Module switches and lockdown. Off unless turned on: replace `Some(SwitchPolicy { .. })`
-// with `None` to leave them off, so no administrator can switch a module off.
+// Module switches. Off unless turned on: replace `Some(SwitchPolicy { .. })` with `None`
+// to leave them off, so no administrator can switch a module off.
 
 const SWITCHES: Option<SwitchPolicy> = Some(SwitchPolicy {
-    // The longest reason a module switch or lockdown keeps, in characters. At least
-    // one.
+    // The longest reason a module switch keeps, in characters. At least one.
     max_reason_chars: compile_error!("choose the longest switch reason, in characters"),
-    // How often every process reads the stored switches and lockdown again, so a
-    // change made through one process applies in all of them. Above zero.
+    // How often every process reads the stored switches again, so a change made through
+    // one process applies in all of them. Above zero.
     refresh_interval: compile_error!("choose how often the stored switches are reread"),
+});
+
+// Lockdown. Off unless turned on: replace `Some(LockdownPolicy { .. })` with `None` to
+// leave it off, so no administrator can switch every module off at once.
+
+const LOCKDOWN: Option<LockdownPolicy> = Some(LockdownPolicy {
+    // The longest reason lockdown keeps, in characters. At least one.
+    max_reason_chars: compile_error!("choose the longest lockdown reason, in characters"),
+    // How often every process reads the stored lockdown again, so a change made through
+    // one process applies in all of them. Above zero.
+    refresh_interval: compile_error!("choose how often the stored lockdown is reread"),
 });
 
 // Requests and where the service listens. Always on: every request body is bounded, and
@@ -188,6 +222,12 @@ const SERVICE_POLICY: ServicePolicy = ServicePolicy {
     // opens the storage; `Listen::AnyAddress` listens wherever the bind address
     // variable says.
     listen: compile_error!("choose which addresses the service may listen on"),
+    // Whether reverse proxies may say which address a request came from:
+    // `ForwardedFor::TrustedProxies` believes the `X-Forwarded-For` header of the
+    // proxies `<prefix>_TRUSTED_PROXIES` names, and none without it;
+    // `ForwardedFor::Refused` believes none, leaves the variable out of the help, and
+    // refuses to start while it is set.
+    forwarded_for: compile_error!("choose whether reverse proxies are believed"),
 };
 
 /// The application: its modules, and the values above.
@@ -216,22 +256,26 @@ impl Profile for Application {
         STORAGE
     }
 
-    fn hardened_core(&self) -> HardenedCore {
-        // Trio builds sign-in, the audit trail, and the guard from the values above.
+    fn components(&self) -> Components {
+        // Trio builds sign-in, and each hardening option turned on, from the values
+        // above.
         //
-        // An application that brings its own sign-in, audit, and guard components
-        // returns `HardenedCore::Components` instead and adds them in `assemble` with
-        // `App::component`; Trio then adds none of its own, and the policies above go
-        // unused. One of its components must still authenticate every request: Trio
-        // refuses to start without one.
-        HardenedCore::Engines {
-            audit: AUDIT_POLICY,
+        // An application that brings its own components, sign-in included, returns
+        // `Components::Application { sign_in }` instead and adds them in `assemble`
+        // with `App::component`; Trio then adds none of its own, and the policies above
+        // go unused. With `sign_in: Some(trio::SignInKind::OpenIdConnect)` (or
+        // `LocalAccounts`), Trio still reads and checks that way's variables before it
+        // listens and hands them to `assemble` in `Assembly::sign_in`; with `None` it
+        // reads none. One of its components must still authenticate every request:
+        // Trio refuses to start without one.
+        Components::Trio(TrioComponents {
+            sign_in: SIGN_IN,
             sessions: SESSION_POLICY,
-            guard: GuardPolicy {
-                limits: REQUEST_LIMITS,
-                switches: SWITCHES,
-            },
-        }
+            audit: AUDIT,
+            limits: REQUEST_LIMITS,
+            switches: SWITCHES,
+            lockdown: LOCKDOWN,
+        })
     }
 
     fn service_policy(&self) -> ServicePolicy {

@@ -15,6 +15,7 @@ use axum::{
 use trio_audit::Refusal;
 use trio_core::{
     Actor, ApiError, Catalog, LIVENESS_PATH, Module, carries_credential, client_address,
+    tries_password,
 };
 
 use crate::{Guard, InForce, buckets::retry_after};
@@ -72,7 +73,10 @@ pub(crate) async fn limit(State(guard): State<Guard>, request: Request, next: Ne
         .then(|| guard.fingerprint(request.headers()))
         .flatten();
     let failed = format!("failed:{address}");
-    let refused = match credential {
+    // A password counts against the address's refused credentials whoever sends it, so a
+    // signed-in client cannot try passwords past the throttle either.
+    let password = tries_password(request.method(), request.uri().path());
+    let refused = match credential.filter(|_| !password) {
         Some(fingerprint) => guard
             .admit(&failed, false)
             .or_else(|wait| {
@@ -85,7 +89,14 @@ pub(crate) async fn limit(State(guard): State<Guard>, request: Request, next: Ne
             .map_err(|wait| (failed.clone(), wait)),
         None => {
             let client = format!("address:{address}");
-            guard.admit(&client, true).map_err(|wait| (client, wait))
+            let tried = if password {
+                guard
+                    .admit(&failed, false)
+                    .map_err(|wait| (failed.clone(), wait))
+            } else {
+                Ok(())
+            };
+            tried.and_then(|()| guard.admit(&client, true).map_err(|wait| (client, wait)))
         }
     };
     if let Err((client, wait)) = refused {
@@ -98,11 +109,13 @@ pub(crate) async fn limit(State(guard): State<Guard>, request: Request, next: Ne
     let path = request.uri().path().to_owned();
     match tokio::time::timeout(timeout, next.run(request)).await {
         Ok(response) => {
-            if let Some(fingerprint) = credential
-                && response.status() == StatusCode::UNAUTHORIZED
-            {
-                guard.refused_credential(fingerprint);
-                guard.charge(&failed);
+            if response.status() == StatusCode::UNAUTHORIZED {
+                if password {
+                    guard.charge(&failed);
+                } else if let Some(fingerprint) = credential {
+                    guard.refused_credential(fingerprint);
+                    guard.charge(&failed);
+                }
             }
             response
         }

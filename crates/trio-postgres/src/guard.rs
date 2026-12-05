@@ -74,9 +74,22 @@ impl GuardStore for Postgres {
         })
     }
 
-    fn prepare<'a>(&'a self, initial: Option<&'a Settings>) -> StorageFuture<'a, ()> {
+    fn prepare<'a>(
+        &'a self,
+        initial: Option<&'a Settings>,
+        lockdown: bool,
+    ) -> StorageFuture<'a, ()> {
         Box::pin(async move {
-            // The schema's SQL creates the lockdown row, off, as `trio`.
+            if lockdown {
+                // Off, as `trio`, by the table's defaults.
+                sqlx::query(
+                    "INSERT INTO trio_guard.lockdown DEFAULT VALUES
+                     ON CONFLICT (singleton) DO NOTHING",
+                )
+                .execute(&self.pool)
+                .await
+                .map_err(failed)?;
+            }
             let Some(initial) = initial else {
                 return Ok(());
             };

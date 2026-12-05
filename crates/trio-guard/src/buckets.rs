@@ -270,7 +270,7 @@ pub(crate) fn retry_after(wait: Duration) -> u64 {
     wait.as_secs() + 1
 }
 
-/// A time as `YYYY-MM-DDTHH:MM:SS.mmmZ` in UTC, as the hardened core's other reports
+/// A time as `YYYY-MM-DDTHH:MM:SS.mmmZ` in UTC, as Trio's other reports
 /// write times.
 pub(crate) fn utc(time: SystemTime) -> String {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();

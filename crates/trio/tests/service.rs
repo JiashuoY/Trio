@@ -1,7 +1,7 @@
-//! The whole hardened core end to end: `trio::hardened` composing identity, audit, and
-//! guard around a sample module, on the embedded adapter (and once on a fresh PostgreSQL
-//! database) and an in-process OpenID Connect provider, or keeping the components an
-//! application brings itself.
+//! The whole service end to end: `trio::build` composing identity, the audit trail, and
+//! the guard around a sample module, on the embedded adapter (and once on a fresh
+//! PostgreSQL database) and an in-process OpenID Connect provider, with each hardening
+//! option on or off, or keeping the components an application brings itself.
 //! Other tests run the command a profile's `main` hands over to, with a made-up
 //! environment.
 
@@ -19,8 +19,8 @@ use axum::{
 };
 use serde_json::{Value, json};
 use trio::{
-    AssembleFuture, Assembly, Config, HardenedCore, Listen, OidcConfig, PoolPolicy, Profile,
-    ServicePolicy, Storage, StorageConfig,
+    AssembleFuture, Assembly, Components, Config, ForwardedFor, Listen, PoolPolicy, Profile,
+    ServicePolicy, SignIn, SignInConfig, SignInKind, Storage, StorageConfig, TrioComponents,
 };
 use trio_audit::{Audit, AuditPolicy, Change};
 use trio_core::{
@@ -34,8 +34,27 @@ use trio_identity::SessionPolicy;
 use trio_identity::testing::{Account, FakeProvider, PUBLIC_URL, account};
 use trio_postgres::{Postgres, testing::TestDatabase};
 
-/// A profile for these tests alone, with every protection on and made-up values from
-/// each engine's test policy. The values are not a recommendation; an application
+/// Trio's components with OpenID Connect, every hardening option on, and the made-up
+/// values of each component's test policy.
+fn test_components() -> TrioComponents {
+    let guard = GuardPolicy::for_tests();
+    TrioComponents {
+        sign_in: SignIn::oidc_for_tests(),
+        sessions: SessionPolicy::for_tests(),
+        audit: Some(AuditPolicy::for_tests()),
+        limits: guard.limits,
+        switches: guard.switches,
+        lockdown: guard.lockdown,
+    }
+}
+
+/// The sign-in configuration of `provider`.
+fn signing_in(provider: &FakeProvider) -> Option<SignInConfig> {
+    Some(SignInConfig::OpenIdConnect(provider.config(PUBLIC_URL)))
+}
+
+/// A profile for these tests alone, with every hardening option on and made-up values
+/// from each component's test policy. The values are not a recommendation; an application
 /// chooses its own.
 #[derive(Clone, Copy, Debug)]
 struct TestProfile;
@@ -57,18 +76,15 @@ impl Profile for TestProfile {
         Storage::Embedded(EmbeddedPolicy::for_tests())
     }
 
-    fn hardened_core(&self) -> HardenedCore {
-        HardenedCore::Engines {
-            audit: AuditPolicy::for_tests(),
-            sessions: SessionPolicy::for_tests(),
-            guard: GuardPolicy::for_tests(),
-        }
+    fn components(&self) -> Components {
+        Components::Trio(test_components())
     }
 
     fn service_policy(&self) -> ServicePolicy {
         ServicePolicy {
             max_request_body_bytes: 3_210,
             listen: Listen::AnyAddress,
+            forwarded_for: ForwardedFor::TrustedProxies,
         }
     }
 }
@@ -96,7 +112,7 @@ fn greeting() -> Change<'static> {
 }
 
 // The module reaches its records the way every module does under `serve`: through its
-// adapter's extractor, from the store the hardened core attaches to each request, with
+// adapter's extractor, from the store Trio attaches to each request, with
 // no store of its own.
 async fn list(embedded: Embedded) -> Result<Json<Value>, ApiError> {
     let read = embedded.read().map_err(ApiError::storage)?;
@@ -200,11 +216,11 @@ struct Trio {
 async fn trio() -> Trio {
     let provider = FakeProvider::start().await;
     let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
-    let router = trio::hardened(
+    let router = trio::build(
         &TestProfile,
         application(),
         store.store(),
-        provider.config(PUBLIC_URL),
+        signing_in(&provider),
     )
     .await
     .unwrap();
@@ -290,7 +306,7 @@ async fn nobody_is_served_without_signing_in() {
         StatusCode::NOT_FOUND
     );
 
-    // A member is no administrator of the hardened core.
+    // A member is no administrator of Trio.
     for path in [
         "/api/v1/trio/audit/events",
         "/api/v1/trio/guard/switches",
@@ -523,11 +539,11 @@ async fn restarting_keeps_the_records_and_the_sessions() {
         .await;
 
     // A restarted process on the same storage keeps the records and the session.
-    let restarted = trio::hardened(
+    let restarted = trio::build(
         &TestProfile,
         application(),
         trio.store.store(),
-        trio.provider.config(PUBLIC_URL),
+        signing_in(&trio.provider),
     )
     .await
     .unwrap();
@@ -538,11 +554,11 @@ async fn restarting_keeps_the_records_and_the_sessions() {
     assert_eq!(listed.body, json!({"greetings": ["hello"]}));
 
     // The embedded adapter keeps no SQL, so a module that brings some is refused.
-    let with_sql = trio::hardened(
+    let with_sql = trio::build(
         &TestProfile,
         application().storage("greetings", GREETINGS_SQL),
         trio.store.store(),
-        trio.provider.config(PUBLIC_URL),
+        signing_in(&trio.provider),
     )
     .await;
     match with_sql {
@@ -559,11 +575,11 @@ async fn on_postgresql_restarting_is_idempotent_and_changed_sql_is_refused() {
     let database = TestDatabase::new().await;
     let store = database.store().await;
     let started = || async {
-        trio::hardened(
+        trio::build(
             &TestProfile,
             postgres_application(GREETINGS_SQL),
             store.clone(),
-            provider.config(PUBLIC_URL),
+            signing_in(&provider),
         )
         .await
         .unwrap()
@@ -590,11 +606,11 @@ async fn on_postgresql_restarting_is_idempotent_and_changed_sql_is_refused() {
         .await;
     assert_eq!(events.body.as_array().unwrap().len(), 1, "{}", events.body);
 
-    let changed = trio::hardened(
+    let changed = trio::build(
         &TestProfile,
         postgres_application("CREATE TABLE greetings (body text NOT NULL);"),
         store.clone(),
-        provider.config(PUBLIC_URL),
+        signing_in(&provider),
     )
     .await;
     match changed {
@@ -667,7 +683,8 @@ async fn the_liveness_check_reads_no_credential() {
 struct Custom {
     prefix: &'static str,
     storage: Storage,
-    audit: AuditPolicy,
+    sign_in: SignIn,
+    audit: Option<AuditPolicy>,
     session: SessionPolicy,
     guard: GuardPolicy,
     service: ServicePolicy,
@@ -678,7 +695,8 @@ impl Custom {
         Custom {
             prefix: "ACME",
             storage: Storage::Embedded(EmbeddedPolicy::for_tests()),
-            audit: AuditPolicy::for_tests(),
+            sign_in: SignIn::oidc_for_tests(),
+            audit: Some(AuditPolicy::for_tests()),
             session: SessionPolicy::for_tests(),
             guard: GuardPolicy::for_tests(),
             service: TestProfile.service_policy(),
@@ -703,12 +721,15 @@ impl Profile for Custom {
         self.storage.clone()
     }
 
-    fn hardened_core(&self) -> HardenedCore {
-        HardenedCore::Engines {
-            audit: self.audit.clone(),
+    fn components(&self) -> Components {
+        Components::Trio(TrioComponents {
+            sign_in: self.sign_in.clone(),
             sessions: self.session.clone(),
-            guard: self.guard.clone(),
-        }
+            audit: self.audit.clone(),
+            limits: self.guard.limits.clone(),
+            switches: self.guard.switches.clone(),
+            lockdown: self.guard.lockdown.clone(),
+        })
     }
 
     fn service_policy(&self) -> ServicePolicy {
@@ -732,19 +753,23 @@ fn arguments(arguments: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// The OpenID Connect variables of the `ACME` prefix.
+const OIDC: [(&str, &str); 5] = [
+    ("ACME_OIDC_ISSUER", "http://127.0.0.1:1/realms/acme"),
+    ("ACME_OIDC_CLIENT_ID", "acme"),
+    ("ACME_OIDC_CLIENT_SECRET", "acme-secret"),
+    ("ACME_ADMIN_GROUP", "acme-administrators"),
+    ("ACME_PUBLIC_URL", "http://127.0.0.1:1"),
+];
+
 #[test]
 fn the_command_refuses_to_serve_without_an_issuer() {
     let read = environment(&[
-        ("ACME_DATABASE_URL", "postgres://trio:trio@127.0.0.1:1/trio"),
-        ("ACME_DATABASE_MAX_CONNECTIONS", "2"),
+        ("ACME_DATABASE_FILE", "/var/lib/acme/records.redb"),
         ("ACME_BIND_ADDR", "127.0.0.1:0"),
+        ("ACME_LOG", "warn"),
     ]);
-    let error = Config::from_variables(
-        "ACME",
-        &Storage::Embedded(EmbeddedPolicy::for_tests()),
-        &read,
-    )
-    .unwrap_err();
+    let error = Config::from_variables(&Custom::new(), &read).unwrap_err();
     assert!(
         error.to_string().starts_with("set ACME_OIDC_ISSUER to"),
         "{error}"
@@ -759,46 +784,38 @@ fn the_command_refuses_to_serve_without_an_issuer() {
 
 #[test]
 fn the_command_refuses_to_serve_without_its_storage_or_an_address() {
-    let issuer = ("ACME_OIDC_ISSUER", "http://127.0.0.1:1/realms/acme");
     let url = ("ACME_DATABASE_URL", "postgres://trio:trio@127.0.0.1:1/trio");
     let pool = ("ACME_DATABASE_MAX_CONNECTIONS", "2");
     let bind = ("ACME_BIND_ADDR", "127.0.0.1:0");
     let log = ("ACME_LOG", "warn");
-    let postgres = Storage::Postgres(PoolPolicy::for_tests());
+    let with = |rest: &[(&'static str, &'static str)]| {
+        let mut variables = OIDC.to_vec();
+        variables.extend_from_slice(rest);
+        environment(&variables)
+    };
+    let postgres = Custom {
+        storage: Storage::Postgres(PoolPolicy::for_tests()),
+        ..Custom::new()
+    };
     for (variables, missing) in [
-        (vec![issuer, pool, bind, log], "ACME_DATABASE_URL"),
+        (vec![pool, bind, log], "ACME_DATABASE_URL"),
+        (vec![url, bind, log], "ACME_DATABASE_MAX_CONNECTIONS"),
+        (vec![url, pool, log], "ACME_BIND_ADDR"),
+        (vec![url, pool, bind], "ACME_LOG"),
         (
-            vec![issuer, url, bind, log],
-            "ACME_DATABASE_MAX_CONNECTIONS",
-        ),
-        (vec![issuer, url, pool, log], "ACME_BIND_ADDR"),
-        (vec![issuer, url, pool, bind], "ACME_LOG"),
-        (
-            vec![
-                issuer,
-                url,
-                ("ACME_DATABASE_MAX_CONNECTIONS", "0"),
-                bind,
-                log,
-            ],
+            vec![url, ("ACME_DATABASE_MAX_CONNECTIONS", "0"), bind, log],
             "ACME_DATABASE_MAX_CONNECTIONS",
         ),
         (
-            vec![issuer, ("ACME_DATABASE_URL", "not a url"), pool, bind, log],
+            vec![("ACME_DATABASE_URL", "not a url"), pool, bind, log],
             "ACME_DATABASE_URL",
         ),
-        (vec![issuer, url, pool, bind, ("ACME_LOG", "[")], "ACME_LOG"),
+        (vec![url, pool, bind, ("ACME_LOG", "[")], "ACME_LOG"),
     ] {
-        let error =
-            Config::from_variables("ACME", &postgres, &environment(&variables)).unwrap_err();
+        let error = Config::from_variables(&postgres, &with(&variables)).unwrap_err();
         assert!(error.to_string().contains(missing), "{missing}: {error}");
     }
-    let config = Config::from_variables(
-        "ACME",
-        &postgres,
-        &environment(&[issuer, url, pool, bind, log]),
-    )
-    .unwrap();
+    let config = Config::from_variables(&postgres, &with(&[url, pool, bind, log])).unwrap();
     assert!(
         matches!(
             config.storage,
@@ -809,30 +826,95 @@ fn the_command_refuses_to_serve_without_its_storage_or_an_address() {
         ),
         "{config:?}"
     );
+    assert!(
+        matches!(&config.sign_in, Some(SignInConfig::OpenIdConnect(oidc)) if oidc.client_id == "acme"),
+        "{config:?}"
+    );
     assert_eq!(config.bind.to_string(), "127.0.0.1:0");
     assert_eq!(config.log, "warn");
 
     // The embedded adapter reads the file instead, and no database URL.
     let file = ("ACME_DATABASE_FILE", "/var/lib/acme/records.redb");
-    let error = Config::from_variables(
-        "ACME",
-        &Storage::Embedded(EmbeddedPolicy::for_tests()),
-        &environment(&[issuer, url, pool, bind, log]),
-    )
-    .unwrap_err();
+    let error = Config::from_variables(&Custom::new(), &with(&[url, pool, bind, log])).unwrap_err();
     assert!(error.to_string().contains("ACME_DATABASE_FILE"), "{error}");
-    let config = Config::from_variables(
-        "ACME",
-        &Storage::Embedded(EmbeddedPolicy::for_tests()),
-        &environment(&[issuer, file, bind, log]),
-    )
-    .unwrap();
+    let config = Config::from_variables(&Custom::new(), &with(&[file, bind, log])).unwrap();
     match config.storage {
         StorageConfig::Embedded { file } => {
             assert_eq!(file.to_str(), Some("/var/lib/acme/records.redb"));
         }
         other => panic!("expected the embedded adapter, got {other:?}"),
     }
+
+    // Local accounts read the public address alone, and none of the provider's
+    // variables.
+    let local = Custom {
+        sign_in: SignIn::local_for_tests(),
+        ..Custom::new()
+    };
+    let error = Config::from_variables(&local, &environment(&[file, bind, log])).unwrap_err();
+    assert!(
+        error.to_string().starts_with("set ACME_PUBLIC_URL to"),
+        "{error}"
+    );
+    let config = Config::from_variables(
+        &local,
+        &environment(&[("ACME_PUBLIC_URL", "https://acme.test/"), file, bind, log]),
+    )
+    .unwrap();
+    match config.sign_in {
+        Some(SignInConfig::LocalAccounts(local)) => {
+            assert_eq!(local.public_url, "https://acme.test");
+        }
+        other => panic!("expected local accounts, got {other:?}"),
+    }
+
+    // An application that brings its own components reads no sign-in variable.
+    let config = Config::from_variables(
+        &OwnCore(None),
+        &environment(&[
+            ("OWN_CORE_DATABASE_FILE", "/var/lib/own/records.redb"),
+            ("OWN_CORE_BIND_ADDR", "127.0.0.1:0"),
+            ("OWN_CORE_LOG", "warn"),
+        ]),
+    )
+    .unwrap();
+    assert!(config.sign_in.is_none());
+}
+
+#[test]
+fn a_profile_may_refuse_the_trusted_proxies_and_hide_them_from_the_help() {
+    let file = ("ACME_DATABASE_FILE", "/var/lib/acme/records.redb");
+    let bind = ("ACME_BIND_ADDR", "127.0.0.1:0");
+    let log = ("ACME_LOG", "warn");
+    let proxies = ("ACME_TRUSTED_PROXIES", "10.0.0.1");
+    let mut variables = OIDC.to_vec();
+    variables.extend([file, bind, log, proxies]);
+    let believing = Custom::new();
+    let config = Config::from_variables(&believing, &environment(&variables)).unwrap();
+    assert_ne!(config.trusted_proxies, trio_core::TrustedProxies::default());
+    assert!(trio::usage(&believing).contains("ACME_TRUSTED_PROXIES"));
+    let refusing = Custom {
+        service: ServicePolicy {
+            forwarded_for: ForwardedFor::Refused,
+            ..TestProfile.service_policy()
+        },
+        ..Custom::new()
+    };
+    let error = Config::from_variables(&refusing, &environment(&variables)).unwrap_err();
+    assert!(
+        error.to_string().starts_with("ACME_TRUSTED_PROXIES is set"),
+        "{error}"
+    );
+    let error = trio::serve(&refusing, &environment(&variables)).unwrap_err();
+    assert!(
+        error.to_string().contains("ACME_TRUSTED_PROXIES"),
+        "{error}"
+    );
+    assert!(!trio::usage(&refusing).contains("TRUSTED_PROXIES"));
+    // Unset, it is no matter.
+    variables.pop();
+    let config = Config::from_variables(&refusing, &environment(&variables)).unwrap();
+    assert_eq!(config.trusted_proxies, trio_core::TrustedProxies::default());
 }
 
 #[test]
@@ -895,14 +977,14 @@ fn a_profile_that_does_not_hold_together_serves_nothing() {
 }
 
 #[test]
-fn the_audit_trail_must_have_room_for_the_hardened_cores_own_events() {
+fn the_audit_trail_must_have_room_for_trios_own_events() {
     // Targets too short for a module ID leave no room for the guard's switches, nor for
     // a person ID or a client ID.
     let short = Custom {
-        audit: AuditPolicy {
+        audit: Some(AuditPolicy {
             max_target_chars: MAX_MODULE_ID_CHARS - 1,
             ..AuditPolicy::for_tests()
-        },
+        }),
         ..Custom::new()
     };
     let error = trio::validate(&short).unwrap_err();
@@ -946,23 +1028,17 @@ async fn a_body_over_the_profiles_limit_is_refused() {
 }
 
 #[tokio::test]
-async fn hardened_refuses_a_profile_that_does_not_hold_together() {
+async fn build_refuses_a_profile_that_does_not_hold_together() {
     let provider = FakeProvider::start().await;
     let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     let broken = Custom {
-        audit: AuditPolicy {
+        audit: Some(AuditPolicy {
             max_detail_bytes: 0,
             ..AuditPolicy::for_tests()
-        },
+        }),
         ..Custom::new()
     };
-    let started = trio::hardened(
-        &broken,
-        application(),
-        store.store(),
-        provider.config(PUBLIC_URL),
-    )
-    .await;
+    let started = trio::build(&broken, application(), store.store(), signing_in(&provider)).await;
     match started {
         Err(StartError::Component { component, message }) => {
             assert_eq!(component, "profile");
@@ -982,17 +1058,13 @@ async fn without_limits_or_switches_only_sign_in_and_the_audit_trail_remain() {
         guard: GuardPolicy {
             limits: None,
             switches: None,
+            lockdown: None,
         },
         ..Custom::new()
     };
-    let router = trio::hardened(
-        &bare,
-        application(),
-        store.store(),
-        provider.config(PUBLIC_URL),
-    )
-    .await
-    .unwrap();
+    let router = trio::build(&bare, application(), store.store(), signing_in(&provider))
+        .await
+        .unwrap();
     // Sign-in is still mandatory.
     let anonymous = Call::get("/api/v1/greetings").send(&router).await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
@@ -1102,8 +1174,9 @@ async fn header_authenticate(mut request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-/// A profile whose application brings its own hardened-core components.
-struct OwnCore;
+/// A profile whose application brings its own components, and asks Trio to read the
+/// configuration of this way of signing in, if any.
+struct OwnCore(Option<SignInKind>);
 
 impl Profile for OwnCore {
     fn name(&self) -> &str {
@@ -1122,8 +1195,8 @@ impl Profile for OwnCore {
         Storage::Embedded(EmbeddedPolicy::for_tests())
     }
 
-    fn hardened_core(&self) -> HardenedCore {
-        HardenedCore::Components
+    fn components(&self) -> Components {
+        Components::Application { sign_in: self.0 }
     }
 
     fn service_policy(&self) -> ServicePolicy {
@@ -1131,18 +1204,7 @@ impl Profile for OwnCore {
     }
 }
 
-/// A sign-in configuration nobody signs in through, for profiles that bring their own.
-fn unused_oidc() -> OidcConfig {
-    OidcConfig {
-        issuer: "http://127.0.0.1:1/realms/nowhere".to_owned(),
-        client_id: "nobody".to_owned(),
-        client_secret: "nothing".to_owned(),
-        public_url: "http://127.0.0.1:1".to_owned(),
-        admin_group: "nobody".to_owned(),
-    }
-}
-
-/// The tables of Trio's own engines in `store`.
+/// The tables of Trio's own components in `store`.
 fn trio_tables(store: &Embedded) -> Vec<String> {
     use trio_embedded::redb::TableHandle;
     let read = store.read().unwrap();
@@ -1157,10 +1219,10 @@ fn trio_tables(store: &Embedded) -> Vec<String> {
     tables
 }
 
-/// What a profile assembles, handed a store, an unused sign-in configuration, and a
-/// made-up address.
+/// What a profile assembles, handed a store, no sign-in configuration, and a made-up
+/// address.
 async fn assembled<P: Profile>(profile: &P, store: &Embedded) -> App {
-    let assembly = Assembly::new(store.store(), unused_oidc(), "127.0.0.1:1".parse().unwrap());
+    let assembly = Assembly::new(store.store(), None, "127.0.0.1:1".parse().unwrap());
     profile.assemble(&assembly).await.unwrap()
 }
 
@@ -1169,12 +1231,12 @@ fn fallback() -> axum::routing::MethodRouter {
 }
 
 #[tokio::test]
-async fn an_application_may_bring_its_own_hardened_core() {
+async fn an_application_may_bring_its_own_components() {
     let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
-    let app = assembled(&OwnCore, &store)
+    let app = assembled(&OwnCore(None), &store)
         .await
         .fallback_service(fallback());
-    let router = trio::hardened(&OwnCore, app, store.store(), unused_oidc())
+    let router = trio::build(&OwnCore(None), app, store.store(), None)
         .await
         .unwrap();
 
@@ -1225,10 +1287,81 @@ async fn an_application_may_bring_its_own_hardened_core() {
     assert_eq!(me.status, StatusCode::NOT_FOUND);
 }
 
+#[test]
+fn an_application_with_its_own_components_may_have_trio_read_its_sign_in() {
+    let oidc = [
+        ("OWN_CORE_OIDC_ISSUER", "http://127.0.0.1:1/realms/own"),
+        ("OWN_CORE_OIDC_CLIENT_ID", "own"),
+        ("OWN_CORE_OIDC_CLIENT_SECRET", "own-secret"),
+        ("OWN_CORE_ADMIN_GROUP", "own-administrators"),
+        ("OWN_CORE_PUBLIC_URL", "http://127.0.0.1:1"),
+    ];
+    let rest = [
+        ("OWN_CORE_DATABASE_FILE", "/var/lib/own/records.redb"),
+        ("OWN_CORE_BIND_ADDR", "127.0.0.1:0"),
+        ("OWN_CORE_LOG", "warn"),
+    ];
+    let reads_oidc = OwnCore(Some(SignInKind::OpenIdConnect));
+
+    // Trio reads, checks, and lists the variables of the way the application names.
+    let usage = trio::usage(&reads_oidc);
+    for (variable, _) in oidc {
+        assert!(usage.contains(variable), "{variable}: {usage}");
+    }
+    assert!(!usage.contains("add-administrator"), "{usage}");
+    let error = Config::from_variables(&reads_oidc, &environment(&rest)).unwrap_err();
+    assert!(
+        error.to_string().contains("OWN_CORE_OIDC_ISSUER"),
+        "{error}"
+    );
+    let error = trio::serve(&reads_oidc, &environment(&rest)).unwrap_err();
+    assert!(
+        error.to_string().contains("OWN_CORE_OIDC_ISSUER"),
+        "{error}"
+    );
+    let mut variables = oidc.to_vec();
+    variables.extend(rest);
+    let config = Config::from_variables(&reads_oidc, &environment(&variables)).unwrap();
+    match config.sign_in {
+        Some(SignInConfig::OpenIdConnect(oidc)) => {
+            assert_eq!(oidc.client_id, "own");
+            assert_eq!(oidc.admin_group, "own-administrators");
+        }
+        other => panic!("expected the OpenID Connect configuration, got {other:?}"),
+    }
+    let reads_local = OwnCore(Some(SignInKind::LocalAccounts));
+    let config = Config::from_variables(&reads_local, &environment(&variables)).unwrap();
+    assert!(matches!(
+        config.sign_in,
+        Some(SignInConfig::LocalAccounts(_))
+    ));
+
+    // Without a way, Trio reads and lists none of the sign-in variables.
+    let usage = trio::usage(&OwnCore(None));
+    for (variable, _) in oidc {
+        assert!(!usage.contains(variable), "{variable}: {usage}");
+    }
+    let config = Config::from_variables(&OwnCore(None), &environment(&rest)).unwrap();
+    assert!(config.sign_in.is_none());
+    // Trio keeps no accounts for an application that signs people in itself.
+    let refused = trio::add_administrator(
+        &reads_local,
+        "ada",
+        "Ada",
+        "a long password".to_owned(),
+        &environment(&variables),
+    )
+    .unwrap_err();
+    assert!(
+        refused.to_string().contains("its own components"),
+        "{refused}"
+    );
+}
+
 #[tokio::test]
 async fn an_application_core_without_sign_in_serves_nothing() {
     let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
-    let started = trio::hardened(&OwnCore, application(), store.store(), unused_oidc()).await;
+    let started = trio::build(&OwnCore(None), application(), store.store(), None).await;
     match started {
         Err(StartError::App(error)) => assert!(
             error.to_string().contains("authenticates requests"),
@@ -1242,17 +1375,17 @@ async fn an_application_core_without_sign_in_serves_nothing() {
 async fn trios_engines_do_not_mix_with_an_applications_own_components() {
     let provider = FakeProvider::start().await;
     let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
-    let started = trio::hardened(
+    let started = trio::build(
         &TestProfile,
         application().component(HeaderAuthentication),
         store.store(),
-        provider.config(PUBLIC_URL),
+        signing_in(&provider),
     )
     .await;
     match started {
         Err(StartError::Component { component, message }) => {
             assert_eq!(component, "profile");
-            assert!(message.contains("HardenedCore::Components"), "{message}");
+            assert!(message.contains("Components::Application"), "{message}");
         }
         other => panic!("expected a refused application, got {:?}", other.err()),
     }
@@ -1263,11 +1396,11 @@ async fn trios_engines_do_not_mix_with_an_applications_own_components() {
 async fn with_trios_engines_the_fallback_is_behind_sign_in() {
     let provider = FakeProvider::start().await;
     let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
-    let router = trio::hardened(
+    let router = trio::build(
         &TestProfile,
         application().fallback_service(fallback()),
         store.store(),
-        provider.config(PUBLIC_URL),
+        signing_in(&provider),
     )
     .await
     .unwrap();
@@ -1318,8 +1451,11 @@ impl Profile for Refusing {
                 .store()
                 .adapter::<Embedded>()
                 .is_some_and(|embedded| embedded.read().is_ok());
-            *self.seen.lock().unwrap() =
-                Some((answered, assembly.oidc().issuer.clone(), assembly.address()));
+            let issuer = match assembly.sign_in() {
+                Some(SignInConfig::OpenIdConnect(config)) => config.issuer.clone(),
+                other => panic!("expected OpenID Connect, got {other:?}"),
+            };
+            *self.seen.lock().unwrap() = Some((answered, issuer, assembly.address()));
             Err("the made-up records could not be loaded".to_owned())
         })
     }
@@ -1328,8 +1464,8 @@ impl Profile for Refusing {
         Storage::Embedded(EmbeddedPolicy::for_tests())
     }
 
-    fn hardened_core(&self) -> HardenedCore {
-        TestProfile.hardened_core()
+    fn components(&self) -> Components {
+        TestProfile.components()
     }
 
     fn service_policy(&self) -> ServicePolicy {
@@ -1483,4 +1619,154 @@ fn a_loopback_profile_refuses_any_other_bind_address() {
         Listen::AnyAddress.check("0.0.0.0:80".parse().unwrap(), "ACME_BIND_ADDR"),
         Ok(())
     );
+}
+
+#[tokio::test]
+async fn with_every_hardening_option_off_only_sign_in_remains() {
+    let provider = FakeProvider::start().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let core = Custom {
+        audit: None,
+        guard: GuardPolicy {
+            limits: None,
+            switches: None,
+            lockdown: None,
+        },
+        ..Custom::new()
+    };
+    assert_eq!(trio::validate(&core), Ok(()));
+    let router = trio::build(&core, application(), store.store(), signing_in(&provider))
+        .await
+        .unwrap();
+    let anonymous = Call::get("/api/v1/greetings").send(&router).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    let ada = provider.sign_in(&router, &ada()).await.unwrap();
+    // The module records its change the same way, and the change is kept.
+    let sent = Call::new(Method::POST, "/api/v1/greetings")
+        .header("cookie", &ada)
+        .send(&router)
+        .await;
+    assert_eq!(sent.status, StatusCode::CREATED, "{}", sent.body);
+    assert_eq!(store.records(GREETINGS_TABLE).len(), 1);
+    for path in [
+        "/api/v1/trio/audit/events",
+        "/api/v1/trio/guard/limits",
+        "/api/v1/trio/guard/switches",
+        "/api/v1/trio/guard/lockdown",
+    ] {
+        let missing = Call::get(path).header("cookie", &ada).send(&router).await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    // Neither the audit trail nor the guard keeps anything.
+    assert!(store.events().is_empty());
+    assert!(
+        trio_tables(&store)
+            .iter()
+            .all(|table| table.starts_with("trio_identity.")),
+        "{:?}",
+        trio_tables(&store)
+    );
+}
+
+#[test]
+fn the_first_administrator_comes_from_the_command_line() {
+    let local = Custom {
+        sign_in: SignIn::local_for_tests(),
+        ..Custom::new()
+    };
+    let directory = std::env::temp_dir().join(format!("trio-administrator-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("records.redb");
+    // Nothing is served, so the address and the log filter are not needed.
+    let needed = [
+        ("ACME_PUBLIC_URL", "http://127.0.0.1:1"),
+        ("ACME_DATABASE_FILE", file.to_str().unwrap()),
+    ];
+    let read = environment(&needed);
+    let usage = trio::usage(&local);
+    assert!(
+        usage.contains("add-administrator <person-id> <name>"),
+        "{usage}"
+    );
+    assert!(usage.contains("ACME_PUBLIC_URL"), "{usage}");
+    assert!(!usage.contains("OIDC"), "{usage}");
+    assert!(!trio::usage(&Custom::new()).contains("add-administrator"));
+
+    trio::add_administrator(&local, "ada", "Ada", "a long password".to_owned(), &read).unwrap();
+    let again = trio::add_administrator(&local, "ada", "Ada", "a long password".to_owned(), &read)
+        .unwrap_err();
+    assert!(again.to_string().contains("exists already"), "{again}");
+    let short =
+        trio::add_administrator(&local, "bob", "Bob", "short".to_owned(), &read).unwrap_err();
+    assert!(short.to_string().contains("characters"), "{short}");
+    // With OpenID Connect, the provider names the administrators.
+    let error = trio::add_administrator(
+        &Custom::new(),
+        "ada",
+        "Ada",
+        "a long password".to_owned(),
+        &read,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("OpenID Connect"), "{error}");
+    // The command refuses before it asks for the password.
+    assert_eq!(
+        trio::run(
+            &Custom::new(),
+            &arguments(&["add-administrator", "ada", "Ada"]),
+            &read
+        ),
+        ExitCode::FAILURE
+    );
+    let unset = trio::add_administrator(
+        &local,
+        "bob",
+        "Bob",
+        "a long password".to_owned(),
+        &environment(&needed[..1]),
+    )
+    .unwrap_err();
+    assert!(unset.to_string().contains("ACME_DATABASE_FILE"), "{unset}");
+
+    // The account was kept, and its creation recorded, by the command line, which no
+    // person ID can be.
+    assert!(!trio_identity::valid_person_id(trio::COMMAND_LINE_ACTOR_ID));
+    let store = Embedded::open(&file, &EmbeddedPolicy::for_tests()).unwrap();
+    let accounts = store.records("trio_identity.accounts");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].0, "ada");
+    assert_eq!(accounts[0].1["administrator"], true);
+    let events = store.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].1["action"], "identity.create_account");
+    assert_eq!(events[0].1["actor_id"], trio::COMMAND_LINE_ACTOR_ID);
+
+    // The administrator signs in through the form.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let mut variables = needed.to_vec();
+        variables.extend([("ACME_BIND_ADDR", "127.0.0.1:0"), ("ACME_LOG", "warn")]);
+        let config = Config::from_variables(&local, &environment(&variables)).unwrap();
+        let router = trio::build(&local, application(), store.store(), config.sign_in)
+            .await
+            .unwrap();
+        let signed_in = Call::new(Method::POST, "/auth/sign-in")
+            .form(&[("person_id", "ada"), ("password", "a long password")])
+            .send(&router)
+            .await;
+        assert_eq!(
+            signed_in.status,
+            StatusCode::SEE_OTHER,
+            "{}",
+            signed_in.body
+        );
+        let session = format!("trio_session={}", signed_in.cookie("trio_session").unwrap());
+        let me = Call::get("/api/v1/trio/identity/me")
+            .header("cookie", &session)
+            .send(&router)
+            .await;
+        assert_eq!(me.body["role"], "administrator");
+    });
+    drop(store);
+    std::fs::remove_dir_all(&directory).unwrap();
 }

@@ -14,7 +14,7 @@ use trio_audit::Change;
 use trio_core::{Actor, ApiError, Catalog, ClientAddress, Payload, Status, StorageError};
 
 use crate::{
-    API_PREFIX, Guard, LimitPolicy, Refused, Settings, SwitchPolicy,
+    API_PREFIX, Guard, LimitPolicy, Refused, Settings,
     buckets::capacity,
     store::{StoredLockdown, StoredSwitch, SwitchState},
 };
@@ -26,7 +26,8 @@ struct Control {
 }
 
 /// The endpoints of what the policy turns on: the limits and the clients refused with
-/// limits, the switches and lockdown with switches.
+/// limits, the switches with switches, lockdown with lockdown, and what is switched off
+/// with either.
 pub(crate) fn routes(guard: Guard, catalog: Catalog) -> Router {
     let mut router = Router::new();
     if guard.policy().limits.is_some() {
@@ -43,12 +44,16 @@ pub(crate) fn routes(guard: Guard, catalog: Catalog) -> Router {
             .route(
                 &format!("{API_PREFIX}/switches/{{module_id}}"),
                 axum::routing::put(put_switch),
-            )
-            .route(
-                &format!("{API_PREFIX}/lockdown"),
-                get(get_lockdown).put(put_lockdown),
-            )
-            .route(&format!("{API_PREFIX}/switched-off"), get(switched_off));
+            );
+    }
+    if guard.policy().lockdown.is_some() {
+        router = router.route(
+            &format!("{API_PREFIX}/lockdown"),
+            get(get_lockdown).put(put_lockdown),
+        );
+    }
+    if guard.policy().switches.is_some() || guard.policy().lockdown.is_some() {
+        router = router.route(&format!("{API_PREFIX}/switched-off"), get(switched_off));
     }
     router.with_state(Control { guard, catalog })
 }
@@ -63,12 +68,24 @@ impl Control {
             .ok_or_else(ApiError::internal)
     }
 
-    /// The switch policy; the switch endpoints are served only when it exists.
-    fn switches(&self) -> Result<&SwitchPolicy, ApiError> {
+    /// The longest switch reason; the switch endpoints are served only with switches.
+    fn max_switch_reason_chars(&self) -> Result<usize, ApiError> {
         self.guard
             .policy()
             .switches
             .as_ref()
+            .map(|switches| switches.max_reason_chars)
+            .ok_or_else(ApiError::internal)
+    }
+
+    /// The longest lockdown reason; the lockdown endpoints are served only with
+    /// lockdown.
+    fn max_lockdown_reason_chars(&self) -> Result<usize, ApiError> {
+        self.guard
+            .policy()
+            .lockdown
+            .as_ref()
+            .map(|lockdown| lockdown.max_reason_chars)
             .ok_or_else(ApiError::internal)
     }
 }
@@ -78,8 +95,8 @@ impl Control {
 #[serde(deny_unknown_fields)]
 struct SwitchInput {
     state: SwitchState,
-    /// Why, shown to the people the switch refuses; 1 to
-    /// [`SwitchPolicy::max_reason_chars`] characters once trimmed.
+    /// Why, shown to the people the switch refuses; 1 to the policy's
+    /// `max_reason_chars` characters once trimmed.
     reason: String,
 }
 
@@ -151,8 +168,7 @@ fn administrator_with<T>(
     payload.map(|Payload(input)| input)
 }
 
-fn checked_reason(policy: &SwitchPolicy, reason: &str) -> Result<String, ApiError> {
-    let max = policy.max_reason_chars;
+fn checked_reason(max: usize, reason: &str) -> Result<String, ApiError> {
     let reason = reason.trim();
     if reason.is_empty() {
         return Err(ApiError::bad_request(
@@ -326,7 +342,7 @@ async fn put_switch(
         .with_detail("module_id", module.id));
     }
     let Payload(input) = payload?;
-    let reason = checked_reason(control.switches()?, &input.reason)?;
+    let reason = checked_reason(control.max_switch_reason_chars()?, &input.reason)?;
     let mut transaction = stored(control.guard.store().begin().await)?;
     let row = stored(
         control
@@ -396,7 +412,7 @@ async fn put_lockdown(
     payload: Result<Payload<SwitchInput>, ApiError>,
 ) -> Result<Json<LockdownView>, ApiError> {
     let input = administrator_with(&actor, payload)?;
-    let reason = checked_reason(control.switches()?, &input.reason)?;
+    let reason = checked_reason(control.max_lockdown_reason_chars()?, &input.reason)?;
     let mut transaction = stored(control.guard.store().begin().await)?;
     let row = stored(
         control
@@ -523,24 +539,19 @@ mod tests {
 
     #[test]
     fn reasons_are_trimmed_and_bounded() {
-        let policy = SwitchPolicy {
-            max_reason_chars: 9,
-            ..SwitchPolicy::for_tests()
-        };
+        let policy = 9;
         assert_eq!(
-            checked_reason(&policy, "  maintenance \n")
-                .unwrap_err()
-                .code,
+            checked_reason(policy, "  maintenance \n").unwrap_err().code,
             "reason_too_long"
         );
-        assert_eq!(checked_reason(&policy, "  upgrade \n").unwrap(), "upgrade");
+        assert_eq!(checked_reason(policy, "  upgrade \n").unwrap(), "upgrade");
         assert_eq!(
-            checked_reason(&policy, " \t ").unwrap_err().code,
+            checked_reason(policy, " \t ").unwrap_err().code,
             "reason_required"
         );
-        assert!(checked_reason(&policy, &"é".repeat(9)).is_ok());
+        assert!(checked_reason(policy, &"é".repeat(9)).is_ok());
         assert_eq!(
-            checked_reason(&policy, &"é".repeat(10)).unwrap_err().code,
+            checked_reason(policy, &"é".repeat(10)).unwrap_err().code,
             "reason_too_long"
         );
     }

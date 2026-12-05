@@ -7,7 +7,8 @@ use trio_core::{Schema, StorageFuture, Transaction};
 use trio_identity::{
     IdentityStore,
     store::{
-        Attempt, EndedSession, LiveSession, NewSession, Person, PersonSummary, ServiceAccount,
+        Account, AccountCredentials, Attempt, EndedSession, LiveSession, NewAccount, NewSession,
+        Person, PersonSummary, ServiceAccount,
     },
 };
 
@@ -48,6 +49,52 @@ impl From<ServiceAccountRow> for ServiceAccount {
     }
 }
 
+const ACCOUNT_COLUMNS: &str = concat!(
+    "person_id, name, email, administrator, enabled, created_by, ",
+    utc!("created_at"),
+    " AS created_at, changed_by, ",
+    utc!("changed_at"),
+    " AS changed_at"
+);
+
+#[derive(sqlx::FromRow)]
+struct AccountRow {
+    person_id: String,
+    name: String,
+    email: Option<String>,
+    administrator: bool,
+    enabled: bool,
+    created_by: String,
+    created_at: String,
+    changed_by: String,
+    changed_at: String,
+}
+
+impl From<AccountRow> for Account {
+    fn from(row: AccountRow) -> Account {
+        Account {
+            person_id: row.person_id,
+            name: row.name,
+            email: row.email,
+            administrator: row.administrator,
+            enabled: row.enabled,
+            created_by: row.created_by,
+            created_at: row.created_at,
+            changed_by: row.changed_by,
+            changed_at: row.changed_at,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct CredentialsRow {
+    name: String,
+    email: Option<String>,
+    administrator: bool,
+    enabled: bool,
+    password_hash: String,
+}
+
 #[derive(sqlx::FromRow)]
 struct PersonRow {
     person_id: String,
@@ -62,6 +109,7 @@ struct PersonRow {
 struct SessionRow {
     person_id: String,
     groups: Vec<String>,
+    administrator: bool,
     name: String,
     email: Option<String>,
     expires_at: String,
@@ -196,12 +244,13 @@ impl IdentityStore for Postgres {
             .map_err(failed)?;
             sqlx::query(
                 "INSERT INTO trio_identity.sessions
-                     (token_digest, person_id, groups, id_token, expires_at)
-                 VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
+                     (token_digest, person_id, groups, administrator, id_token, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, now() + make_interval(secs => $6))",
             )
             .bind(&session.token_digest)
             .bind(&session.person_id)
             .bind(&session.groups)
+            .bind(session.administrator)
             .bind(&session.id_token)
             .bind(seconds(lifetime))
             .execute(&mut *connection)
@@ -217,25 +266,26 @@ impl IdentityStore for Postgres {
         token_digest: &'a str,
     ) -> StorageFuture<'a, Option<EndedSession>> {
         Box::pin(async move {
-            let ended: Option<(String, String, Vec<String>, String)> = sqlx::query_as(
+            let ended: Option<(String, String, Vec<String>, bool, String)> = sqlx::query_as(
                 "WITH ended AS (
                      DELETE FROM trio_identity.sessions WHERE token_digest = $1
-                     RETURNING person_id, groups, id_token)
-                 SELECT e.person_id, p.name, e.groups, e.id_token
+                     RETURNING person_id, groups, administrator, id_token)
+                 SELECT e.person_id, p.name, e.groups, e.administrator, e.id_token
                  FROM ended e JOIN trio_identity.people p USING (person_id)",
             )
             .bind(token_digest)
             .fetch_optional(connection(transaction)?)
             .await
             .map_err(failed)?;
-            Ok(
-                ended.map(|(person_id, name, groups, id_token)| EndedSession {
+            Ok(ended.map(
+                |(person_id, name, groups, administrator, id_token)| EndedSession {
                     person_id,
                     name,
                     groups,
+                    administrator,
                     id_token,
-                }),
-            )
+                },
+            ))
         })
     }
 
@@ -251,7 +301,7 @@ impl IdentityStore for Postgres {
                      WHERE token_digest = $1 AND expires_at > now()
                        AND last_seen_at > now() - make_interval(secs => $2)
                        AND last_seen_at < now() - make_interval(secs => $2 / 2))
-                 SELECT s.person_id, s.groups, p.name, p.email, ",
+                 SELECT s.person_id, s.groups, s.administrator, p.name, p.email, ",
                 utc!("s.expires_at"),
                 " AS expires_at
                  FROM trio_identity.sessions s JOIN trio_identity.people p USING (person_id)
@@ -268,6 +318,7 @@ impl IdentityStore for Postgres {
                 name: row.name,
                 email: row.email,
                 groups: row.groups,
+                administrator: row.administrator,
                 expires_at: row.expires_at,
             }))
         })
@@ -407,6 +458,143 @@ impl IdentityStore for Postgres {
             .fetch_optional(&self.pool)
             .await
             .map_err(failed)
+        })
+    }
+
+    fn accounts(&self) -> StorageFuture<'_, Vec<Account>> {
+        Box::pin(async move {
+            let rows: Vec<AccountRow> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT {ACCOUNT_COLUMNS} FROM trio_identity.accounts ORDER BY person_id"
+            )))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(failed)?;
+            Ok(rows.into_iter().map(Account::from).collect())
+        })
+    }
+
+    fn account_credentials<'a>(
+        &'a self,
+        person_id: &'a str,
+    ) -> StorageFuture<'a, Option<AccountCredentials>> {
+        Box::pin(async move {
+            let row: Option<CredentialsRow> = sqlx::query_as(
+                "SELECT name, email, administrator, enabled, password_hash
+                 FROM trio_identity.accounts WHERE person_id = $1",
+            )
+            .bind(person_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(failed)?;
+            Ok(row.map(|row| AccountCredentials {
+                name: row.name,
+                email: row.email,
+                administrator: row.administrator,
+                enabled: row.enabled,
+                password_hash: row.password_hash,
+            }))
+        })
+    }
+
+    fn hold_account<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        person_id: &'a str,
+    ) -> StorageFuture<'a, Option<AccountCredentials>> {
+        // FOR SHARE makes a change to the account wait for this transaction, and makes
+        // this read wait for a change in progress and see it once it commits.
+        Box::pin(async move {
+            let row: Option<CredentialsRow> = sqlx::query_as(
+                "SELECT name, email, administrator, enabled, password_hash
+                 FROM trio_identity.accounts WHERE person_id = $1 FOR SHARE",
+            )
+            .bind(person_id)
+            .fetch_optional(connection(transaction)?)
+            .await
+            .map_err(failed)?;
+            Ok(row.map(|row| AccountCredentials {
+                name: row.name,
+                email: row.email,
+                administrator: row.administrator,
+                enabled: row.enabled,
+                password_hash: row.password_hash,
+            }))
+        })
+    }
+
+    fn create_account<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        account: &'a NewAccount,
+        by: &'a str,
+    ) -> StorageFuture<'a, Option<Account>> {
+        Box::pin(async move {
+            let row: Option<AccountRow> = sqlx::query_as(AssertSqlSafe(format!(
+                "INSERT INTO trio_identity.accounts
+                     (person_id, name, email, password_hash, administrator, enabled,
+                      created_by, changed_by)
+                 VALUES ($1, $2, $3, $4, $5, true, $6, $6)
+                 ON CONFLICT (person_id) DO NOTHING
+                 RETURNING {ACCOUNT_COLUMNS}"
+            )))
+            .bind(&account.person_id)
+            .bind(&account.name)
+            .bind(&account.email)
+            .bind(&account.password_hash)
+            .bind(account.administrator)
+            .bind(by)
+            .fetch_optional(connection(transaction)?)
+            .await
+            .map_err(failed)?;
+            Ok(row.map(Account::from))
+        })
+    }
+
+    fn change_password<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        person_id: &'a str,
+        password_hash: &'a str,
+        by: &'a str,
+    ) -> StorageFuture<'a, Option<Account>> {
+        Box::pin(async move {
+            let row: Option<AccountRow> = sqlx::query_as(AssertSqlSafe(format!(
+                "UPDATE trio_identity.accounts
+                 SET password_hash = $2, changed_by = $3, changed_at = now()
+                 WHERE person_id = $1
+                 RETURNING {ACCOUNT_COLUMNS}"
+            )))
+            .bind(person_id)
+            .bind(password_hash)
+            .bind(by)
+            .fetch_optional(connection(transaction)?)
+            .await
+            .map_err(failed)?;
+            Ok(row.map(Account::from))
+        })
+    }
+
+    fn enable_account<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        person_id: &'a str,
+        enabled: bool,
+        by: &'a str,
+    ) -> StorageFuture<'a, Option<Account>> {
+        Box::pin(async move {
+            let row: Option<AccountRow> = sqlx::query_as(AssertSqlSafe(format!(
+                "UPDATE trio_identity.accounts
+                 SET enabled = $2, changed_by = $3, changed_at = now()
+                 WHERE person_id = $1
+                 RETURNING {ACCOUNT_COLUMNS}"
+            )))
+            .bind(person_id)
+            .bind(enabled)
+            .bind(by)
+            .fetch_optional(connection(transaction)?)
+            .await
+            .map_err(failed)?;
+            Ok(row.map(Account::from))
         })
     }
 }

@@ -8,7 +8,8 @@ use trio_core::{Schema, StorageFuture, Transaction, utc_text};
 use trio_identity::{
     IdentityStore,
     store::{
-        Attempt, EndedSession, LiveSession, NewSession, Person, PersonSummary, ServiceAccount,
+        Account, AccountCredentials, Attempt, EndedSession, LiveSession, NewAccount, NewSession,
+        Person, PersonSummary, ServiceAccount,
     },
 };
 
@@ -20,6 +21,7 @@ pub(crate) const SUBJECTS: JsonTable = JsonTable::new("trio_identity.subjects");
 pub(crate) const ATTEMPTS: JsonTable = JsonTable::new("trio_identity.pending_sign_ins");
 pub(crate) const SESSIONS: JsonTable = JsonTable::new("trio_identity.sessions");
 pub(crate) const SERVICE_ACCOUNTS: JsonTable = JsonTable::new("trio_identity.service_accounts");
+pub(crate) const LOCAL_ACCOUNTS: JsonTable = JsonTable::new("trio_identity.accounts");
 
 #[derive(Serialize, Deserialize)]
 struct PersonRecord {
@@ -42,6 +44,7 @@ struct AttemptRecord {
 struct SessionRecord {
     person_id: String,
     groups: Vec<String>,
+    administrator: bool,
     id_token: String,
     created_at: i64,
     last_seen_at: i64,
@@ -76,6 +79,53 @@ impl AccountRecord {
             last_used_at: self.last_used_at.map(utc_text),
         }
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct LocalAccountRecord {
+    name: String,
+    email: Option<String>,
+    password_hash: String,
+    administrator: bool,
+    enabled: bool,
+    created_by: String,
+    created_at: i64,
+    changed_by: String,
+    changed_at: i64,
+}
+
+impl LocalAccountRecord {
+    fn view(&self, person_id: &str) -> Account {
+        Account {
+            person_id: person_id.to_owned(),
+            name: self.name.clone(),
+            email: self.email.clone(),
+            administrator: self.administrator,
+            enabled: self.enabled,
+            created_by: self.created_by.clone(),
+            created_at: utc_text(self.created_at),
+            changed_by: self.changed_by.clone(),
+            changed_at: utc_text(self.changed_at),
+        }
+    }
+}
+
+/// Changes the local account with this person ID, if there is one, and returns it.
+fn change_account(
+    transaction: &mut dyn Transaction,
+    person_id: &str,
+    by: &str,
+    change: impl FnOnce(&mut LocalAccountRecord),
+) -> Result<Option<Account>, trio_core::StorageError> {
+    let write = writing(transaction)?;
+    let Some(mut account) = write.get_from::<LocalAccountRecord>(LOCAL_ACCOUNTS, person_id)? else {
+        return Ok(None);
+    };
+    change(&mut account);
+    account.changed_by = by.to_owned();
+    account.changed_at = now();
+    write.put_into(LOCAL_ACCOUNTS, person_id, &account)?;
+    Ok(Some(account.view(person_id)))
 }
 
 impl IdentityStore for Embedded {
@@ -203,6 +253,7 @@ impl IdentityStore for Embedded {
                 &SessionRecord {
                     person_id: session.person_id.clone(),
                     groups: session.groups.clone(),
+                    administrator: session.administrator,
                     id_token: session.id_token.clone(),
                     created_at: now,
                     last_seen_at: now,
@@ -230,6 +281,7 @@ impl IdentityStore for Embedded {
                 person_id: session.person_id,
                 name,
                 groups: session.groups,
+                administrator: session.administrator,
                 id_token: session.id_token,
             }))
         })
@@ -269,6 +321,7 @@ impl IdentityStore for Embedded {
                 name: person.name,
                 email: person.email,
                 groups: session.groups,
+                administrator: session.administrator,
                 expires_at: utc_text(session.expires_at),
             }))
         })
@@ -405,6 +458,113 @@ impl IdentityStore for Embedded {
                 }
             }
             Ok(Some(account.name))
+        })
+    }
+
+    fn accounts(&self) -> StorageFuture<'_, Vec<Account>> {
+        Box::pin(async move {
+            Ok(self
+                .read()?
+                .entries_from::<LocalAccountRecord>(LOCAL_ACCOUNTS, "")?
+                .iter()
+                .map(|(person_id, account)| account.view(person_id))
+                .collect())
+        })
+    }
+
+    fn account_credentials<'a>(
+        &'a self,
+        person_id: &'a str,
+    ) -> StorageFuture<'a, Option<AccountCredentials>> {
+        Box::pin(async move {
+            Ok(self
+                .read()?
+                .get_from::<LocalAccountRecord>(LOCAL_ACCOUNTS, person_id)?
+                .map(|account| AccountCredentials {
+                    name: account.name,
+                    email: account.email,
+                    administrator: account.administrator,
+                    enabled: account.enabled,
+                    password_hash: account.password_hash,
+                }))
+        })
+    }
+
+    fn hold_account<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        person_id: &'a str,
+    ) -> StorageFuture<'a, Option<AccountCredentials>> {
+        // One write runs at a time, so a change to the account waits for this one.
+        Box::pin(async move {
+            Ok(writing(transaction)?
+                .get_from::<LocalAccountRecord>(LOCAL_ACCOUNTS, person_id)?
+                .map(|account| AccountCredentials {
+                    name: account.name,
+                    email: account.email,
+                    administrator: account.administrator,
+                    enabled: account.enabled,
+                    password_hash: account.password_hash,
+                }))
+        })
+    }
+
+    fn create_account<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        account: &'a NewAccount,
+        by: &'a str,
+    ) -> StorageFuture<'a, Option<Account>> {
+        Box::pin(async move {
+            let write = writing(transaction)?;
+            if write
+                .get_from::<LocalAccountRecord>(LOCAL_ACCOUNTS, &account.person_id)?
+                .is_some()
+            {
+                return Ok(None);
+            }
+            let now = now();
+            let record = LocalAccountRecord {
+                name: account.name.clone(),
+                email: account.email.clone(),
+                password_hash: account.password_hash.clone(),
+                administrator: account.administrator,
+                enabled: true,
+                created_by: by.to_owned(),
+                created_at: now,
+                changed_by: by.to_owned(),
+                changed_at: now,
+            };
+            write.put_into(LOCAL_ACCOUNTS, &account.person_id, &record)?;
+            Ok(Some(record.view(&account.person_id)))
+        })
+    }
+
+    fn change_password<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        person_id: &'a str,
+        password_hash: &'a str,
+        by: &'a str,
+    ) -> StorageFuture<'a, Option<Account>> {
+        Box::pin(async move {
+            change_account(transaction, person_id, by, |account| {
+                account.password_hash = password_hash.to_owned();
+            })
+        })
+    }
+
+    fn enable_account<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        person_id: &'a str,
+        enabled: bool,
+        by: &'a str,
+    ) -> StorageFuture<'a, Option<Account>> {
+        Box::pin(async move {
+            change_account(transaction, person_id, by, |account| {
+                account.enabled = enabled;
+            })
         })
     }
 }

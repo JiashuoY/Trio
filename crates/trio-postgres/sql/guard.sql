@@ -1,4 +1,4 @@
--- The guard of the hardened core: request limits, module switches, and lockdown.
+-- The guard: request limits, module switches, and lockdown, each a hardening option.
 -- Applied in schema trio_guard. Every process reads these rows at start and again at
 -- the interval the application's guard policy sets. The settings row is created at
 -- start from the policy's initial values, and every read checks it against the
@@ -33,5 +33,3 @@ CREATE TABLE lockdown (
     changed_at timestamptz NOT NULL DEFAULT now(),
     changed_by text NOT NULL DEFAULT 'trio' CHECK (changed_by <> '')
 );
-
-INSERT INTO lockdown DEFAULT VALUES;

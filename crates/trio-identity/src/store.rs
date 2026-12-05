@@ -1,9 +1,10 @@
 //! Where sign-in keeps its records: the people who signed in, their sign-in attempts
-//! and sessions, and the service accounts. Each storage adapter implements
+//! and sessions, the service accounts, and the local accounts. Each storage adapter implements
 //! [`IdentityStore`]; sign-in itself holds no storage language.
 //!
 //! Times are kept by the storage's own clock. Lengths of time are given in whole
-//! seconds, as the [`SessionPolicy`](crate::SessionPolicy) makes them.
+//! seconds, as the [`SessionPolicy`](crate::SessionPolicy) and the
+//! [`OidcPolicy`](crate::OidcPolicy) make them.
 
 use std::time::Duration;
 
@@ -44,9 +45,13 @@ pub struct NewSession {
     pub token_digest: String,
     /// Whose session it is.
     pub person_id: String,
-    /// The provider groups the person was in when they signed in, sorted.
+    /// The provider groups the person was in when they signed in, sorted; none for a
+    /// local account.
     pub groups: Vec<String>,
-    /// The provider's ID token, to end the provider's session at sign-out.
+    /// Whether the person was an administrator when they signed in.
+    pub administrator: bool,
+    /// The provider's ID token, to end the provider's session at sign-out; empty for a
+    /// local account.
     pub id_token: String,
 }
 
@@ -59,7 +64,9 @@ pub struct EndedSession {
     pub name: String,
     /// Their groups at sign-in.
     pub groups: Vec<String>,
-    /// The provider's ID token.
+    /// Whether they were an administrator at sign-in.
+    pub administrator: bool,
+    /// The provider's ID token; empty for a local account.
     pub id_token: String,
 }
 
@@ -74,6 +81,8 @@ pub struct LiveSession {
     pub email: Option<String>,
     /// Their groups at sign-in.
     pub groups: Vec<String>,
+    /// Whether they were an administrator at sign-in.
+    pub administrator: bool,
     /// When the session ends at the latest, in UTC with milliseconds.
     pub expires_at: String,
 }
@@ -112,6 +121,59 @@ pub struct ServiceAccount {
     pub changed_at: String,
     /// When it was last used, to the policy's precision, in UTC with milliseconds.
     pub last_used_at: Option<String>,
+}
+
+/// A local account to create. Only the password's hash is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewAccount {
+    /// The person ID they sign in with.
+    pub person_id: String,
+    /// The name to show.
+    pub name: String,
+    /// Their email address, if known.
+    pub email: Option<String>,
+    /// The password's hash, in the PHC string format.
+    pub password_hash: String,
+    /// Whether they are an administrator.
+    pub administrator: bool,
+}
+
+/// A local account as administrators see it, without its password hash.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Account {
+    /// The person ID they sign in with.
+    pub person_id: String,
+    /// The name to show.
+    pub name: String,
+    /// Their email address, if known.
+    pub email: Option<String>,
+    /// Whether they are an administrator.
+    pub administrator: bool,
+    /// Whether they may sign in.
+    pub enabled: bool,
+    /// Who created the account.
+    pub created_by: String,
+    /// When it was created, in UTC with milliseconds.
+    pub created_at: String,
+    /// Who last changed it.
+    pub changed_by: String,
+    /// When it was last changed, in UTC with milliseconds.
+    pub changed_at: String,
+}
+
+/// What signing in with a local account checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountCredentials {
+    /// The name to show.
+    pub name: String,
+    /// Their email address, if known.
+    pub email: Option<String>,
+    /// Whether they are an administrator.
+    pub administrator: bool,
+    /// Whether they may sign in.
+    pub enabled: bool,
+    /// The password's hash, in the PHC string format.
+    pub password_hash: String,
 }
 
 /// Where sign-in keeps its records. Methods that take a transaction change records in
@@ -209,4 +271,53 @@ pub trait IdentityStore: Send + Sync + 'static {
         client_id: &'a str,
         precision: Duration,
     ) -> StorageFuture<'a, Option<String>>;
+
+    /// Every local account, by person ID.
+    fn accounts(&self) -> StorageFuture<'_, Vec<Account>>;
+
+    /// What signing in as the local account with this person ID checks, if there is
+    /// one.
+    fn account_credentials<'a>(
+        &'a self,
+        person_id: &'a str,
+    ) -> StorageFuture<'a, Option<AccountCredentials>>;
+
+    /// What signing in as the local account with this person ID checks, read again in
+    /// `transaction` and held until it ends: a change to the account waits for the
+    /// transaction, so the account cannot change between this read and the session the
+    /// transaction opens.
+    fn hold_account<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        person_id: &'a str,
+    ) -> StorageFuture<'a, Option<AccountCredentials>>;
+
+    /// Creates a local account, enabled, as created by `by`. Returns it, or `None` when
+    /// an account with its person ID exists already.
+    fn create_account<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        account: &'a NewAccount,
+        by: &'a str,
+    ) -> StorageFuture<'a, Option<Account>>;
+
+    /// Replaces the password hash of a local account, as changed by `by`. Returns the
+    /// account, or `None` when there is none.
+    fn change_password<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        person_id: &'a str,
+        password_hash: &'a str,
+        by: &'a str,
+    ) -> StorageFuture<'a, Option<Account>>;
+
+    /// Lets a local account sign in, or stops it, as changed by `by`. Returns the
+    /// account, or `None` when there is none.
+    fn enable_account<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        person_id: &'a str,
+        enabled: bool,
+        by: &'a str,
+    ) -> StorageFuture<'a, Option<Account>>;
 }

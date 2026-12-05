@@ -23,7 +23,9 @@ use trio_core::{
     testing::{Call, Reply, TestAuthentication},
 };
 use trio_embedded::{Embedded, EmbeddedPolicy};
-use trio_guard::{Guard, GuardPolicy, LimitPolicy, Protection, Settings, SwitchPolicy};
+use trio_guard::{
+    Guard, GuardPolicy, LimitPolicy, LockdownPolicy, Protection, Settings, SwitchPolicy,
+};
 
 /// The made-up limit policy of Trio's tests.
 fn limit_policy() -> LimitPolicy {
@@ -33,6 +35,20 @@ fn limit_policy() -> LimitPolicy {
 /// The longest switch reason the made-up policy allows.
 fn max_reason_chars() -> usize {
     GuardPolicy::for_tests().switches.unwrap().max_reason_chars
+}
+
+/// The made-up longest lockdown reason of Trio's tests.
+fn max_lockdown_reason_chars() -> usize {
+    GuardPolicy::for_tests().lockdown.unwrap().max_reason_chars
+}
+
+/// The made-up longest reason of Trio's tests for the switch or lockdown at `path`.
+fn max_reason_chars_at(path: &str) -> usize {
+    if path.ends_with("/lockdown") {
+        max_lockdown_reason_chars()
+    } else {
+        max_reason_chars()
+    }
 }
 
 const GREETINGS: Module = Module {
@@ -393,6 +409,93 @@ async fn refused_credentials_throttle_their_address() {
         harness.guard.refused()[0].client,
         "failed:10.0.0.3".to_owned()
     );
+}
+
+/// Sign-in with a password, as local accounts serve it: `right` is the only password.
+struct PasswordSignIn;
+
+impl trio_core::Component for PasswordSignIn {
+    fn name(&self) -> &'static str {
+        "password-sign-in"
+    }
+
+    fn paths(&self) -> &'static [&'static str] {
+        &["/auth/sign-in"]
+    }
+
+    fn routes(&self, _catalog: trio_core::Catalog) -> Router {
+        Router::new().route(
+            "/auth/sign-in",
+            axum::routing::post(|body: String| async move {
+                if body == "password=right" {
+                    StatusCode::SEE_OTHER
+                } else {
+                    StatusCode::UNAUTHORIZED
+                }
+            }),
+        )
+    }
+}
+
+#[tokio::test]
+async fn refused_passwords_throttle_their_address() {
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let guard = new_guard(&store, GuardPolicy::for_tests());
+    let router = App::new()
+        .component(TestAuthentication)
+        .component(PasswordSignIn)
+        .component(guard.clone())
+        .start(&store.store())
+        .await
+        .unwrap();
+    let harness = Harness {
+        router,
+        guard,
+        store,
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    harness.limits(settings(4)).await;
+    let attempt = |password: &str, last| {
+        Call::new(Method::POST, "/auth/sign-in")
+            .form(&[("password", password)])
+            .from(address(last))
+    };
+    assert_eq!(
+        harness.send(attempt("wrong", 3)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // The address used up its refused passwords: the next attempt from it is refused
+    // before the password is checked, even the right one, and even with a credential
+    // that signed in.
+    for call in [
+        attempt("wrong", 3),
+        attempt("right", 3),
+        attempt("right", 3).header("authorization", "Test member:dee"),
+    ] {
+        let refused = harness.send(call).await;
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(
+        harness.guard.refused()[0].client,
+        "failed:10.0.0.3".to_owned()
+    );
+    // Other addresses are unaffected.
+    assert_eq!(
+        harness.send(attempt("right", 4)).await.status,
+        StatusCode::SEE_OTHER
+    );
+    // Without limits, nothing is throttled.
+    let off = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let router = App::new()
+        .component(TestAuthentication)
+        .component(PasswordSignIn)
+        .start(&off.store())
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        let reply = attempt("wrong", 3).send(&router).await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    }
 }
 
 #[tokio::test]
@@ -1042,7 +1145,10 @@ async fn switches_are_checked_and_only_administrators_change_them() {
         for (reason, code) in [
             (json!(""), "reason_required"),
             (json!(" \n\t "), "reason_required"),
-            (json!("x".repeat(max_reason_chars() + 1)), "reason_too_long"),
+            (
+                json!("x".repeat(max_reason_chars_at(path) + 1)),
+                "reason_too_long",
+            ),
         ] {
             let reply = harness
                 .put(ADMIN, path, json!({"state": "off", "reason": reason}))
@@ -1068,7 +1174,7 @@ async fn switches_are_checked_and_only_administrators_change_them() {
             .put(
                 ADMIN,
                 path,
-                json!({"state": "off", "reason": "x".repeat(max_reason_chars())}),
+                json!({"state": "off", "reason": "x".repeat(max_reason_chars_at(path))}),
             )
             .await;
         assert_eq!(longest.status, StatusCode::OK, "{path}");
@@ -1256,6 +1362,8 @@ async fn a_stored_reason_longer_than_the_policy_allows_stays_in_force_cut() {
             switch["reason"] = json!(long);
         })
         .await;
+    let max_lockdown = max_lockdown_reason_chars();
+    let long_lockdown = format!("{}{}", "é".repeat(max_lockdown), "tail");
     harness.guard.reload().await.unwrap();
     let cut = "é".repeat(max);
     let refused = harness.get(MEMBER, "/api/v1/notes").await;
@@ -1265,13 +1373,16 @@ async fn a_stored_reason_longer_than_the_policy_allows_stays_in_force_cut() {
         .store
         .edit("trio_guard.lockdown", "lockdown", |lockdown| {
             lockdown["state"] = json!("on");
-            lockdown["reason"] = json!(long);
+            lockdown["reason"] = json!(long_lockdown);
         })
         .await;
     harness.guard.reload().await.unwrap();
     let refused = harness.get(MEMBER, "/api/v1/greetings").await;
     assert_eq!(refused.code(), "lockdown");
-    assert_eq!(refused.body["error"]["details"]["reason"], json!(cut));
+    assert_eq!(
+        refused.body["error"]["details"]["reason"],
+        json!("é".repeat(max_lockdown))
+    );
 }
 
 #[tokio::test]
@@ -1290,10 +1401,11 @@ async fn the_initial_settings_are_stored_once() {
 }
 
 #[tokio::test]
-async fn limits_and_switches_are_off_unless_the_policy_turns_them_on() {
+async fn limits_switches_and_lockdown_are_off_unless_the_policy_turns_them_on() {
     let off = GuardPolicy {
         limits: None,
         switches: None,
+        lockdown: None,
     };
     let harness = Harness::with(TrustedProxies::default(), off).await;
     assert_eq!(harness.guard.settings(), None);
@@ -1322,15 +1434,20 @@ async fn limits_and_switches_are_off_unless_the_policy_turns_them_on() {
             "{path}"
         );
     }
-    assert!(harness.store.records("trio_guard.settings").is_empty());
+    // Nothing is stored for options that are off.
+    for table in ["trio_guard.settings", "trio_guard.lockdown"] {
+        assert!(harness.store.records(table).is_empty(), "{table}");
+    }
 
-    // Switches alone: modules can be switched off, but nothing is limited.
+    // Switches alone: modules can be switched off, but nothing is limited and there is
+    // no lockdown.
     let switches_only = GuardPolicy {
         limits: None,
         switches: Some(SwitchPolicy {
             max_reason_chars: 12,
             ..SwitchPolicy::for_tests()
         }),
+        lockdown: None,
     };
     let harness = Harness::with(TrustedProxies::default(), switches_only).await;
     assert_eq!(
@@ -1352,15 +1469,85 @@ async fn limits_and_switches_are_off_unless_the_policy_turns_them_on() {
     let too_long = harness
         .put(
             ADMIN,
-            "/api/v1/trio/guard/lockdown",
-            json!({"state": "on", "reason": "x".repeat(13)}),
+            "/api/v1/trio/guard/switches/notes",
+            json!({"state": "off", "reason": "x".repeat(13)}),
         )
         .await;
     assert_eq!(too_long.code(), "reason_too_long");
+    assert!(harness.store.records("trio_guard.lockdown").is_empty());
+    assert_eq!(
+        harness
+            .put(
+                ADMIN,
+                "/api/v1/trio/guard/lockdown",
+                json!({"state": "on", "reason": "upgrade"}),
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
 
-    // Limits alone: the switch endpoints are not served.
+    // Lockdown alone: everything can be locked down, but no module switched off alone.
+    let lockdown_only = GuardPolicy {
+        limits: None,
+        switches: None,
+        lockdown: Some(LockdownPolicy {
+            max_reason_chars: 10,
+            ..LockdownPolicy::for_tests()
+        }),
+    };
+    let harness = Harness::with(TrustedProxies::default(), lockdown_only).await;
+    // Lockdown starts off, kept as changed by Trio.
+    let kept = harness.store.records("trio_guard.lockdown");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].1["state"], "off");
+    assert_eq!(
+        harness.get(ADMIN, "/api/v1/trio/guard/lockdown").await.body["state"],
+        "off"
+    );
+    assert_eq!(
+        harness
+            .put(
+                ADMIN,
+                "/api/v1/trio/guard/switches/notes",
+                json!({"state": "off", "reason": "upgrade"}),
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let too_long = harness
+        .put(
+            ADMIN,
+            "/api/v1/trio/guard/lockdown",
+            json!({"state": "on", "reason": "x".repeat(11)}),
+        )
+        .await;
+    assert_eq!(too_long.code(), "reason_too_long");
+    let locked = harness
+        .put(
+            ADMIN,
+            "/api/v1/trio/guard/lockdown",
+            json!({"state": "on", "reason": "x".repeat(10)}),
+        )
+        .await;
+    assert_eq!(locked.status, StatusCode::OK, "{}", locked.body);
+    assert_eq!(
+        harness.get(MEMBER, "/api/v1/notes").await.code(),
+        "lockdown"
+    );
+    assert_eq!(
+        harness
+            .get(MEMBER, "/api/v1/trio/guard/switched-off")
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // Limits alone: the switch and lockdown endpoints are not served.
     let limits_only = GuardPolicy {
         switches: None,
+        lockdown: None,
         ..GuardPolicy::for_tests()
     };
     let harness = Harness::with(TrustedProxies::default(), limits_only).await;
@@ -1368,13 +1555,18 @@ async fn limits_and_switches_are_off_unless_the_policy_turns_them_on() {
         harness.get(ADMIN, "/api/v1/trio/guard/limits").await.status,
         StatusCode::OK
     );
-    assert_eq!(
-        harness
-            .get(ADMIN, "/api/v1/trio/guard/switches")
-            .await
-            .status,
-        StatusCode::NOT_FOUND
-    );
+    for path in [
+        "/api/v1/trio/guard/switches",
+        "/api/v1/trio/guard/lockdown",
+        "/api/v1/trio/guard/switched-off",
+    ] {
+        assert_eq!(
+            harness.get(ADMIN, path).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    assert!(harness.store.records("trio_guard.lockdown").is_empty());
 }
 
 #[tokio::test]

@@ -1,8 +1,9 @@
-//! The guard of Trio's hardened core: request limits, module switches, and lockdown.
+//! The guard: request limits, module switches, and lockdown, three hardening options
+//! around Trio's core.
 //!
-//! What the guard does comes from the application's [`GuardPolicy`]. Request limits
-//! and module switches can safely be off, so each is off unless the policy turns it on
-//! with its values; Trio holds no values of its own.
+//! What the guard does comes from the application's [`GuardPolicy`]. Request limits,
+//! module switches, and lockdown can each safely be off, so each is off unless the
+//! policy turns it on with its values; Trio holds no values of its own.
 //!
 //! **Limits.** Each client has a token bucket holding [`LimitPolicy::burst_seconds`] of
 //! its allowance, so a burst such as opening a screen passes and a flood is slowed. A client is the
@@ -12,7 +13,8 @@
 //! request that runs past the request timeout answers 408 and its handler is dropped,
 //! which rolls back its open transaction. Requests whose credential is refused with 401
 //! count against the client address in a separate bucket, which throttles floods of
-//! forged cookies or tokens before they reach the database; a credential that
+//! forged cookies or tokens before they reach the database, and so do passwords refused
+//! at sign-in with local accounts, so passwords cannot be guessed at speed; a credential that
 //! authenticated within [`LimitPolicy::recent_authentication`] passes that bucket, so a
 //! flood from a shared address does not lock out the people behind it. An IPv6 client
 //! address counts as its network of [`LimitPolicy::ipv6_client_prefix_bits`]. An
@@ -26,16 +28,16 @@
 //! ignored with a warning, and the last valid settings stay in force.
 //!
 //! **Switches.** An administrator switches a module off by its ID, with a reason, and
-//! its API prefix then answers 403 to everyone but administrators. Lockdown switches
-//! every module off at once. Trio's own routes are never switched off: modules may not
-//! claim them, so sign-in, the session, the liveness check, the catalog, and these
-//! switches always answer.
+//! its API prefix then answers 403 to everyone but administrators. **Lockdown**, an
+//! option of its own, switches every module off at once. Trio's own routes are never
+//! switched off: modules may not claim them, so sign-in, the session, the liveness
+//! check, the catalog, and these switches always answer.
 //!
 //! The settings and switches are kept through the [`GuardStore`] of the application's
 //! storage adapter. Every process reads them at start, and again every
-//! [`LimitPolicy::refresh_interval`] and
-//! [`SwitchPolicy::refresh_interval`], so a change made through one process applies in
-//! all of them soon after. Every change is recorded in the audit trail.
+//! [`LimitPolicy::refresh_interval`], [`SwitchPolicy::refresh_interval`], and
+//! [`LockdownPolicy::refresh_interval`], so a change made through one process applies
+//! in all of them soon after. Every change is recorded in the audit trail.
 
 mod buckets;
 mod endpoints;
@@ -56,7 +58,7 @@ use trio_audit::Audit;
 use trio_core::{ApiError, Catalog, Component, Schema, Stage, StartFuture, StorageError, Store};
 
 pub use buckets::Refused;
-pub use policy::{GuardPolicy, LimitPolicy, SwitchPolicy};
+pub use policy::{GuardPolicy, LimitPolicy, LockdownPolicy, SwitchPolicy};
 pub use store::{GuardStore, StoredLockdown, StoredSettings, StoredSwitch, SwitchState};
 
 use buckets::Buckets;
@@ -198,7 +200,9 @@ impl Guard {
         policy: GuardPolicy,
     ) -> Result<Guard, String> {
         policy.validate()?;
-        policy.audit_room(audit.policy())?;
+        if let Some(caps) = audit.policy() {
+            policy.audit_room(caps)?;
+        }
         let limits = policy.limits.as_ref();
         Ok(Guard {
             inner: Arc::new(Inner {
@@ -226,11 +230,13 @@ impl Guard {
     /// the policy does not allow is ignored with a warning, and the settings in force
     /// stay.
     pub async fn reload(&self) -> Result<(), StorageError> {
-        self.reload_only(true, true).await
+        self.reload_only(&[Follow::Settings, Follow::Switches, Follow::Lockdown])
+            .await
     }
 
-    /// Reads the stored settings, the switches, or both, as the policy has them.
-    async fn reload_only(&self, settings: bool, switches: bool) -> Result<(), StorageError> {
+    /// Reads the stored settings, switches, or lockdown, as the policy has them.
+    async fn reload_only(&self, what: &[Follow]) -> Result<(), StorageError> {
+        let settings = what.contains(&Follow::Settings);
         let _reading = self.inner.reading.lock().await;
         if let Some(limits) = self.inner.policy.limits.as_ref().filter(|_| settings) {
             let checked = match self.records().settings().await {
@@ -259,13 +265,30 @@ impl Guard {
                 ),
             }
         }
-        if let Some(switches) = self.inner.policy.switches.as_ref().filter(|_| switches) {
-            let in_force = load_in_force(self.records(), switches).await?;
-            *self
-                .inner
+        let policy = &self.inner.policy;
+        if let Some(switches) = policy
+            .switches
+            .as_ref()
+            .filter(|_| what.contains(&Follow::Switches))
+        {
+            let off = load_switches(self.records(), switches.max_reason_chars).await?;
+            self.inner
                 .in_force
                 .write()
-                .unwrap_or_else(PoisonError::into_inner) = in_force;
+                .unwrap_or_else(PoisonError::into_inner)
+                .off = off;
+        }
+        if let Some(lockdown) = policy
+            .lockdown
+            .as_ref()
+            .filter(|_| what.contains(&Follow::Lockdown))
+        {
+            let reason = load_lockdown(self.records(), lockdown.max_reason_chars).await?;
+            self.inner
+                .in_force
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .lockdown = reason;
         }
         Ok(())
     }
@@ -403,10 +426,11 @@ impl Guard {
 }
 
 /// What a follower reads again.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Follow {
     Settings,
     Switches,
+    Lockdown,
 }
 
 /// Reads the stored settings or switches every `refresh` for as long as the guard is in
@@ -418,11 +442,7 @@ async fn follow(guard: Weak<Inner>, what: Follow, refresh: Duration) {
             return;
         };
         let guard_now = Guard { inner };
-        let read = match what {
-            Follow::Settings => guard_now.reload_only(true, false).await,
-            Follow::Switches => guard_now.reload_only(false, true).await,
-        };
-        if let Err(error) = read {
+        if let Err(error) = guard_now.reload_only(&[what]).await {
             tracing::warn!(%error, "could not read the guard settings and switches");
         }
     }
@@ -452,35 +472,38 @@ fn settings_from_row(
     Ok(settings)
 }
 
-async fn load_in_force(
+/// A reason longer than the policy allows stays in force, cut to the longest allowed:
+/// refusing too much is safer than switching a module back on.
+fn cut(reason: String, max_reason_chars: usize) -> String {
+    if reason.chars().count() > max_reason_chars {
+        tracing::warn!("a stored switch reason is longer than the policy allows; cut it");
+        reason.chars().take(max_reason_chars).collect()
+    } else {
+        reason
+    }
+}
+
+/// The modules switched off, with their reasons.
+async fn load_switches(
     records: &dyn GuardStore,
-    switches: &SwitchPolicy,
-) -> Result<InForce, StorageError> {
-    let off: Vec<(String, String)> = records
+    max_reason_chars: usize,
+) -> Result<BTreeMap<String, String>, StorageError> {
+    Ok(records
         .switches()
         .await?
         .into_iter()
         .filter(|switch| switch.state == SwitchState::Off)
-        .map(|switch| (switch.module_id, switch.reason))
-        .collect();
+        .map(|switch| (switch.module_id, cut(switch.reason, max_reason_chars)))
+        .collect())
+}
+
+/// The reason lockdown is in force, if it is.
+async fn load_lockdown(
+    records: &dyn GuardStore,
+    max_reason_chars: usize,
+) -> Result<Option<String>, StorageError> {
     let lockdown = records.lockdown().await?;
-    // A reason longer than the policy allows stays in force, cut to the longest allowed:
-    // refusing too much is safer than switching a module back on.
-    let cut = |reason: String| {
-        if reason.chars().count() > switches.max_reason_chars {
-            tracing::warn!("a stored switch reason is longer than the policy allows; cut it");
-            reason.chars().take(switches.max_reason_chars).collect()
-        } else {
-            reason
-        }
-    };
-    Ok(InForce {
-        off: off
-            .into_iter()
-            .map(|(module_id, reason)| (module_id, cut(reason)))
-            .collect(),
-        lockdown: (lockdown.state == SwitchState::On).then(|| cut(lockdown.reason)),
-    })
+    Ok((lockdown.state == SwitchState::On).then(|| cut(lockdown.reason, max_reason_chars)))
 }
 
 impl Component for Guard {
@@ -498,7 +521,8 @@ impl Component for Guard {
 
     fn stages(&self) -> &'static [Stage] {
         let policy = self.policy();
-        match (policy.limits.is_some(), policy.switches.is_some()) {
+        let switches = policy.switches.is_some() || policy.lockdown.is_some();
+        match (policy.limits.is_some(), switches) {
             (true, true) => &[Stage::Limits, Stage::Admission, Stage::Switches],
             (true, false) => &[Stage::Limits, Stage::Admission],
             (false, true) => &[Stage::Switches],
@@ -511,7 +535,7 @@ impl Component for Guard {
             let policy = self.policy();
             let initial = policy.limits.as_ref().map(LimitPolicy::initial_settings);
             self.records()
-                .prepare(initial.as_ref())
+                .prepare(initial.as_ref(), policy.lockdown.is_some())
                 .await
                 .map_err(|error| format!("could not store the initial settings: {error}"))?;
             self.reload().await.map_err(|error| {
@@ -529,6 +553,13 @@ impl Component for Guard {
                     Arc::downgrade(&self.inner),
                     Follow::Switches,
                     switches.refresh_interval,
+                ));
+            }
+            if let Some(lockdown) = &policy.lockdown {
+                tokio::spawn(follow(
+                    Arc::downgrade(&self.inner),
+                    Follow::Lockdown,
+                    lockdown.refresh_interval,
                 ));
             }
             Ok(())

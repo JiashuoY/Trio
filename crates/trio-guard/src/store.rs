@@ -85,10 +85,14 @@ pub trait GuardStore: Send + Sync + 'static {
     /// others, if the adapter keeps schemas.
     fn schema(&self) -> Option<Schema>;
 
-    /// Keeps lockdown off, changed by `trio`, unless lockdown is kept already, and
-    /// `initial` as the request limits, changed by `trio`, unless limits are kept
-    /// already.
-    fn prepare<'a>(&'a self, initial: Option<&'a Settings>) -> StorageFuture<'a, ()>;
+    /// Keeps `initial` as the request limits, changed by `trio`, unless limits are kept
+    /// already, and, with `lockdown` on, keeps lockdown off, changed by `trio`, unless
+    /// lockdown is kept already. With neither, it keeps nothing.
+    fn prepare<'a>(
+        &'a self,
+        initial: Option<&'a Settings>,
+        lockdown: bool,
+    ) -> StorageFuture<'a, ()>;
 
     /// The request limits as kept, if any. A record the adapter cannot read is
     /// [`StorageError::Invalid`](trio_core::StorageError::Invalid).

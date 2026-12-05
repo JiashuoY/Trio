@@ -1,6 +1,6 @@
 [package]
 name = "trio-core"
-description = "The core of Trio, the open-source business collaboration tool written in Rust: run your business rules as modules in one service, behind the hardened core."
+description = "The core of Trio, the open-source business collaboration tool written in Rust: run your business rules as modules in one service, behind mandatory sign-in and the hardening options you turn on."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

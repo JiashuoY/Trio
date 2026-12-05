@@ -1,6 +1,6 @@
 [package]
 name = "trio-identity"
-description = "Sign-in for Trio's hardened core: OpenID Connect, server-side sessions, and service accounts."
+description = "Sign-in, the core of every Trio application: OpenID Connect or local accounts, server-side sessions, and service accounts."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,7 @@ testing = ["dep:rsa", "trio-core/testing", "trio-audit/testing"]
 [dependencies]
 trio-core.workspace = true
 trio-audit.workspace = true
+argon2.workspace = true
 axum.workspace = true
 base64.workspace = true
 getrandom.workspace = true
@@ -36,4 +37,8 @@ workspace = true
 
 [[test]]
 name = "sign_in"
+required-features = ["testing"]
+
+[[test]]
+name = "local_accounts"
 required-features = ["testing"]
