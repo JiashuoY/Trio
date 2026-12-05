@@ -4,6 +4,8 @@ members = [
     "crates/trio-audit",
     "crates/trio-identity",
     "crates/trio-guard",
+    "crates/trio-postgres",
+    "crates/trio-embedded",
     "crates/trio",
 ]
 # Profiles are applications built on Trio, each its own workspace.
@@ -23,6 +25,7 @@ base64 = "0.22"
 getrandom = "0.4"
 http-body = "1"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
+redb = "5"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 rsa = { version = "0.9", features = ["getrandom", "pem"] }
 schemars = { version = "1", default-features = false, features = ["derive", "std"] }
@@ -39,6 +42,8 @@ trio-core = { path = "crates/trio-core", version = "0.1.0" }
 trio-audit = { path = "crates/trio-audit", version = "0.1.0" }
 trio-identity = { path = "crates/trio-identity", version = "0.1.0" }
 trio-guard = { path = "crates/trio-guard", version = "0.1.0" }
+trio-postgres = { path = "crates/trio-postgres", version = "0.1.0" }
+trio-embedded = { path = "crates/trio-embedded", version = "0.1.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

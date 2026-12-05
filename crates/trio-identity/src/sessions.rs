@@ -17,16 +17,16 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
 use trio_audit::Change;
 use trio_core::{
-    Actor, ActorKind, ApiError, ClientAddress, LIVENESS_PATH, Role, SESSION_COOKIE, cookie,
-    is_public,
+    Actor, ActorKind, ApiError, ClientAddress, LIVENESS_PATH, Role, SESSION_COOKIE, StorageError,
+    Transaction, cookie, is_public,
 };
 
 use crate::{
     Identity, OidcConfig,
     oidc::{Attempt, Claims, OidcError, digest, random_token},
+    store::{self, NewSession},
 };
 
 /// The cookie tying a sign-in attempt to the browser that started it.
@@ -35,19 +35,6 @@ pub(crate) const ATTEMPT_COOKIE: &str = "trio_sign_in";
 pub(crate) const DEFAULT_RETURN_TO: &str = "/api/v1/trio/identity/me";
 /// The longest person ID, as the `person_id` column allows.
 pub(crate) const MAX_PERSON_ID_CHARS: usize = 128;
-
-/// A timestamp column as UTC text with milliseconds, such as
-/// `2026-12-05T10:00:00.000Z`.
-macro_rules! utc {
-    ($column:literal) => {
-        concat!(
-            "to_char(",
-            $column,
-            " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"
-        )
-    };
-}
-pub(crate) use utc;
 
 /// The session a request was authenticated by.
 #[derive(Clone, Debug)]
@@ -167,29 +154,19 @@ pub(crate) async fn sign_in(
         let attempt = Attempt::new()?;
         let metadata = provider.metadata().await?;
         let url = provider.authorization_url(&metadata, &attempt)?;
-        let storage = |error: sqlx::Error| OidcError::Unavailable(error.to_string());
-        let mut transaction = identity.pool().begin().await.map_err(storage)?;
-        sqlx::query(
-            "DELETE FROM trio_identity.pending_sign_ins
-             WHERE started_at < now() - make_interval(secs => $1)",
-        )
-        .bind(identity.policy().attempt_seconds() as f64)
-        .execute(&mut *transaction)
-        .await
-        .map_err(storage)?;
-        sqlx::query(
-            "INSERT INTO trio_identity.pending_sign_ins
-                 (state_digest, code_verifier, nonce, return_to)
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(digest(&attempt.state))
-        .bind(&attempt.verifier)
-        .bind(&attempt.nonce)
-        .bind(&return_to)
-        .execute(&mut *transaction)
-        .await
-        .map_err(storage)?;
-        transaction.commit().await.map_err(storage)?;
+        identity
+            .records()
+            .start_attempt(
+                &store::Attempt {
+                    state_digest: digest(&attempt.state),
+                    code_verifier: attempt.verifier.clone(),
+                    nonce: attempt.nonce.clone(),
+                    return_to: return_to.clone(),
+                },
+                identity.policy().sign_in_attempt_lifetime,
+            )
+            .await
+            .map_err(|error| OidcError::Unavailable(error.to_string()))?;
         Ok::<_, OidcError>((url, attempt.state))
     };
     match started.await {
@@ -272,20 +249,21 @@ async fn finish(
         return Err(sign_in_expired());
     }
     // The attempt is deleted as it is used, so a code cannot be replayed.
-    let pending: Option<(String, String, String)> = sqlx::query_as(
-        "DELETE FROM trio_identity.pending_sign_ins
-         WHERE state_digest = $1 AND started_at >= now() - make_interval(secs => $2)
-         RETURNING code_verifier, nonce, return_to",
-    )
-    .bind(digest(&state))
-    .bind(identity.policy().attempt_seconds() as f64)
-    .fetch_optional(identity.pool())
-    .await
-    .map_err(|error| {
-        tracing::error!(%error, "could not read a sign-in attempt");
-        unavailable()
-    })?;
-    let Some((verifier, nonce, return_to)) = pending else {
+    let pending = identity
+        .records()
+        .take_attempt(&digest(&state), identity.policy().sign_in_attempt_lifetime)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "could not read a sign-in attempt");
+            unavailable()
+        })?;
+    let Some(store::Attempt {
+        code_verifier: verifier,
+        nonce,
+        return_to,
+        ..
+    }) = pending
+    else {
         return Err(sign_in_expired());
     };
     let (claims, id_token) = identity
@@ -318,7 +296,7 @@ async fn open_session(
     client_address: Option<IpAddr>,
     claims: &Claims,
     id_token: &str,
-) -> Result<Result<String, ApiError>, sqlx::Error> {
+) -> Result<Result<String, ApiError>, StorageError> {
     let config = identity.config();
     let username = claims.preferred_username.clone().unwrap_or_default();
     let person_id = if valid_person_id(&username) {
@@ -327,75 +305,50 @@ async fn open_session(
         format!("person-{}", &digest(&claims.sub)[..12])
     };
     let name = claims.display_name().unwrap_or_else(|| person_id.clone());
-    let email = claims.email_address();
     let groups = claims.groups();
 
-    let mut transaction = identity.pool().begin().await?;
-    let inserted: Option<String> = sqlx::query_scalar(
-        "INSERT INTO trio_identity.people (person_id, subject, name, email)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT DO NOTHING
-         RETURNING person_id",
-    )
-    .bind(&person_id)
-    .bind(&claims.sub)
-    .bind(&name)
-    .bind(&email)
-    .fetch_optional(&mut *transaction)
-    .await?;
-    let person_id = match inserted {
-        Some(person_id) => person_id,
-        None => {
-            // The subject signed in before, perhaps a moment ago in another browser, or
-            // another account already has this person ID.
-            let known: Option<String> = sqlx::query_scalar(
-                "UPDATE trio_identity.people
-                 SET name = $2, email = $3, last_signed_in_at = now()
-                 WHERE subject = $1
-                 RETURNING person_id",
-            )
-            .bind(&claims.sub)
-            .bind(&name)
-            .bind(&email)
-            .fetch_optional(&mut *transaction)
-            .await?;
-            let Some(person_id) = known else {
-                tracing::warn!(%person_id, "another account already uses this person ID");
-                return Ok(Err(ApiError::conflict(
-                    "account_conflict",
-                    "Another account already signs in with this person ID; ask an \
-                     administrator.",
-                )));
-            };
-            person_id
-        }
+    let mut transaction = identity.store().begin().await?;
+    let recorded = identity
+        .records()
+        .record_sign_in(
+            &mut *transaction,
+            &store::Person {
+                person_id: person_id.clone(),
+                subject: claims.sub.clone(),
+                name: name.clone(),
+                email: claims.email_address(),
+            },
+        )
+        .await?;
+    // The subject signed in before, perhaps a moment ago in another browser, or another
+    // account already has this person ID.
+    let Some(person_id) = recorded else {
+        tracing::warn!(%person_id, "another account already uses this person ID");
+        return Ok(Err(ApiError::conflict(
+            "account_conflict",
+            "Another account already signs in with this person ID; ask an administrator.",
+        )));
     };
-    // Ended sessions are of no further use.
-    sqlx::query(
-        "DELETE FROM trio_identity.sessions
-         WHERE expires_at <= now() OR last_seen_at <= now() - make_interval(secs => $1)",
-    )
-    .bind(identity.policy().idle_seconds() as f64)
-    .execute(&mut *transaction)
-    .await?;
-    let token = random_token().map_err(|failure| sqlx::Error::Protocol(failure.detail().into()))?;
-    sqlx::query(
-        "INSERT INTO trio_identity.sessions
-             (token_digest, person_id, groups, id_token, expires_at)
-         VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))",
-    )
-    .bind(digest(&token))
-    .bind(&person_id)
-    .bind(&groups)
-    .bind(id_token)
-    .bind(identity.policy().session_seconds() as f64)
-    .execute(&mut *transaction)
-    .await?;
+    let token = random_token().map_err(|failure| StorageError::failed(failure.detail()))?;
+    identity
+        .records()
+        .open_session(
+            &mut *transaction,
+            &NewSession {
+                token_digest: digest(&token),
+                person_id: person_id.clone(),
+                groups: groups.clone(),
+                id_token: id_token.to_owned(),
+            },
+            identity.policy().session_lifetime,
+            identity.policy().idle_timeout,
+        )
+        .await?;
     let actor = person(config, person_id.clone(), name, groups);
     identity
         .audit()
         .record(
-            &mut transaction,
+            &mut *transaction,
             &actor,
             client_address,
             Change {
@@ -419,28 +372,24 @@ pub(crate) async fn sign_out(
     let clear = set_cookie(identity.config(), SESSION_COOKIE, "", "/", 0);
     let mut target = "/auth/signed-out".to_owned();
     if let Some(token) = cookie(&headers, SESSION_COOKIE) {
-        let mut transaction = identity
-            .pool()
-            .begin()
+        let mut transaction = identity.store().begin().await.map_err(ApiError::storage)?;
+        let ended = identity
+            .records()
+            .end_session(&mut *transaction, &digest(&token))
             .await
-            .map_err(|error| ApiError::storage(&error))?;
-        let ended: Option<(String, String, Vec<String>, String)> = sqlx::query_as(
-            "WITH ended AS (
-                 DELETE FROM trio_identity.sessions WHERE token_digest = $1
-                 RETURNING person_id, groups, id_token)
-             SELECT e.person_id, p.name, e.groups, e.id_token
-             FROM ended e JOIN trio_identity.people p USING (person_id)",
-        )
-        .bind(digest(&token))
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(|error| ApiError::storage(&error))?;
-        if let Some((person_id, name, groups, id_token)) = ended {
+            .map_err(ApiError::storage)?;
+        if let Some(store::EndedSession {
+            person_id,
+            name,
+            groups,
+            id_token,
+        }) = ended
+        {
             let actor = person(identity.config(), person_id.clone(), name, groups);
             identity
                 .audit()
                 .record(
-                    &mut transaction,
+                    &mut *transaction,
                     &actor,
                     client_address,
                     Change {
@@ -450,11 +399,8 @@ pub(crate) async fn sign_out(
                     },
                 )
                 .await
-                .map_err(|error| ApiError::storage(&error))?;
-            transaction
-                .commit()
-                .await
-                .map_err(|error| ApiError::storage(&error))?;
+                .map_err(ApiError::storage)?;
+            transaction.commit().await.map_err(ApiError::storage)?;
             tracing::info!(%person_id, "signed out");
             if let Some(url) = identity.provider().end_session_url(&id_token).await {
                 target = url;
@@ -521,7 +467,7 @@ pub(crate) async fn authenticate(
                 request.extensions_mut().insert(session);
             }
             Ok(None) => {}
-            Err(error) => return ApiError::storage(&error).into_response(),
+            Err(error) => return ApiError::storage(error).into_response(),
         }
     }
     if request.extensions().get::<Actor>().is_none() && !is_public(request.uri().path()) {
@@ -556,24 +502,11 @@ async fn service_actor(identity: &Identity, token: &str) -> Result<Actor, ApiErr
         })?;
     // The time of last use is kept to the policy's precision, so a busy account does not
     // write at every request.
-    let name: Option<String> = sqlx::query_scalar(
-        "WITH used AS (
-             UPDATE trio_identity.service_accounts SET last_used_at = now()
-             WHERE client_id = $1
-               AND (last_used_at IS NULL
-                    OR last_used_at <= now() - make_interval(secs => $2)))
-         SELECT name FROM trio_identity.service_accounts WHERE client_id = $1",
-    )
-    .bind(&client_id)
-    .bind(
-        identity
-            .policy()
-            .service_account_use_precision
-            .as_secs_f64(),
-    )
-    .fetch_optional(identity.pool())
-    .await
-    .map_err(|error| ApiError::storage(&error))?;
+    let name = identity
+        .records()
+        .use_service_account(&client_id, identity.policy().service_account_use_precision)
+        .await
+        .map_err(ApiError::storage)?;
     let Some(name) = name else {
         tracing::warn!(%client_id, "refused an unregistered client");
         return Err(ApiError::forbidden(
@@ -596,70 +529,47 @@ async fn service_actor(identity: &Identity, token: &str) -> Result<Actor, ApiErr
 async fn session_actor(
     identity: &Identity,
     token: &str,
-) -> Result<Option<(Actor, Session)>, sqlx::Error> {
-    let row: Option<SessionRow> = sqlx::query_as(concat!(
-        "WITH seen AS (
-                 UPDATE trio_identity.sessions SET last_seen_at = now()
-                 WHERE token_digest = $1 AND expires_at > now()
-                   AND last_seen_at > now() - make_interval(secs => $2)
-                   AND last_seen_at < now() - make_interval(secs => $2 / 2))
-             SELECT s.person_id, s.groups, p.name, p.email, ",
-        utc!("s.expires_at"),
-        " AS expires_at
-             FROM trio_identity.sessions s JOIN trio_identity.people p USING (person_id)
-             WHERE s.token_digest = $1 AND s.expires_at > now()
-               AND s.last_seen_at > now() - make_interval(secs => $2)"
-    ))
-    .bind(digest(token))
-    .bind(identity.policy().idle_seconds() as f64)
-    .fetch_optional(identity.pool())
-    .await?;
-    Ok(row.map(|row| {
+) -> Result<Option<(Actor, Session)>, StorageError> {
+    let session = identity
+        .records()
+        .live_session(&digest(token), identity.policy().idle_timeout)
+        .await?;
+    Ok(session.map(|session| {
         (
-            person(identity.config(), row.person_id, row.name, row.groups),
+            person(
+                identity.config(),
+                session.person_id,
+                session.name,
+                session.groups,
+            ),
             Session {
-                email: row.email,
-                expires_at: row.expires_at,
+                email: session.email,
+                expires_at: session.expires_at,
             },
         )
     }))
 }
 
-#[derive(sqlx::FromRow)]
-struct SessionRow {
-    person_id: String,
-    groups: Vec<String>,
-    name: String,
-    email: Option<String>,
-    expires_at: String,
-}
-
 /// Deletes every session of a person and records it, in one transaction. Returns how
 /// many sessions ended, or `None` for an unknown person.
 pub(crate) async fn revoke_sessions(
-    audit: &trio_audit::Audit,
-    connection: &mut PgConnection,
+    identity: &Identity,
+    transaction: &mut dyn Transaction,
     actor: &Actor,
     client_address: Option<IpAddr>,
     person_id: &str,
-) -> Result<Option<i64>, sqlx::Error> {
-    let known: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM trio_identity.people WHERE person_id = $1)",
-    )
-    .bind(person_id)
-    .fetch_one(&mut *connection)
-    .await?;
-    if !known {
-        return Ok(None);
-    }
-    let revoked = sqlx::query("DELETE FROM trio_identity.sessions WHERE person_id = $1")
-        .bind(person_id)
-        .execute(&mut *connection)
+) -> Result<Option<u64>, StorageError> {
+    let Some(revoked) = identity
+        .records()
+        .revoke_sessions(transaction, person_id)
         .await?
-        .rows_affected() as i64;
-    audit
+    else {
+        return Ok(None);
+    };
+    identity
+        .audit()
         .record(
-            connection,
+            transaction,
             actor,
             client_address,
             Change {

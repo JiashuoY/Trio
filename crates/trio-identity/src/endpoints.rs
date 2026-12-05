@@ -15,11 +15,12 @@ use trio_core::{Actor, ActorKind, ApiError, ClientAddress, Payload, Role};
 use crate::{
     Identity,
     oidc::{MAX_NAME_CHARS, plain_text, valid_client_id},
-    sessions::{Session, revoke_sessions, service_actor_id, utc},
+    sessions::{Session, revoke_sessions, service_actor_id},
+    store::{self, PersonSummary},
 };
 
-fn stored(error: sqlx::Error) -> ApiError {
-    ApiError::storage(&error)
+fn stored(error: trio_core::StorageError) -> ApiError {
+    ApiError::storage(error)
 }
 
 /// Who the request acts as.
@@ -49,38 +50,17 @@ pub(crate) async fn me(actor: Actor, session: Option<Extension<Session>>) -> Jso
     })
 }
 
-#[derive(Serialize, sqlx::FromRow)]
-pub(crate) struct Person {
-    person_id: String,
-    name: String,
-    email: Option<String>,
-    first_signed_in_at: String,
-    last_signed_in_at: String,
-    /// Sessions that have neither expired nor gone idle.
-    open_sessions: i64,
-}
-
 /// Everyone who has signed in, for administrators.
 pub(crate) async fn people(
     actor: Actor,
     State(identity): State<Identity>,
-) -> Result<Json<Vec<Person>>, ApiError> {
+) -> Result<Json<Vec<PersonSummary>>, ApiError> {
     actor.require_administrator()?;
-    let people: Vec<Person> = sqlx::query_as(concat!(
-        "SELECT p.person_id, p.name, p.email, ",
-        utc!("p.first_signed_in_at"),
-        " AS first_signed_in_at, ",
-        utc!("p.last_signed_in_at"),
-        " AS last_signed_in_at,
-             (SELECT count(*) FROM trio_identity.sessions s
-              WHERE s.person_id = p.person_id AND s.expires_at > now()
-                AND s.last_seen_at > now() - make_interval(secs => $1)) AS open_sessions
-         FROM trio_identity.people p ORDER BY p.person_id"
-    ))
-    .bind(identity.policy().idle_seconds() as f64)
-    .fetch_all(identity.pool())
-    .await
-    .map_err(stored)?;
+    let people = identity
+        .records()
+        .people(identity.policy().idle_timeout)
+        .await
+        .map_err(stored)?;
     Ok(Json(people))
 }
 
@@ -92,10 +72,10 @@ pub(crate) async fn revoke(
     Path(person_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     actor.require_administrator()?;
-    let mut transaction = identity.pool().begin().await.map_err(stored)?;
+    let mut transaction = identity.store().begin().await.map_err(stored)?;
     let Some(revoked) = revoke_sessions(
-        identity.audit(),
-        &mut transaction,
+        &identity,
+        &mut *transaction,
         &actor,
         client_address,
         &person_id,
@@ -116,11 +96,11 @@ pub(crate) async fn revoke(
     ))
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+/// A service account, and how the audit trail names it.
+#[derive(Serialize)]
 pub(crate) struct ServiceAccount {
     client_id: String,
     /// How the audit trail names the account: `service:<client_id>`.
-    #[sqlx(skip)]
     actor_id: String,
     name: String,
     created_by: String,
@@ -130,19 +110,17 @@ pub(crate) struct ServiceAccount {
     last_used_at: Option<String>,
 }
 
-const SERVICE_ACCOUNT_COLUMNS: &str = concat!(
-    "client_id, name, created_by, ",
-    utc!("created_at"),
-    " AS created_at, changed_by, ",
-    utc!("changed_at"),
-    " AS changed_at, ",
-    utc!("last_used_at"),
-    " AS last_used_at"
-);
-
-fn with_actor_id(mut account: ServiceAccount) -> ServiceAccount {
-    account.actor_id = service_actor_id(&account.client_id);
-    account
+fn with_actor_id(account: store::ServiceAccount) -> ServiceAccount {
+    ServiceAccount {
+        actor_id: service_actor_id(&account.client_id),
+        client_id: account.client_id,
+        name: account.name,
+        created_by: account.created_by,
+        created_at: account.created_at,
+        changed_by: account.changed_by,
+        changed_at: account.changed_at,
+        last_used_at: account.last_used_at,
+    }
 }
 
 /// Every registered service account, for administrators.
@@ -151,12 +129,11 @@ pub(crate) async fn service_accounts(
     State(identity): State<Identity>,
 ) -> Result<Json<Vec<ServiceAccount>>, ApiError> {
     actor.require_administrator()?;
-    let accounts: Vec<ServiceAccount> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {SERVICE_ACCOUNT_COLUMNS} FROM trio_identity.service_accounts ORDER BY client_id"
-    )))
-    .fetch_all(identity.pool())
-    .await
-    .map_err(stored)?;
+    let accounts = identity
+        .records()
+        .service_accounts()
+        .await
+        .map_err(stored)?;
     Ok(Json(accounts.into_iter().map(with_actor_id).collect()))
 }
 
@@ -199,25 +176,16 @@ pub(crate) async fn put_service_account(
             "A service account's name is 1 to 200 characters without control characters.",
         ));
     }
-    let mut transaction = identity.pool().begin().await.map_err(stored)?;
-    let account: ServiceAccount = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO trio_identity.service_accounts AS a
-             (client_id, name, created_by, changed_by)
-         VALUES ($1, $2, $3, $3)
-         ON CONFLICT (client_id) DO UPDATE
-             SET name = excluded.name, changed_by = excluded.changed_by, changed_at = now()
-         RETURNING {SERVICE_ACCOUNT_COLUMNS}"
-    )))
-    .bind(&client_id)
-    .bind(name)
-    .bind(&actor.id)
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(stored)?;
+    let mut transaction = identity.store().begin().await.map_err(stored)?;
+    let account = identity
+        .records()
+        .put_service_account(&mut *transaction, &client_id, name, &actor.id)
+        .await
+        .map_err(stored)?;
     identity
         .audit()
         .record(
-            &mut transaction,
+            &mut *transaction,
             &actor,
             client_address,
             Change {
@@ -242,14 +210,12 @@ pub(crate) async fn delete_service_account(
     Path(client_id): Path<String>,
 ) -> Result<Response, ApiError> {
     actor.require_administrator()?;
-    let mut transaction = identity.pool().begin().await.map_err(stored)?;
-    let removed: Option<String> = sqlx::query_scalar(
-        "DELETE FROM trio_identity.service_accounts WHERE client_id = $1 RETURNING name",
-    )
-    .bind(&client_id)
-    .fetch_optional(&mut *transaction)
-    .await
-    .map_err(stored)?;
+    let mut transaction = identity.store().begin().await.map_err(stored)?;
+    let removed = identity
+        .records()
+        .delete_service_account(&mut *transaction, &client_id)
+        .await
+        .map_err(stored)?;
     let Some(name) = removed else {
         return Err(ApiError::not_found(
             "service_account_not_found",
@@ -260,7 +226,7 @@ pub(crate) async fn delete_service_account(
     identity
         .audit()
         .record(
-            &mut transaction,
+            &mut *transaction,
             &actor,
             client_address,
             Change {

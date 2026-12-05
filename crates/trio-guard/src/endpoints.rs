@@ -10,22 +10,14 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::PgConnection;
 use trio_audit::Change;
-use trio_core::{Actor, ApiError, Catalog, ClientAddress, Payload, Status};
+use trio_core::{Actor, ApiError, Catalog, ClientAddress, Payload, Status, StorageError};
 
-use crate::{API_PREFIX, Guard, LimitPolicy, Refused, Settings, SwitchPolicy, buckets::capacity};
-
-/// A time column as `YYYY-MM-DDTHH:MM:SS.mmmZ` in UTC.
-macro_rules! utc {
-    ($column:literal) => {
-        concat!(
-            "to_char(",
-            $column,
-            " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"
-        )
-    };
-}
+use crate::{
+    API_PREFIX, Guard, LimitPolicy, Refused, Settings, SwitchPolicy,
+    buckets::capacity,
+    store::{StoredLockdown, StoredSwitch, SwitchState},
+};
 
 #[derive(Clone)]
 struct Control {
@@ -78,27 +70,6 @@ impl Control {
             .switches
             .as_ref()
             .ok_or_else(ApiError::internal)
-    }
-}
-
-/// Whether a module, or lockdown, is on or off.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SwitchState {
-    On,
-    Off,
-}
-
-impl SwitchState {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::On => "on",
-            Self::Off => "off",
-        }
-    }
-
-    fn parse(text: &str) -> Self {
-        if text == "off" { Self::Off } else { Self::On }
     }
 }
 
@@ -166,8 +137,8 @@ struct SwitchedOff {
     applies_to_you: bool,
 }
 
-fn stored<T>(result: Result<T, sqlx::Error>) -> Result<T, ApiError> {
-    result.map_err(|error| ApiError::storage(&error))
+fn stored<T>(result: Result<T, StorageError>) -> Result<T, ApiError> {
+    result.map_err(ApiError::storage)
 }
 
 /// The administrator check, made before the body is read, so that nobody else learns
@@ -199,23 +170,15 @@ fn checked_reason(policy: &SwitchPolicy, reason: &str) -> Result<String, ApiErro
     Ok(reason.to_owned())
 }
 
-async fn limits_view(
-    connection: &mut PgConnection,
+fn limits_view(
     limits: &LimitPolicy,
     settings: Settings,
-) -> Result<LimitsView, ApiError> {
-    let (changed_at, changed_by): (String, String) = stored(
-        sqlx::query_as(concat!(
-            "SELECT ",
-            utc!("changed_at"),
-            ", changed_by FROM trio_guard.settings"
-        ))
-        .fetch_one(connection)
-        .await,
-    )?;
+    changed_at: String,
+    changed_by: String,
+) -> LimitsView {
     // A whole number of requests: the capacity is at least one and fits a u32.
     let burst = capacity(&settings, limits.burst_seconds).floor() as u32;
-    Ok(LimitsView {
+    LimitsView {
         settings,
         burst,
         changed_at,
@@ -223,7 +186,7 @@ async fn limits_view(
         max_requests_per_minute: limits.max_requests_per_minute,
         max_request_timeout_seconds: limits.max_request_timeout_seconds,
         max_refusal_wait_seconds: limits.max_refusal_wait_seconds,
-    })
+    }
 }
 
 async fn get_limits(
@@ -236,8 +199,13 @@ async fn get_limits(
     // the settings in force are shown.
     stored(control.guard.reload().await)?;
     let settings = control.guard.settings().ok_or_else(ApiError::internal)?;
-    let mut connection = stored(control.guard.store().pool().acquire().await)?;
-    Ok(Json(limits_view(&mut connection, limits, settings).await?))
+    let row = stored(control.guard.records().settings().await)?.ok_or_else(ApiError::internal)?;
+    Ok(Json(limits_view(
+        limits,
+        settings,
+        row.changed_at,
+        row.changed_by,
+    )))
 }
 
 /// Replaces the limits. This process applies them at once, others within the policy's
@@ -251,28 +219,20 @@ async fn put_limits(
     let settings = administrator_with(&actor, payload)?;
     let limits = control.limits()?;
     limits.check(&settings)?;
-    let signed = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
-    let mut transaction = stored(control.guard.store().pool().begin().await)?;
-    stored(
-        sqlx::query(
-            "UPDATE trio_guard.settings
-             SET protection = $1, requests_per_minute = $2, request_timeout_seconds = $3,
-                 refusal_wait_seconds = $4, changed_at = now(), changed_by = $5",
-        )
-        .bind(settings.protection.as_str())
-        .bind(signed(settings.requests_per_minute))
-        .bind(signed(settings.request_timeout_seconds))
-        .bind(signed(settings.refusal_wait_seconds))
-        .bind(&actor.id)
-        .execute(&mut *transaction)
-        .await,
+    let mut transaction = stored(control.guard.store().begin().await)?;
+    let row = stored(
+        control
+            .guard
+            .records()
+            .put_settings(&mut *transaction, &settings, &actor.id)
+            .await,
     )?;
     stored(
         control
             .guard
             .audit()
             .record(
-                &mut transaction,
+                &mut *transaction,
                 &actor,
                 address,
                 Change {
@@ -283,8 +243,8 @@ async fn put_limits(
             )
             .await,
     )?;
-    let view = limits_view(&mut transaction, limits, settings).await?;
     stored(transaction.commit().await)?;
+    let view = limits_view(limits, settings, row.changed_at, row.changed_by);
     control.guard.apply_settings(settings).await;
     tracing::warn!(actor = actor.id, ?settings, "request limits changed");
     Ok(Json(view))
@@ -298,35 +258,13 @@ async fn refusals(
     Ok(Json(control.guard.refused()))
 }
 
-type StoredSwitch = (String, String, String, String);
-
-async fn stored_switches(
-    connection: &mut PgConnection,
-) -> Result<HashMap<String, StoredSwitch>, ApiError> {
-    let rows: Vec<(String, String, String, String, String)> = stored(
-        sqlx::query_as(concat!(
-            "SELECT module_id, state, reason, ",
-            utc!("changed_at"),
-            ", changed_by FROM trio_guard.switches"
-        ))
-        .fetch_all(connection)
-        .await,
-    )?;
-    Ok(rows
-        .into_iter()
-        .map(|(module_id, state, reason, changed_at, changed_by)| {
-            (module_id, (state, reason, changed_at, changed_by))
-        })
-        .collect())
-}
-
 fn switch_view(module: &'static trio_core::Module, row: Option<StoredSwitch>) -> SwitchView {
     let (state, reason, changed_at, changed_by) = match row {
-        Some((state, reason, changed_at, changed_by)) => (
-            SwitchState::parse(&state),
-            reason,
-            Some(changed_at),
-            Some(changed_by),
+        Some(row) => (
+            row.state,
+            row.reason,
+            Some(row.changed_at),
+            Some(row.changed_by),
         ),
         None => (SwitchState::On, String::new(), None, None),
     };
@@ -347,8 +285,10 @@ async fn list_switches(
     State(control): State<Control>,
 ) -> Result<Json<Vec<SwitchView>>, ApiError> {
     actor.require_administrator()?;
-    let mut connection = stored(control.guard.store().pool().acquire().await)?;
-    let mut rows = stored_switches(&mut connection).await?;
+    let mut rows: HashMap<String, StoredSwitch> = stored(control.guard.records().switches().await)?
+        .into_iter()
+        .map(|row| (row.module_id.clone(), row))
+        .collect();
     Ok(Json(
         control
             .catalog
@@ -387,28 +327,26 @@ async fn put_switch(
     }
     let Payload(input) = payload?;
     let reason = checked_reason(control.switches()?, &input.reason)?;
-    let mut transaction = stored(control.guard.store().pool().begin().await)?;
-    stored(
-        sqlx::query(
-            "INSERT INTO trio_guard.switches (module_id, state, reason, changed_by)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (module_id) DO UPDATE
-             SET state = excluded.state, reason = excluded.reason,
-                 changed_at = now(), changed_by = excluded.changed_by",
-        )
-        .bind(module.id)
-        .bind(input.state.as_str())
-        .bind(&reason)
-        .bind(&actor.id)
-        .execute(&mut *transaction)
-        .await,
+    let mut transaction = stored(control.guard.store().begin().await)?;
+    let row = stored(
+        control
+            .guard
+            .records()
+            .put_switch(
+                &mut *transaction,
+                module.id,
+                input.state,
+                &reason,
+                &actor.id,
+            )
+            .await,
     )?;
     stored(
         control
             .guard
             .audit()
             .record(
-                &mut transaction,
+                &mut *transaction,
                 &actor,
                 address,
                 Change {
@@ -419,10 +357,6 @@ async fn put_switch(
             )
             .await,
     )?;
-    let row = stored_switches(&mut transaction)
-        .await?
-        .remove(module.id)
-        .ok_or_else(ApiError::internal)?;
     stored(transaction.commit().await)?;
     control.guard.reload_after_change().await;
     tracing::warn!(
@@ -435,22 +369,13 @@ async fn put_switch(
     Ok(Json(switch_view(module, Some(row))))
 }
 
-async fn stored_lockdown(connection: &mut PgConnection) -> Result<LockdownView, ApiError> {
-    let (state, reason, changed_at, changed_by): (String, String, String, String) = stored(
-        sqlx::query_as(concat!(
-            "SELECT state, reason, ",
-            utc!("changed_at"),
-            ", changed_by FROM trio_guard.lockdown"
-        ))
-        .fetch_one(connection)
-        .await,
-    )?;
-    Ok(LockdownView {
-        state: SwitchState::parse(&state),
-        reason,
-        changed_at,
-        changed_by,
-    })
+fn lockdown_view(row: StoredLockdown) -> LockdownView {
+    LockdownView {
+        state: row.state,
+        reason: row.reason,
+        changed_at: row.changed_at,
+        changed_by: row.changed_by,
+    }
 }
 
 async fn get_lockdown(
@@ -458,8 +383,9 @@ async fn get_lockdown(
     State(control): State<Control>,
 ) -> Result<Json<LockdownView>, ApiError> {
     actor.require_administrator()?;
-    let mut connection = stored(control.guard.store().pool().acquire().await)?;
-    Ok(Json(stored_lockdown(&mut connection).await?))
+    Ok(Json(lockdown_view(stored(
+        control.guard.records().lockdown().await,
+    )?)))
 }
 
 /// Enters or leaves lockdown.
@@ -471,24 +397,20 @@ async fn put_lockdown(
 ) -> Result<Json<LockdownView>, ApiError> {
     let input = administrator_with(&actor, payload)?;
     let reason = checked_reason(control.switches()?, &input.reason)?;
-    let mut transaction = stored(control.guard.store().pool().begin().await)?;
-    stored(
-        sqlx::query(
-            "UPDATE trio_guard.lockdown
-             SET state = $1, reason = $2, changed_at = now(), changed_by = $3",
-        )
-        .bind(input.state.as_str())
-        .bind(&reason)
-        .bind(&actor.id)
-        .execute(&mut *transaction)
-        .await,
+    let mut transaction = stored(control.guard.store().begin().await)?;
+    let row = stored(
+        control
+            .guard
+            .records()
+            .put_lockdown(&mut *transaction, input.state, &reason, &actor.id)
+            .await,
     )?;
     stored(
         control
             .guard
             .audit()
             .record(
-                &mut transaction,
+                &mut *transaction,
                 &actor,
                 address,
                 Change {
@@ -499,8 +421,8 @@ async fn put_lockdown(
             )
             .await,
     )?;
-    let lockdown = stored_lockdown(&mut transaction).await?;
     stored(transaction.commit().await)?;
+    let lockdown = lockdown_view(row);
     control.guard.reload_after_change().await;
     tracing::warn!(
         actor = actor.id,

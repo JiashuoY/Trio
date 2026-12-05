@@ -1514,6 +1514,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redb"
+version = "5.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2417,15 +2426,16 @@ name = "trio"
 version = "0.1.0"
 dependencies = [
  "axum",
- "sqlx",
  "tokio",
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
  "trio-audit",
  "trio-core",
+ "trio-embedded",
  "trio-guard",
  "trio-identity",
+ "trio-postgres",
 ]
 
 [[package]]
@@ -2436,7 +2446,6 @@ dependencies = [
  "http-body",
  "serde",
  "serde_json",
- "sqlx",
  "tokio",
  "tracing",
  "trio-core",
@@ -2449,10 +2458,25 @@ dependencies = [
  "axum",
  "serde",
  "serde_json",
- "sqlx",
  "tokio",
  "tower",
  "tracing",
+]
+
+[[package]]
+name = "trio-embedded"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "redb",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "trio-audit",
+ "trio-core",
+ "trio-guard",
+ "trio-identity",
 ]
 
 [[package]]
@@ -2462,7 +2486,6 @@ dependencies = [
  "axum",
  "serde",
  "serde_json",
- "sqlx",
  "tokio",
  "tracing",
  "trio-audit",
@@ -2481,11 +2504,25 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "tokio",
+ "tracing",
+ "trio-audit",
+ "trio-core",
+]
+
+[[package]]
+name = "trio-postgres"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde_json",
  "sqlx",
  "tokio",
  "tracing",
  "trio-audit",
  "trio-core",
+ "trio-guard",
+ "trio-identity",
 ]
 
 [[package]]
@@ -2494,6 +2531,8 @@ version = "0.1.0"
 dependencies = [
  "trio",
  "trio-core",
+ "trio-embedded",
+ "trio-postgres",
 ]
 
 [[package]]

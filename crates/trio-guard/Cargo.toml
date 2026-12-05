@@ -18,7 +18,6 @@ trio-audit.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
@@ -26,6 +25,7 @@ tracing.workspace = true
 trio-core = { workspace = true, features = ["testing"] }
 trio-audit = { workspace = true, features = ["testing"] }
 trio-guard = { path = ".", features = ["testing"] }
+trio-embedded = { workspace = true, features = ["testing"] }
 tower.workspace = true
 
 [lints]

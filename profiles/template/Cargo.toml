@@ -9,9 +9,20 @@ rust-version = "1.100.1"
 license = "AGPL-3.0-only"
 publish = false
 
+[features]
+# Turn on the storage adapter STORAGE in src/main.rs chooses, such as
+# `default = ["embedded"]`: "embedded" keeps every record in one file, with no database
+# server; "postgres" keeps them in PostgreSQL. Each brings the adapter's crate, which
+# the modules keep their records through.
+default = []
+embedded = ["trio/embedded", "dep:trio-embedded"]
+postgres = ["trio/postgres", "dep:trio-postgres"]
+
 [dependencies]
 trio = { path = "../../crates/trio" }
 trio-core = { path = "../../crates/trio-core" }
+trio-embedded = { path = "../../crates/trio-embedded", optional = true }
+trio-postgres = { path = "../../crates/trio-postgres", optional = true }
 
 # A profile is its own workspace, so a copy builds wherever it sits in the checkout.
 [workspace]

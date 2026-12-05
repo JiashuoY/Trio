@@ -3,10 +3,10 @@
 #
 # 1. Its lockfile pins the same dependency versions as the workspace's.
 # 2. As shipped, it does not build, and the build names every blank still to choose.
-# 3. A copy with every blank filled, every protection that can be off turned on, builds
-#    and its profile holds together.
-# 4. A copy with those protections off, as the template says to leave them off, builds
-#    and its profile holds together too.
+# 3. A copy with every blank filled, every protection that can be off turned on, and
+#    PostgreSQL storage, builds and its profile holds together.
+# 4. A copy with those protections off, as the template says to leave them off, and the
+#    embedded storage, builds and its profile holds together too.
 #
 # The values filled in below are made up for this check only. They are not a
 # recommendation: an application chooses its own.
@@ -92,6 +92,17 @@ fill() {
     mv "$file.new" "$file"
 }
 
+# Turns on the storage adapter feature $2 in the copy at $1.
+use_adapter() {
+    local manifest="$1/Cargo.toml" feature="$2"
+    if ! grep -q '^default = \[\]$' "$manifest"; then
+        echo "check_template: no blank default feature list in $manifest" >&2
+        exit 1
+    fi
+    sed -i.orig "s|^default = \[\]\$|default = [\"$feature\"]|" "$manifest"
+    rm -f "$manifest.orig"
+}
+
 # Replaces a protection that can be off, from its constant to the closing `});`, with
 # `None` of type $3, as the template says to leave it off.
 turn_off() {
@@ -131,9 +142,6 @@ fill_always_on() {
     fill "$1" max_detail_bytes '3_333'
     fill "$1" max_refusal_body_bytes '2_222'
     fill "$1" max_request_body_bytes '65_432'
-    fill "$1" acquire_timeout 'Duration::from_secs(17)'
-    fill "$1" connection_idle_timeout 'Some(Duration::from_secs(444))'
-    fill "$1" connection_max_lifetime 'None'
     fill "$1" listen 'Listen::Loopback'
 }
 
@@ -160,10 +168,13 @@ build_and_start() {
     fi
 }
 
-# 3. Every blank filled, with request limits and switches on.
+# 3. Every blank filled, with request limits and switches on, on PostgreSQL.
 filled="$work/filled"
 copy_template "$filled"
+use_adapter "$filled" postgres
 fill_always_on "$filled"
+fill "$filled" STORAGE 'Storage::Postgres(trio::PoolPolicy { acquire_timeout: Duration::from_secs(17), connection_idle_timeout: Some(Duration::from_secs(444)), connection_max_lifetime: None })'
+
 fill "$filled" initial_requests_per_minute '432'
 fill "$filled" initial_request_timeout_seconds '19'
 fill "$filled" initial_refusal_wait_seconds '0'
@@ -183,13 +194,17 @@ fill "$filled" max_reason_chars '88'
 # The switches' refresh interval, after the limits' above.
 fill "$filled" refresh_interval 'Duration::from_secs(16)'
 build_and_start "$filled"
-echo "check_template: a copy with every protection on builds and its profile holds together"
+echo "check_template: a copy on PostgreSQL with every protection on builds and its profile holds together"
 
-# 4. Request limits and switches left off, as the template says: `None`.
+# 4. Request limits and switches left off, as the template says: `None`, on the
+#    embedded adapter.
 off="$work/off"
 copy_template "$off"
+use_adapter "$off" embedded
 fill_always_on "$off"
+fill "$off" STORAGE 'Storage::Embedded(trio::EmbeddedPolicy { write_wait_timeout: Duration::from_secs(7) })'
+
 turn_off "$off" REQUEST_LIMITS LimitPolicy
 turn_off "$off" SWITCHES SwitchPolicy
 build_and_start "$off"
-echo "check_template: a copy with request limits and switches off builds and its profile holds together"
+echo "check_template: an embedded copy with request limits and switches off builds and its profile holds together"

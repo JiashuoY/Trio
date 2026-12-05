@@ -1,0 +1,139 @@
+//! Helpers for Trio's tests: they reach Trio's own tables, which modules never do,
+//! to read records as kept, tamper with them, make them older, or break the storage.
+
+use std::{sync::atomic::Ordering, time::Duration};
+
+use redb::{ReadableTable, TableDefinition, TableError};
+use serde_json::Value;
+use trio_core::Store;
+
+use crate::{Embedded, audit::EVENTS, millis};
+
+/// Milliseconds since 1970, as the adapter keeps times.
+pub fn now() -> i64 {
+    crate::now()
+}
+
+fn table(name: &str) -> TableDefinition<'_, &'static str, &'static [u8]> {
+    TableDefinition::new(name)
+}
+
+impl Embedded {
+    /// The embedded adapter of `store`. Panics for a store of another adapter.
+    pub fn of(store: &Store) -> Embedded {
+        store
+            .adapter::<Embedded>()
+            .cloned()
+            .expect("the store is kept by the embedded adapter")
+    }
+
+    /// Every record of a table with text keys, Trio's or a module's, as JSON, in key
+    /// order.
+    pub fn records(&self, name: &str) -> Vec<(String, Value)> {
+        self.read()
+            .expect("read the records")
+            .entries_from(table(name), "")
+            .expect("records are JSON")
+    }
+
+    /// Every audit event as kept, oldest first, with its position.
+    pub fn events(&self) -> Vec<(u64, Value)> {
+        let read = self.read().expect("read the events");
+        let events = match read.inner.open_table(EVENTS) {
+            Ok(events) => events,
+            Err(TableError::TableDoesNotExist(_)) => return Vec::new(),
+            Err(error) => panic!("open the events: {error}"),
+        };
+        events
+            .iter()
+            .expect("list the events")
+            .map(|entry| {
+                let (position, bytes) = entry.expect("read an event");
+                let event = serde_json::from_slice(bytes.value()).expect("events are JSON");
+                (position.value(), event)
+            })
+            .collect()
+    }
+
+    /// Changes the JSON of the record under `key` in a table with text keys, which
+    /// must be there.
+    pub async fn edit(&self, name: &str, key: &str, change: impl FnOnce(&mut Value)) {
+        let mut write = self.write().await.expect("begin a write");
+        let mut record: Value = write
+            .get_from(table(name), key)
+            .expect("read the record")
+            .unwrap_or_else(|| panic!("{name} has no record {key:?}"));
+        change(&mut record);
+        write
+            .put_into(table(name), key, &record)
+            .expect("write the record");
+        write.commit().await.expect("commit the change");
+    }
+
+    /// Keeps `bytes` under `key` in a table with text keys, JSON or not.
+    pub async fn put_bytes(&self, name: &str, key: &str, bytes: &[u8]) {
+        let write = self.write().await.expect("begin a write");
+        {
+            let mut records = write.inner.open_table(table(name)).expect("open the table");
+            records.insert(key, bytes).expect("write the record");
+        }
+        write.commit().await.expect("commit the change");
+    }
+
+    /// Removes the record under `key` from a table with text keys.
+    pub async fn remove(&self, name: &str, key: &str) {
+        let mut write = self.write().await.expect("begin a write");
+        write
+            .remove_from(table(name), key)
+            .expect("remove the record");
+        write.commit().await.expect("commit the change");
+    }
+
+    /// Makes every record of a table with text keys look `by` older: every time it
+    /// keeps, a field whose name ends in `_at`, moves back by `by`.
+    pub async fn age(&self, name: &str, by: Duration) {
+        let mut write = self.write().await.expect("begin a write");
+        let records: Vec<(String, Value)> = write
+            .entries_from(table(name), "")
+            .expect("records are JSON");
+        for (key, mut record) in records {
+            if let Value::Object(fields) = &mut record {
+                for (field, value) in fields.iter_mut() {
+                    if let (true, Some(time)) = (field.ends_with("_at"), value.as_i64()) {
+                        *value = Value::from(time - millis(by));
+                    }
+                }
+            }
+            write
+                .put_into(table(name), &key, &record)
+                .expect("write the record");
+        }
+        write.commit().await.expect("commit the change");
+    }
+
+    /// Sets the time `field` of every record of a table with text keys to `ago` before
+    /// now.
+    pub async fn set_time(&self, name: &str, field: &str, ago: Duration) {
+        let mut write = self.write().await.expect("begin a write");
+        let records: Vec<(String, Value)> = write
+            .entries_from(table(name), "")
+            .expect("records are JSON");
+        for (key, mut record) in records {
+            record[field] = Value::from(now() - millis(ago));
+            write
+                .put_into(table(name), &key, &record)
+                .expect("write the record");
+        }
+        write.commit().await.expect("commit the change");
+    }
+
+    /// Makes every later read and write fail, as storage that cannot be reached does.
+    pub fn break_storage(&self) {
+        self.broken.store(true, Ordering::SeqCst);
+    }
+
+    /// Lets reads and writes work again after [`Embedded::break_storage`].
+    pub fn mend_storage(&self) {
+        self.broken.store(false, Ordering::SeqCst);
+    }
+}

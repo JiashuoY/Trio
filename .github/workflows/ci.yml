@@ -60,7 +60,7 @@ jobs:
       - name: Tests
         run: cargo test --locked --workspace --all-targets --all-features
       - name: Documentation tests
-        run: cargo test --locked --workspace --doc
+        run: cargo test --locked --workspace --doc --all-features
       - name: Template profile
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target

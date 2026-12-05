@@ -10,8 +10,8 @@ use crate::oidc::{MAX_NAME_CHARS, MAX_SUBJECT_CHARS};
 use crate::sessions::MAX_PERSON_ID_CHARS;
 
 /// The seconds between the earliest time PostgreSQL holds, the start of 4714 BC, and
-/// 1970. Sessions and sign-in attempts are compared with `now()` minus their length, so
-/// a length up to this always stays a time PostgreSQL holds.
+/// 1970. Sessions and sign-in attempts are compared with the current time minus their
+/// length, so a length up to this always stays a time every storage adapter holds.
 const LONGEST_SECONDS: u64 = 210_866_803_200;
 
 /// How long sessions and sign-in attempts last, and how the provider is used.
@@ -66,7 +66,7 @@ impl SessionPolicy {
             }
             if value.as_secs() > LONGEST_SECONDS {
                 problems.push(format!(
-                    "{name} must be at most {LONGEST_SECONDS} seconds, so PostgreSQL can \
+                    "{name} must be at most {LONGEST_SECONDS} seconds, so storage can \
                      compare times with it"
                 ));
             }
@@ -83,7 +83,7 @@ impl SessionPolicy {
         if self.service_account_use_precision.as_secs() > LONGEST_SECONDS {
             problems.push(format!(
                 "service_account_use_precision must be at most {LONGEST_SECONDS} seconds, so \
-                 PostgreSQL can compare times with it"
+                 storage can compare times with it"
             ));
         }
         if self.max_return_to_chars == 0 {
@@ -110,11 +110,6 @@ impl SessionPolicy {
     /// The session lifetime in whole seconds.
     pub(crate) fn session_seconds(&self) -> i64 {
         seconds(self.session_lifetime)
-    }
-
-    /// The idle timeout in whole seconds.
-    pub(crate) fn idle_seconds(&self) -> i64 {
-        seconds(self.idle_timeout)
     }
 
     /// The sign-in attempt lifetime in whole seconds.
@@ -237,7 +232,7 @@ mod tests {
         ] {
             assert!(broken.validate().is_err(), "{broken:?}");
         }
-        // The longest lengths PostgreSQL can compare with are allowed.
+        // The longest lengths storage can compare with are allowed.
         let longest = SessionPolicy {
             session_lifetime: Duration::from_secs(LONGEST_SECONDS),
             idle_timeout: Duration::from_secs(LONGEST_SECONDS),

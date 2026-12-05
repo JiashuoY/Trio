@@ -127,8 +127,10 @@ impl App {
         self
     }
 
-    /// Gives an active module its PostgreSQL schema, created from `sql` at start in a
-    /// schema named [`Module::schema`]. The SQL must not create the schema itself.
+    /// Gives an active module its SQL schema, created from `sql` at start in a schema
+    /// named [`Module::schema`], for a storage adapter that keeps SQL schemas. The SQL
+    /// must not create the schema itself. An adapter without SQL refuses to start with
+    /// one.
     pub fn storage(mut self, module_id: &'static str, sql: &'static str) -> Self {
         self.storage.push((module_id, sql));
         self
@@ -190,10 +192,10 @@ impl App {
         Ok(router)
     }
 
-    /// Checks the application, applies every schema, starts the components, and builds
-    /// the HTTP service with each component's layers around it.
+    /// Checks the application, prepares every schema in `store`, starts the components,
+    /// and builds the HTTP service with each component's layers around it.
     ///
-    /// Schemas are applied in order: the components' in the order they were added,
+    /// Schemas are prepared in order: the components' in the order they were added,
     /// then the modules' in catalog order. Layers sit, from the outermost inward, at
     /// [`Stage::Limits`], [`Stage::Authentication`], [`Stage::Admission`],
     /// [`Stage::Switches`], and [`Stage::Refusals`].
@@ -814,14 +816,14 @@ mod tests {
     #[cfg(feature = "testing")]
     mod started {
         use super::*;
-        use crate::testing::{Call, TestAuthentication, TestDatabase};
+        use crate::testing::{Call, TestAdapter, TestAuthentication};
 
         #[tokio::test]
         async fn start_needs_an_authenticating_component() {
-            let database = TestDatabase::new().await;
+            let (store, _) = TestAdapter::store();
             let error = App::new()
                 .module(SALES, sales_routes())
-                .start(&database.store().await)
+                .start(&store)
                 .await
                 .unwrap_err();
             assert!(
@@ -834,7 +836,7 @@ mod tests {
 
         #[tokio::test]
         async fn layers_follow_the_stage_order_whatever_the_component_order() {
-            let database = TestDatabase::new().await;
+            let (store, _) = TestAdapter::store();
             let router = App::new()
                 .module(SALES, sales_routes())
                 .component(Probe::new(
@@ -848,7 +850,7 @@ mod tests {
                     &["/api/v1/trio/outer"],
                     &[Stage::Limits, Stage::Switches],
                 ))
-                .start(&database.store().await)
+                .start(&store)
                 .await
                 .unwrap();
             let reply = Call::get("/api/v1/sales/orders")
@@ -869,8 +871,7 @@ mod tests {
 
         #[tokio::test]
         async fn the_fallback_is_behind_authentication() {
-            let database = TestDatabase::new().await;
-            let store = database.store().await;
+            let (store, adapter) = TestAdapter::store();
             let router = App::new()
                 .module(SALES, sales_routes())
                 .storage("sales", "CREATE TABLE orders (id integer);")
@@ -901,38 +902,41 @@ mod tests {
                 .send(&router)
                 .await;
             assert_eq!(forged.code(), "access_token_invalid");
-            // The module's schema exists.
-            sqlx::query("SELECT count(*) FROM sales.orders")
-                .execute(store.pool())
-                .await
-                .unwrap();
+            // The module's schema was prepared.
+            assert_eq!(adapter.applied(), ["sales"]);
         }
 
         #[tokio::test]
-        async fn changed_module_sql_is_refused_at_start() {
-            let database = TestDatabase::new().await;
-            let start = |sql: &'static str| {
-                App::new()
-                    .module(SALES, sales_routes())
-                    .storage("sales", sql)
-                    .component(TestAuthentication)
+        async fn schemas_are_prepared_components_first_then_modules_in_catalog_order() {
+            struct Keeper;
+            impl Component for Keeper {
+                fn name(&self) -> &'static str {
+                    "keeper"
+                }
+                fn schema(&self) -> Option<crate::Schema> {
+                    Some(crate::Schema {
+                        name: "trio_keeper".into(),
+                        sql: "SELECT 1;",
+                    })
+                }
+            }
+            const RETURNS: Module = Module {
+                id: "sales-returns",
+                api_prefix: Some("/api/v1/sales-returns"),
+                ..SALES
             };
-            let _ = start("CREATE TABLE orders (id integer);")
-                .start(&database.store().await)
+            let (store, adapter) = TestAdapter::store();
+            let _ = App::new()
+                .module(SALES, sales_routes())
+                .module(RETURNS, sales_routes())
+                .storage("sales-returns", "SELECT 1;")
+                .storage("sales", "SELECT 1;")
+                .component(TestAuthentication)
+                .component(Keeper)
+                .start(&store)
                 .await
                 .unwrap();
-            let _ = start("CREATE TABLE orders (id integer);")
-                .start(&database.store().await)
-                .await
-                .unwrap();
-            let error = start("CREATE TABLE orders (id bigint);")
-                .start(&database.store().await)
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(&error, StartError::Storage(StorageError::Mismatch { schema }) if schema == "sales"),
-                "{error}"
-            );
+            assert_eq!(adapter.applied(), ["trio_keeper", "sales", "sales_returns"]);
         }
 
         #[tokio::test]
@@ -946,11 +950,11 @@ mod tests {
                     Box::pin(async { Err("no luck".to_owned()) })
                 }
             }
-            let database = TestDatabase::new().await;
+            let (store, _) = TestAdapter::store();
             let error = App::new()
                 .component(TestAuthentication)
                 .component(Broken)
-                .start(&database.store().await)
+                .start(&store)
                 .await
                 .unwrap_err();
             assert_eq!(

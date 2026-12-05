@@ -31,8 +31,9 @@
 //! claim them, so sign-in, the session, the liveness check, the catalog, and these
 //! switches always answer.
 //!
-//! The settings and switches live in the PostgreSQL schema `trio_guard`. Every process
-//! reads them at start, and again every [`LimitPolicy::refresh_interval`] and
+//! The settings and switches are kept through the [`GuardStore`] of the application's
+//! storage adapter. Every process reads them at start, and again every
+//! [`LimitPolicy::refresh_interval`] and
 //! [`SwitchPolicy::refresh_interval`], so a change made through one process applies in
 //! all of them soon after. Every change is recorded in the audit trail.
 
@@ -41,6 +42,7 @@ mod endpoints;
 mod layers;
 mod policy;
 mod recent;
+pub mod store;
 
 use std::{
     collections::BTreeMap,
@@ -50,20 +52,16 @@ use std::{
 
 use axum::{Router, middleware};
 use serde::{Deserialize, Serialize};
-use sqlx::PgConnection;
 use trio_audit::Audit;
-use trio_core::{ApiError, Catalog, Component, Schema, Stage, StartFuture, Store};
+use trio_core::{ApiError, Catalog, Component, Schema, Stage, StartFuture, StorageError, Store};
 
 pub use buckets::Refused;
 pub use policy::{GuardPolicy, LimitPolicy, SwitchPolicy};
+pub use store::{GuardStore, StoredLockdown, StoredSettings, StoredSwitch, SwitchState};
 
 use buckets::Buckets;
 use recent::{Fingerprint, Recent};
 
-/// The PostgreSQL schema the guard keeps its settings and switches in.
-pub const SCHEMA_NAME: &str = "trio_guard";
-/// The SQL that creates the guard's schema.
-pub const SCHEMA_SQL: &str = include_str!("../schema.sql");
 /// The prefix of the guard's endpoints.
 pub const API_PREFIX: &str = "/api/v1/trio/guard";
 
@@ -78,14 +76,16 @@ pub enum Protection {
 }
 
 impl Protection {
-    fn as_str(self) -> &'static str {
+    /// `on` or `off`.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::On => "on",
             Self::Off => "off",
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    /// The protection `text` names, if any.
+    pub fn parse(text: &str) -> Option<Self> {
         match text {
             "on" => Some(Self::On),
             "off" => Some(Self::Off),
@@ -165,6 +165,7 @@ struct InForce {
 
 struct Inner {
     store: Store,
+    records: Arc<dyn GuardStore>,
     audit: Audit,
     policy: GuardPolicy,
     /// The settings in force; `None` when the policy has no limits.
@@ -185,17 +186,24 @@ pub struct Guard {
 }
 
 impl Guard {
-    /// A guard keeping to `policy`, reading its settings and switches from `store` and
-    /// recording changes in `audit`. It starts with the policy's initial settings and
-    /// nothing switched off until it is started. A policy that does not hold together,
-    /// or that the audit trail's caps leave no room for, is refused.
-    pub fn new(store: Store, audit: Audit, policy: GuardPolicy) -> Result<Guard, String> {
+    /// A guard keeping to `policy`, keeping its settings and switches in `records`, in
+    /// the storage `store` opens transactions on, and recording changes in `audit`. It
+    /// starts with the policy's initial settings and nothing switched off until it is
+    /// started. A policy that does not hold together, or that the audit trail's caps
+    /// leave no room for, is refused.
+    pub fn new(
+        store: Store,
+        records: Arc<dyn GuardStore>,
+        audit: Audit,
+        policy: GuardPolicy,
+    ) -> Result<Guard, String> {
         policy.validate()?;
         policy.audit_room(audit.policy())?;
         let limits = policy.limits.as_ref();
         Ok(Guard {
             inner: Arc::new(Inner {
                 store,
+                records,
                 audit,
                 settings: RwLock::new(limits.map(LimitPolicy::initial_settings)),
                 in_force: RwLock::new(InForce::default()),
@@ -217,16 +225,27 @@ impl Guard {
     /// Reads the stored settings and switches into this process. A stored settings row
     /// the policy does not allow is ignored with a warning, and the settings in force
     /// stay.
-    pub async fn reload(&self) -> Result<(), sqlx::Error> {
+    pub async fn reload(&self) -> Result<(), StorageError> {
         self.reload_only(true, true).await
     }
 
     /// Reads the stored settings, the switches, or both, as the policy has them.
-    async fn reload_only(&self, settings: bool, switches: bool) -> Result<(), sqlx::Error> {
+    async fn reload_only(&self, settings: bool, switches: bool) -> Result<(), StorageError> {
         let _reading = self.inner.reading.lock().await;
-        let mut connection = self.inner.store.pool().acquire().await?;
         if let Some(limits) = self.inner.policy.limits.as_ref().filter(|_| settings) {
-            match load_settings(&mut connection, limits).await? {
+            let checked = match self.records().settings().await {
+                Ok(Some(row)) => settings_from_row(
+                    limits,
+                    &row.protection,
+                    row.requests_per_minute,
+                    row.request_timeout_seconds,
+                    row.refusal_wait_seconds,
+                ),
+                Ok(None) => Err("the settings row is missing".to_owned()),
+                Err(StorageError::Invalid(problem)) => Err(problem),
+                Err(error) => return Err(error),
+            };
+            match checked {
                 Ok(settings) => {
                     *self
                         .inner
@@ -241,7 +260,7 @@ impl Guard {
             }
         }
         if let Some(switches) = self.inner.policy.switches.as_ref().filter(|_| switches) {
-            let in_force = load_in_force(&mut connection, switches).await?;
+            let in_force = load_in_force(self.records(), switches).await?;
             *self
                 .inner
                 .in_force
@@ -290,6 +309,10 @@ impl Guard {
 
     fn store(&self) -> &Store {
         &self.inner.store
+    }
+
+    fn records(&self) -> &dyn GuardStore {
+        &*self.inner.records
     }
 
     fn audit(&self) -> &Audit {
@@ -405,40 +428,16 @@ async fn follow(guard: Weak<Inner>, what: Follow, refresh: Duration) {
     }
 }
 
-/// The stored settings, or why the policy does not allow them.
-async fn load_settings(
-    connection: &mut PgConnection,
-    limits: &LimitPolicy,
-) -> Result<Result<Settings, String>, sqlx::Error> {
-    let row: Option<(String, i32, i32, i32)> = sqlx::query_as(
-        "SELECT protection, requests_per_minute, request_timeout_seconds,
-                    refusal_wait_seconds
-             FROM trio_guard.settings",
-    )
-    .fetch_optional(connection)
-    .await?;
-    let Some((protection, per_minute, timeout, refusal_wait)) = row else {
-        return Ok(Err("the settings row is missing".to_owned()));
-    };
-    Ok(settings_from_row(
-        limits,
-        &protection,
-        per_minute,
-        timeout,
-        refusal_wait,
-    ))
-}
-
 /// The settings a stored row holds, checked against the policy's bounds.
 fn settings_from_row(
     limits: &LimitPolicy,
     protection: &str,
-    per_minute: i32,
-    timeout: i32,
-    refusal_wait: i32,
+    per_minute: i64,
+    timeout: i64,
+    refusal_wait: i64,
 ) -> Result<Settings, String> {
-    let whole = |name: &str, value: i32| {
-        u32::try_from(value).map_err(|_| format!("{name} is {value}, below zero"))
+    let whole = |name: &str, value: i64| {
+        u32::try_from(value).map_err(|_| format!("{name} is {value}, outside 0 to {}", u32::MAX))
     };
     let settings = Settings {
         protection: Protection::parse(protection)
@@ -454,17 +453,17 @@ fn settings_from_row(
 }
 
 async fn load_in_force(
-    connection: &mut PgConnection,
+    records: &dyn GuardStore,
     switches: &SwitchPolicy,
-) -> Result<InForce, sqlx::Error> {
-    let off: Vec<(String, String)> =
-        sqlx::query_as("SELECT module_id, reason FROM trio_guard.switches WHERE state = 'off'")
-            .fetch_all(&mut *connection)
-            .await?;
-    let (state, reason): (String, String) =
-        sqlx::query_as("SELECT state, reason FROM trio_guard.lockdown")
-            .fetch_one(connection)
-            .await?;
+) -> Result<InForce, StorageError> {
+    let off: Vec<(String, String)> = records
+        .switches()
+        .await?
+        .into_iter()
+        .filter(|switch| switch.state == SwitchState::Off)
+        .map(|switch| (switch.module_id, switch.reason))
+        .collect();
+    let lockdown = records.lockdown().await?;
     // A reason longer than the policy allows stays in force, cut to the longest allowed:
     // refusing too much is safer than switching a module back on.
     let cut = |reason: String| {
@@ -480,28 +479,8 @@ async fn load_in_force(
             .into_iter()
             .map(|(module_id, reason)| (module_id, cut(reason)))
             .collect(),
-        lockdown: (state == "on").then(|| cut(reason)),
+        lockdown: (lockdown.state == SwitchState::On).then(|| cut(lockdown.reason)),
     })
-}
-
-/// Stores the policy's initial settings unless the database holds settings already.
-async fn store_initial_settings(store: &Store, limits: &LimitPolicy) -> Result<(), sqlx::Error> {
-    let initial = limits.initial_settings();
-    let signed = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
-    sqlx::query(
-        "INSERT INTO trio_guard.settings
-             (protection, requests_per_minute, request_timeout_seconds, refusal_wait_seconds,
-              changed_by)
-         VALUES ($1, $2, $3, $4, 'trio')
-         ON CONFLICT (singleton) DO NOTHING",
-    )
-    .bind(initial.protection.as_str())
-    .bind(signed(initial.requests_per_minute))
-    .bind(signed(initial.request_timeout_seconds))
-    .bind(signed(initial.refusal_wait_seconds))
-    .execute(store.pool())
-    .await?;
-    Ok(())
 }
 
 impl Component for Guard {
@@ -510,10 +489,7 @@ impl Component for Guard {
     }
 
     fn schema(&self) -> Option<Schema> {
-        Some(Schema {
-            name: SCHEMA_NAME.to_owned(),
-            sql: SCHEMA_SQL,
-        })
+        self.records().schema()
     }
 
     fn paths(&self) -> &'static [&'static str] {
@@ -533,11 +509,11 @@ impl Component for Guard {
     fn start<'a>(&'a self, _store: &'a Store) -> StartFuture<'a> {
         Box::pin(async move {
             let policy = self.policy();
-            if let Some(limits) = &policy.limits {
-                store_initial_settings(self.store(), limits)
-                    .await
-                    .map_err(|error| format!("could not store the initial settings: {error}"))?;
-            }
+            let initial = policy.limits.as_ref().map(LimitPolicy::initial_settings);
+            self.records()
+                .prepare(initial.as_ref())
+                .await
+                .map_err(|error| format!("could not store the initial settings: {error}"))?;
             self.reload().await.map_err(|error| {
                 format!("could not read the guard settings and switches: {error}")
             })?;
@@ -601,16 +577,14 @@ mod tests {
             initial.refusal_wait_seconds,
             limits.initial_refusal_wait_seconds
         );
-        // The schema holds no values of its own.
-        assert!(!SCHEMA_SQL.contains("INSERT INTO settings"));
     }
 
     #[test]
     fn stored_rows_are_checked_against_the_policy() {
         let limits = LimitPolicy::for_tests();
-        let max_rpm = i32::try_from(limits.max_requests_per_minute).unwrap();
-        let max_timeout = i32::try_from(limits.max_request_timeout_seconds).unwrap();
-        let max_wait = i32::try_from(limits.max_refusal_wait_seconds).unwrap();
+        let max_rpm = i64::from(limits.max_requests_per_minute);
+        let max_timeout = i64::from(limits.max_request_timeout_seconds);
+        let max_wait = i64::from(limits.max_refusal_wait_seconds);
         let row = |protection, rpm, timeout, wait| {
             settings_from_row(&limits, protection, rpm, timeout, wait)
         };
@@ -632,6 +606,7 @@ mod tests {
             row("on", 1, max_timeout + 1, 0),
             row("on", 1, 1, -1),
             row("on", 1, 1, max_wait + 1),
+            row("on", i64::from(u32::MAX) + 1, 1, 0),
         ] {
             assert!(broken.is_err(), "{broken:?}");
         }

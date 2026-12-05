@@ -91,7 +91,7 @@ impl ApiError {
 
     /// 500 for a storage failure, which is logged; the caller only learns that storage
     /// is unavailable.
-    pub fn storage(error: &sqlx::Error) -> Self {
+    pub fn storage(error: impl std::fmt::Display) -> Self {
         tracing::error!(%error, "storage failed");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
