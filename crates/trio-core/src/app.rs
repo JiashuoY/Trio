@@ -17,7 +17,7 @@ use crate::{
     actor::{ClientAddress, TrustedProxies},
     component::{Component, Stage},
     error::ApiError,
-    module::{Module, Status, check_modules, nested},
+    module::{Module, Status, check_modules, dependency_order, nested},
     storage::{Schema, StorageError, Store},
 };
 
@@ -88,6 +88,7 @@ impl Catalog {
 ///     summary: "Says hello.",
 ///     status: Status::Active,
 ///     requirements: &[],
+///     requires: &[],
 ///     api_prefix: Some("/api/v1/greetings"),
 /// };
 ///
@@ -195,10 +196,14 @@ impl App {
     /// Checks the application, prepares every schema in `store`, starts the components,
     /// and builds the HTTP service with each component's layers around it.
     ///
-    /// Schemas are prepared in order: the components' in the order they were added,
-    /// then the modules' in catalog order. Layers sit, from the outermost inward, at
-    /// [`Stage::Limits`], [`Stage::Authentication`], [`Stage::Admission`],
-    /// [`Stage::Switches`], and [`Stage::Refusals`].
+    /// It checks everything first, a missing or cyclic requirement among the modules
+    /// included, and prepares nothing while any problem is left. Schemas are then
+    /// prepared in order: the components' in the order they were added, then the
+    /// modules' in dependency order, each after the schemas of the modules it requires
+    /// and otherwise in catalog order. An application without modules starts too, with
+    /// an empty catalog. Layers sit, from the outermost inward, at [`Stage::Limits`],
+    /// [`Stage::Authentication`], [`Stage::Admission`], [`Stage::Switches`], and
+    /// [`Stage::Refusals`].
     pub async fn start(self, store: &Store) -> Result<Router, StartError> {
         let mut problems = self.problems();
         if !self
@@ -221,7 +226,9 @@ impl App {
             .iter()
             .filter_map(|component| component.schema())
             .collect();
-        for (module, _) in &self.modules {
+        let descriptors: Vec<Module> = self.modules().copied().collect();
+        for index in dependency_order(&descriptors) {
+            let module = &descriptors[index];
             if let Some((_, sql)) = self.storage.iter().find(|(id, _)| *id == module.id) {
                 schemas.push(Schema {
                     name: module.schema(),
@@ -475,6 +482,7 @@ mod tests {
         summary: "Takes orders.",
         status: Status::Active,
         requirements: &["ORDERS-1"],
+        requires: &[],
         api_prefix: Some("/api/v1/sales"),
     };
     const BILLING: Module = Module {
@@ -483,8 +491,41 @@ mod tests {
         summary: "Bills customers.",
         status: Status::Planned,
         requirements: &[],
+        requires: &[],
         api_prefix: Some("/api/v1/billing"),
     };
+    // Made-up modules that require one another: notes require owners, and things
+    // require notes and owners.
+    const OWNERS: Module = Module {
+        id: "owners",
+        name: "Owners",
+        summary: "Keeps owners.",
+        status: Status::Active,
+        requirements: &[],
+        requires: &[],
+        api_prefix: Some("/api/v1/owners"),
+    };
+    const NOTES: Module = Module {
+        id: "notes",
+        name: "Notes",
+        summary: "Keeps notes on owners.",
+        requires: &["owners"],
+        api_prefix: Some("/api/v1/notes"),
+        ..OWNERS
+    };
+    const THINGS: Module = Module {
+        id: "things",
+        name: "Things",
+        summary: "Keeps owners' things.",
+        requires: &["notes", "owners"],
+        api_prefix: Some("/api/v1/things"),
+        ..OWNERS
+    };
+
+    /// Routes that answer at a module's prefix.
+    fn hello_routes() -> Router {
+        Router::new().route("/", get(|| async { "hello" }))
+    }
 
     fn sales_routes() -> Router {
         Router::new()
@@ -706,6 +747,40 @@ mod tests {
     }
 
     #[test]
+    fn build_refuses_missing_and_cyclic_requirements() {
+        let error = App::new()
+            .module(NOTES, hello_routes())
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            error.problems,
+            ["module notes requires module owners, which the application does not have"]
+        );
+        let error = App::new()
+            .module(NOTES, hello_routes())
+            .module(
+                Module {
+                    requires: &["notes"],
+                    ..OWNERS
+                },
+                hello_routes(),
+            )
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            error.problems,
+            ["modules require each other in a cycle: notes -> owners -> notes"]
+        );
+        assert!(
+            App::new()
+                .module(NOTES, hello_routes())
+                .module(OWNERS, hello_routes())
+                .build()
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn an_app_tells_whether_it_has_components() {
         assert!(!App::new().module(SALES, sales_routes()).has_components());
         assert!(
@@ -818,6 +893,21 @@ mod tests {
         use super::*;
         use crate::testing::{Call, TestAdapter, TestAuthentication};
 
+        /// A component that brings a schema of its own.
+        struct Keeper;
+
+        impl Component for Keeper {
+            fn name(&self) -> &'static str {
+                "keeper"
+            }
+            fn schema(&self) -> Option<crate::Schema> {
+                Some(crate::Schema {
+                    name: "trio_keeper".into(),
+                    sql: "SELECT 1;",
+                })
+            }
+        }
+
         #[tokio::test]
         async fn start_needs_an_authenticating_component() {
             let (store, _) = TestAdapter::store();
@@ -907,36 +997,108 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn schemas_are_prepared_components_first_then_modules_in_catalog_order() {
-            struct Keeper;
-            impl Component for Keeper {
-                fn name(&self) -> &'static str {
-                    "keeper"
-                }
-                fn schema(&self) -> Option<crate::Schema> {
-                    Some(crate::Schema {
-                        name: "trio_keeper".into(),
-                        sql: "SELECT 1;",
-                    })
-                }
-            }
-            const RETURNS: Module = Module {
-                id: "sales-returns",
-                api_prefix: Some("/api/v1/sales-returns"),
-                ..SALES
-            };
+        async fn schemas_are_prepared_components_first_then_modules_in_dependency_order() {
             let (store, adapter) = TestAdapter::store();
-            let _ = App::new()
-                .module(SALES, sales_routes())
-                .module(RETURNS, sales_routes())
-                .storage("sales-returns", "SELECT 1;")
-                .storage("sales", "SELECT 1;")
+            // The catalog lists them as they were added, each before what it requires.
+            let router = App::new()
+                .module(THINGS, hello_routes())
+                .module(NOTES, hello_routes())
+                .module(OWNERS, hello_routes())
+                .storage("things", "SELECT 1;")
+                .storage("notes", "SELECT 1;")
+                .storage("owners", "SELECT 1;")
                 .component(TestAuthentication)
                 .component(Keeper)
                 .start(&store)
                 .await
                 .unwrap();
-            assert_eq!(adapter.applied(), ["trio_keeper", "sales", "sales_returns"]);
+            assert_eq!(
+                adapter.applied(),
+                ["trio_keeper", "owners", "notes", "things"]
+            );
+            let catalog = Call::get(CATALOG_PATH)
+                .header("authorization", "Test member:ben")
+                .send(&router)
+                .await;
+            let ids: Vec<&str> = catalog
+                .body
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|module| module["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, ["things", "notes", "owners"]);
+            assert_eq!(catalog.body[0]["requires"], json!(["notes", "owners"]));
+        }
+
+        #[tokio::test]
+        async fn a_missing_required_module_stops_the_start_before_anything_is_applied() {
+            let (store, adapter) = TestAdapter::store();
+            let error = App::new()
+                .module(NOTES, hello_routes())
+                .storage("notes", "SELECT 1;")
+                .component(TestAuthentication)
+                .component(Keeper)
+                .start(&store)
+                .await
+                .unwrap_err();
+            match error {
+                StartError::App(error) => assert_eq!(
+                    error.problems,
+                    ["module notes requires module owners, which the application does not have"]
+                ),
+                other => panic!("expected the modules to be refused, got {other}"),
+            }
+            assert!(adapter.applied().is_empty(), "{:?}", adapter.applied());
+        }
+
+        #[tokio::test]
+        async fn a_cycle_of_requirements_stops_the_start_before_anything_is_applied() {
+            let (store, adapter) = TestAdapter::store();
+            let error = App::new()
+                .module(NOTES, hello_routes())
+                .module(
+                    Module {
+                        requires: &["notes"],
+                        ..OWNERS
+                    },
+                    hello_routes(),
+                )
+                .storage("notes", "SELECT 1;")
+                .storage("owners", "SELECT 1;")
+                .component(TestAuthentication)
+                .component(Keeper)
+                .start(&store)
+                .await
+                .unwrap_err();
+            match error {
+                StartError::App(error) => assert_eq!(
+                    error.problems,
+                    ["modules require each other in a cycle: notes -> owners -> notes"]
+                ),
+                other => panic!("expected the modules to be refused, got {other}"),
+            }
+            assert!(adapter.applied().is_empty(), "{:?}", adapter.applied());
+        }
+
+        #[tokio::test]
+        async fn an_application_without_modules_starts() {
+            let (store, adapter) = TestAdapter::store();
+            let router = App::new()
+                .component(TestAuthentication)
+                .start(&store)
+                .await
+                .unwrap();
+            assert!(adapter.applied().is_empty(), "{:?}", adapter.applied());
+            let live = Call::get(LIVENESS_PATH).send(&router).await;
+            assert_eq!(live.status, StatusCode::OK);
+            assert_eq!(live.body, json!({"status": "live"}));
+            let catalog = Call::get(CATALOG_PATH)
+                .header("authorization", "Test member:ben")
+                .send(&router)
+                .await;
+            assert_eq!(catalog.status, StatusCode::OK);
+            assert_eq!(catalog.body, json!([]));
         }
 
         #[tokio::test]
