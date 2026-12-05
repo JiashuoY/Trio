@@ -9,19 +9,20 @@ repository.workspace = true
 readme = "../../README.md"
 
 [features]
-testing = ["dep:tower"]
+testing = []
+# Derives `schemars::JsonSchema` for `Module` and `Status`, for applications that
+# document the module catalog in an API description.
+schemars = ["dep:schemars"]
 
 [dependencies]
 axum.workspace = true
+schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
-tower = { workspace = true, optional = true }
-tracing.workspace = true
-
-[dev-dependencies]
 tower.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

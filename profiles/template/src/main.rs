@@ -19,8 +19,8 @@
 use std::{process::ExitCode, time::Duration};
 
 use trio::{
-    AuditPolicy, GuardPolicy, LimitPolicy, PoolPolicy, Profile, ServicePolicy, SessionPolicy,
-    SwitchPolicy,
+    AssembleFuture, Assembly, AuditPolicy, GuardPolicy, HardenedCore, LimitPolicy, Listen,
+    PoolPolicy, Profile, ServicePolicy, SessionPolicy, SwitchPolicy,
 };
 use trio_core::App;
 
@@ -152,8 +152,9 @@ const SWITCHES: Option<SwitchPolicy> = Some(SwitchPolicy {
     refresh_interval: compile_error!("choose how often the stored switches are reread"),
 });
 
-// Requests and the database. Always on: every request body and every wait for a
-// database connection is bounded.
+// Requests, the database, and where the service listens. Always on: every request body
+// and every wait for a database connection is bounded, and the addresses the service may
+// listen on are chosen.
 
 const SERVICE_POLICY: ServicePolicy = ServicePolicy {
     // The largest request body a handler reads, in bytes; a larger one answers 413. At
@@ -170,6 +171,11 @@ const SERVICE_POLICY: ServicePolicy = ServicePolicy {
         // `Some(duration)`, above zero, or `None` to keep it while it works.
         connection_max_lifetime: compile_error!("choose how long a connection is used"),
     },
+    // Which addresses the service may listen on: `Listen::Loopback` refuses any bind
+    // address but a loopback one, such as 127.0.0.1, before the service listens or
+    // touches the database; `Listen::AnyAddress` listens wherever the bind address
+    // variable says.
+    listen: compile_error!("choose which addresses the service may listen on"),
 };
 
 /// The application: its modules, and the values above.
@@ -184,23 +190,31 @@ impl Profile for Application {
         ENV_PREFIX
     }
 
-    fn app(&self) -> App {
-        // Add the application's modules here with `App::module` and `App::storage`.
-        App::new()
+    fn assemble<'a>(&'a self, assembly: &'a Assembly) -> AssembleFuture<'a> {
+        // Add the application's modules here with `App::module` and `App::storage`, and
+        // a fallback for the paths no module claims with `App::fallback_service`. This
+        // runs once the service listens: `assembly` holds the database, the sign-in
+        // configuration, and the address listened on, for modules that need them
+        // before the first request. An `Err` stops the start with its message.
+        let _ = assembly;
+        Box::pin(async { Ok(App::new()) })
     }
 
-    fn audit_policy(&self) -> AuditPolicy {
-        AUDIT_POLICY
-    }
-
-    fn session_policy(&self) -> SessionPolicy {
-        SESSION_POLICY
-    }
-
-    fn guard_policy(&self) -> GuardPolicy {
-        GuardPolicy {
-            limits: REQUEST_LIMITS,
-            switches: SWITCHES,
+    fn hardened_core(&self) -> HardenedCore {
+        // Trio builds sign-in, the audit trail, and the guard from the values above.
+        //
+        // An application that brings its own sign-in, audit, and guard components
+        // returns `HardenedCore::Components` instead and adds them in `assemble` with
+        // `App::component`; Trio then adds none of its own, and the policies above go
+        // unused. One of its components must still authenticate every request: Trio
+        // refuses to start without one.
+        HardenedCore::Engines {
+            audit: AUDIT_POLICY,
+            sessions: SESSION_POLICY,
+            guard: GuardPolicy {
+                limits: REQUEST_LIMITS,
+                switches: SWITCHES,
+            },
         }
     }
 

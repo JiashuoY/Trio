@@ -10,6 +10,12 @@
 //! switches are on and with which values. Trio has no values of its own and no
 //! defaults, and has no binary: a profile's `main` is one line, [`main`].
 //!
+//! The profile assembles its application on the started service, with the database,
+//! the sign-in configuration, and the address it listens on at hand, so its modules
+//! can load what they need before the first request. The hardened core comes either
+//! from Trio's engines, built from the profile's policies, or from components the
+//! application brings itself; either way a component must authenticate every request.
+//!
 //! A module's handlers take the [`Store`] as an extractor to reach the schema the
 //! module brings, the [`Actor`](trio_core::Actor) to know who is acting, and the
 //! [`Audit`] to record what they change; a change and its audit record share one
@@ -19,7 +25,7 @@
 //! use std::process::ExitCode;
 //!
 //! use axum::{Router, http::StatusCode, routing::post};
-//! use trio::{AuditPolicy, GuardPolicy, Profile, ServicePolicy, SessionPolicy};
+//! use trio::{AssembleFuture, Assembly, HardenedCore, Profile, ServicePolicy};
 //! use trio_audit::Audit;
 //! use trio_core::{Actor, ApiError, App, ClientAddress, Module, Status, Store};
 //!
@@ -68,27 +74,21 @@
 //!         "GREETER"
 //!     }
 //!
-//!     fn app(&self) -> App {
-//!         App::new()
-//!             .module(GREETINGS, Router::new().route("/", post(send)))
-//!             .storage("greetings", "CREATE TABLE greetings (text text NOT NULL);")
+//!     fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
+//!         Box::pin(async {
+//!             Ok(App::new()
+//!                 .module(GREETINGS, Router::new().route("/", post(send)))
+//!                 .storage("greetings", "CREATE TABLE greetings (text text NOT NULL);"))
+//!         })
 //!     }
 //!
 //!     // Every policy value is the application's own choice; Trio offers none.
-//!     fn audit_policy(&self) -> AuditPolicy {
-//!         todo!("choose the audit trail's size caps")
-//!     }
-//!
-//!     fn session_policy(&self) -> SessionPolicy {
-//!         todo!("choose how long sessions and sign-in attempts last")
-//!     }
-//!
-//!     fn guard_policy(&self) -> GuardPolicy {
-//!         todo!("choose whether request limits and module switches are on")
+//!     fn hardened_core(&self) -> HardenedCore {
+//!         todo!("choose the audit trail's caps, the sessions, and the request limits")
 //!     }
 //!
 //!     fn service_policy(&self) -> ServicePolicy {
-//!         todo!("choose the largest request body and how database connections are kept")
+//!         todo!("choose the largest request body, the database pool, and where to listen")
 //!     }
 //! }
 //!
@@ -101,7 +101,7 @@
 //! profile's prefix and refuses to start without an OpenID Connect issuer or a
 //! database: Trio serves nobody who has not signed in, in development too.
 
-use std::{io, net::SocketAddr, process::ExitCode, str::FromStr};
+use std::{future::Future, io, net::SocketAddr, pin::Pin, process::ExitCode, str::FromStr};
 
 use axum::{Router, extract::DefaultBodyLimit};
 use sqlx::postgres::PgConnectOptions;
@@ -121,11 +121,75 @@ pub use trio_identity::{
     PUBLIC_URL_VARIABLE, SessionPolicy, variable_name,
 };
 
+/// The future [`Profile::assemble`] returns: the application, or why it could not be
+/// assembled.
+pub type AssembleFuture<'a> = Pin<Box<dyn Future<Output = Result<App, String>> + Send + 'a>>;
+
+/// What a profile has at hand when it assembles its application: the service has
+/// started listening, connected to the database, and read the sign-in configuration.
+#[derive(Clone, Debug)]
+pub struct Assembly {
+    store: Store,
+    oidc: OidcConfig,
+    address: SocketAddr,
+}
+
+impl Assembly {
+    /// What [`serve`] hands a profile; for tests and embedding applications that
+    /// assemble a profile's application themselves.
+    pub fn new(store: Store, oidc: OidcConfig, address: SocketAddr) -> Assembly {
+        Assembly {
+            store,
+            oidc,
+            address,
+        }
+    }
+
+    /// The database, before any schema is applied.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// How people sign in.
+    pub fn oidc(&self) -> &OidcConfig {
+        &self.oidc
+    }
+
+    /// The address the service listens on, as bound: with a port of 0 in the bind
+    /// address, the port the system chose.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+}
+
+/// Where the hardened core comes from.
+// A profile returns it once per check or start, so its size costs nothing, and boxing
+// the policies would keep a profile from naming them as constants.
+#[expect(clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+pub enum HardenedCore {
+    /// Trio builds its identity, audit, and guard engines from these policies and adds
+    /// them to the application, which brings no components of its own.
+    Engines {
+        /// The audit trail's size caps.
+        audit: AuditPolicy,
+        /// How long sessions and sign-in attempts last, and how the provider is used.
+        sessions: SessionPolicy,
+        /// Whether request limits and module switches are on, and their values.
+        guard: GuardPolicy,
+    },
+    /// The application brings its own hardened-core components with
+    /// [`App::component`], and Trio adds none. One of them must authenticate requests:
+    /// [`App::start`] refuses to start without a component at
+    /// [`Stage::Authentication`](trio_core::Stage::Authentication).
+    Components,
+}
+
 /// An application built on Trio: its name, where its configuration comes from, its
 /// modules, and every policy value the hardened core keeps to.
 ///
-/// The policy methods have no default bodies: Trio holds no policy values, so an
-/// application states each of its own.
+/// The methods have no default bodies: Trio holds no policy values, so an application
+/// states each of its own.
 pub trait Profile {
     /// The application's name, shown in the banner, the help, and the log.
     fn name(&self) -> &str;
@@ -135,24 +199,24 @@ pub trait Profile {
     /// digits, and underscores.
     fn env_prefix(&self) -> &str;
 
-    /// The application's modules, served behind the hardened core.
-    fn app(&self) -> App;
+    /// The application's modules, and its fallback and components if it brings any,
+    /// served behind the hardened core. It runs once the service listens, has
+    /// connected to the database, and has read the sign-in configuration, inside the
+    /// service's runtime, before any schema is applied. An error stops the start with
+    /// its message.
+    fn assemble<'a>(&'a self, assembly: &'a Assembly) -> AssembleFuture<'a>;
 
-    /// The audit trail's size caps.
-    fn audit_policy(&self) -> AuditPolicy;
+    /// Where the hardened core comes from: Trio's engines with the profile's policies,
+    /// or the application's own components.
+    fn hardened_core(&self) -> HardenedCore;
 
-    /// How long sessions and sign-in attempts last, and how the provider is used.
-    fn session_policy(&self) -> SessionPolicy;
-
-    /// Whether request limits and module switches are on, and their values.
-    fn guard_policy(&self) -> GuardPolicy;
-
-    /// The largest request body, and how database connections are kept.
+    /// The largest request body, how database connections are kept, and which
+    /// addresses the service may listen on.
     fn service_policy(&self) -> ServicePolicy;
 }
 
-/// How the service takes requests and keeps its database connections. Both cannot be
-/// off, so every value is required; Trio holds no values of its own and has no
+/// How the service takes requests and keeps its database connections. None of it can
+/// be off, so every value is required; Trio holds no values of its own and has no
 /// defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServicePolicy {
@@ -161,6 +225,32 @@ pub struct ServicePolicy {
     pub max_request_body_bytes: usize,
     /// How the database connections are kept.
     pub database: PoolPolicy,
+    /// Which addresses the service may listen on.
+    pub listen: Listen,
+}
+
+/// Which addresses the service may listen on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listen {
+    /// Only a loopback address, such as `127.0.0.1` or `::1`: the service is reached
+    /// through a reverse proxy on the same host. `serve` refuses any other bind
+    /// address before it listens or touches the database.
+    Loopback,
+    /// Any address the bind address variable names.
+    AnyAddress,
+}
+
+impl Listen {
+    /// Checks that the service may listen on `bind`, read from the variable `variable`.
+    pub fn check(self, bind: SocketAddr, variable: &str) -> Result<(), String> {
+        match self {
+            Listen::Loopback if !bind.ip().to_canonical().is_loopback() => Err(format!(
+                "{variable} is {bind}, but the application listens on a loopback address \
+                 only; set it to one such as 127.0.0.1:8000"
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl ServicePolicy {
@@ -203,8 +293,9 @@ pub const LOG_VARIABLE: &str = "LOG";
 pub const TRUSTED_PROXIES_VARIABLE: &str = "TRUSTED_PROXIES";
 
 /// Checks that a profile holds together: its name and prefix are usable, each of its
-/// policies holds together, and the audit trail's caps leave room for the events sign-in
-/// and the guard record. [`hardened`] runs it before anything starts.
+/// policies holds together, and, with Trio's engines, the audit trail's caps leave room
+/// for the events sign-in and the guard record. [`hardened`] runs it before anything
+/// starts.
 pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
     let mut problems = Vec::new();
     if profile.name().trim().is_empty() {
@@ -224,16 +315,22 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
              then uppercase ASCII letters, digits, and underscores"
         ));
     }
-    let audit = profile.audit_policy();
-    let guard = profile.guard_policy();
-    for checked in [
-        audit.validate(),
-        profile.session_policy().validate(),
-        guard.validate(),
-        profile.service_policy().validate(),
-        SessionPolicy::audit_room(&audit),
-        guard.audit_room(&audit),
-    ] {
+    let mut checks = vec![profile.service_policy().validate()];
+    if let HardenedCore::Engines {
+        audit,
+        sessions,
+        guard,
+    } = profile.hardened_core()
+    {
+        checks.extend([
+            audit.validate(),
+            sessions.validate(),
+            guard.validate(),
+            SessionPolicy::audit_room(&audit),
+            guard.audit_room(&audit),
+        ]);
+    }
+    for checked in checks {
         if let Err(problem) = checked {
             problems.push(problem);
         }
@@ -245,16 +342,25 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
     }
 }
 
-/// Composes the hardened core around `app`, keeping to the profile's policies, and
-/// starts it on `store`. Every request carries the store and the audit trail, so the
-/// modules' handlers take them as extractors.
+/// Composes the hardened core around `app`, as the profile's [`HardenedCore`] says,
+/// and starts it on `store`. Every request carries the store, so the modules' handlers
+/// take it as an extractor.
 ///
 /// The profile is checked first; a profile that does not hold together stops the
-/// start before anything touches the database. Schemas are applied in the order
+/// start before anything touches the database.
+///
+/// With [`HardenedCore::Engines`], Trio adds identity, audit, and guard, built from the
+/// profile's policies, and every request also carries the audit trail. An `app` that
+/// brings components of its own is refused. Schemas are applied in the order
 /// `trio_identity`, `trio_audit`, `trio_guard`, then the modules' schemas in catalog
 /// order. Requests meet the layers from the outermost inward: guard limits, identity
-/// authentication, guard admission, guard switches, and audit refusals. A handler reads
-/// at most the profile's largest request body.
+/// authentication, guard admission, guard switches, and audit refusals.
+///
+/// With [`HardenedCore::Components`], Trio adds no component and creates none of its
+/// own schemas; `app`'s components are started as they are, and one of them must
+/// authenticate requests.
+///
+/// A handler reads at most the profile's largest request body.
 pub async fn hardened<P: Profile + ?Sized>(
     profile: &P,
     app: App,
@@ -265,17 +371,30 @@ pub async fn hardened<P: Profile + ?Sized>(
         move |message: String| StartError::Component { component, message }
     };
     validate(profile).map_err(refused("profile"))?;
-    let audit = Audit::new(store.clone(), profile.audit_policy()).map_err(refused("audit"))?;
-    let identity = Identity::new(store.clone(), oidc, audit.clone(), profile.session_policy())
-        .map_err(refused("identity"))?;
-    let guard = Guard::new(store.clone(), audit.clone(), profile.guard_policy())
-        .map_err(refused("guard"))?;
-    let router = app
-        .component(identity)
-        .component(audit)
-        .component(guard)
-        .start(&store)
-        .await?;
+    let app = match profile.hardened_core() {
+        HardenedCore::Engines {
+            audit,
+            sessions,
+            guard,
+        } => {
+            if app.has_components() {
+                return Err(refused("profile")(
+                    "the application brings hardened-core components of its own, but the \
+                     profile has Trio build its engines; choose HardenedCore::Components to \
+                     keep the application's"
+                        .to_owned(),
+                ));
+            }
+            let audit = Audit::new(store.clone(), audit).map_err(refused("audit"))?;
+            let identity = Identity::new(store.clone(), oidc, audit.clone(), sessions)
+                .map_err(refused("identity"))?;
+            let guard =
+                Guard::new(store.clone(), audit.clone(), guard).map_err(refused("guard"))?;
+            app.component(identity).component(audit).component(guard)
+        }
+        HardenedCore::Components => app,
+    };
+    let router = app.start(&store).await?;
     Ok(router.layer(DefaultBodyLimit::max(
         profile.service_policy().max_request_body_bytes,
     )))
@@ -500,6 +619,14 @@ pub fn serve<P: Profile + ?Sized>(
     // configuration without an issuer or a database, serves nobody.
     validate(profile).map_err(invalid)?;
     let config = Config::from_variables(profile.env_prefix(), read)?;
+    profile
+        .service_policy()
+        .listen
+        .check(
+            config.bind,
+            &variable_name(profile.env_prefix(), BIND_ADDR_VARIABLE),
+        )
+        .map_err(invalid)?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -535,7 +662,15 @@ async fn run_service<P: Profile + ?Sized>(
     )
     .await
     .map_err(io::Error::other)?;
-    let app = profile.app().trusted_proxies(config.trusted_proxies);
+    let assembly = Assembly::new(store, oidc, bound);
+    let app = profile
+        .assemble(&assembly)
+        .await
+        .map_err(|message| {
+            io::Error::other(format!("the application was not assembled: {message}"))
+        })?
+        .trusted_proxies(config.trusted_proxies);
+    let Assembly { store, oidc, .. } = assembly;
     let router = hardened(profile, app, store, oidc)
         .await
         .map_err(io::Error::other)?

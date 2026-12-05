@@ -1,7 +1,7 @@
 //! The application: modules plugged into one HTTP service, with the components of the
 //! hardened core around them.
 
-use std::{fmt, net::SocketAddr};
+use std::{convert::Infallible, fmt, net::SocketAddr};
 
 use axum::{
     Json, Router,
@@ -11,6 +11,7 @@ use axum::{
     routing::get,
 };
 use serde_json::json;
+use tower::{Service, ServiceExt};
 
 use crate::{
     actor::{ClientAddress, TrustedProxies},
@@ -36,6 +37,14 @@ pub const RESERVED_PREFIXES: &[&str] = &["/health", CATALOG_PATH, TRIO_API_PREFI
 /// and everything under `/auth/`. Every other path needs an actor.
 pub fn is_public(path: &str) -> bool {
     path == LIVENESS_PATH || path.starts_with("/auth/")
+}
+
+/// Whether a path equals or lies under one of the [`RESERVED_PREFIXES`] Trio serves
+/// itself. An application's fallback never answers such a path.
+fn is_reserved(path: &str) -> bool {
+    RESERVED_PREFIXES
+        .iter()
+        .any(|reserved| nested(path, reserved))
 }
 
 /// The modules of an application, as the catalog lists them.
@@ -94,6 +103,7 @@ pub struct App {
     storage: Vec<(&'static str, &'static str)>,
     components: Vec<Box<dyn Component>>,
     trusted_proxies: TrustedProxies,
+    fallback: Option<Router>,
 }
 
 impl App {
@@ -138,9 +148,29 @@ impl App {
         self
     }
 
+    /// Answers every request no route claims with `service`, such as a server of
+    /// static files, except paths under the prefixes Trio serves itself
+    /// ([`RESERVED_PREFIXES`]), which keep Trio's JSON 404. The fallback sits inside the
+    /// components' layers like every route, so it is served only to whom they let
+    /// through. Without one, every unclaimed path answers Trio's JSON 404.
+    pub fn fallback_service<S>(mut self, service: S) -> Self
+    where
+        S: Service<Request, Error = Infallible> + Clone + Send + Sync + 'static,
+        S::Response: IntoResponse,
+        S::Future: Send + 'static,
+    {
+        self.fallback = Some(Router::new().fallback_service(service));
+        self
+    }
+
     /// The modules plugged in so far, in order.
     pub fn modules(&self) -> impl Iterator<Item = &Module> {
         self.modules.iter().map(|(module, _)| module)
+    }
+
+    /// Whether any component of the hardened core has been added.
+    pub fn has_components(&self) -> bool {
+        !self.components.is_empty()
     }
 
     /// Checks that the modules fit together and builds the HTTP service: every
@@ -335,8 +365,21 @@ impl App {
                 router = router.nest(prefix, routes);
             }
         }
-        let router = router.fallback(|| async {
-            ApiError::not_found("not_found", "Nothing is served at this path.")
+        let fallback = self.fallback;
+        let router = router.fallback(move |request: Request| {
+            let fallback = fallback.clone();
+            async move {
+                match fallback {
+                    Some(fallback) if !is_reserved(request.uri().path()) => {
+                        match fallback.oneshot(request).await {
+                            Ok(response) => response,
+                            Err(never) => match never {},
+                        }
+                    }
+                    _ => ApiError::not_found("not_found", "Nothing is served at this path.")
+                        .into_response(),
+                }
+            }
         });
         (router, catalog, self.components)
     }
@@ -611,6 +654,63 @@ mod tests {
                 "missing {expected:?} in {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_fallback_answers_unclaimed_paths_outside_trios_prefixes() {
+        let fallback = || async { "application" };
+        let router = App::new()
+            .module(SALES, sales_routes())
+            .fallback_service(get(fallback).post(fallback))
+            .build()
+            .unwrap();
+        for path in [
+            "/",
+            "/index.html",
+            "/orders/42",
+            "/healthy",
+            "/api/v1/sales/nothing",
+        ] {
+            let (status, body) = get_path(&router, path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(body, json!("application"), "{path}");
+        }
+        // Routes keep their own answers.
+        assert_eq!(get_path(&router, "/api/v1/sales").await.1, json!("sales"));
+        assert_eq!(
+            get_path(&router, LIVENESS_PATH).await.1,
+            json!({"status": "live"})
+        );
+        // Paths under Trio's own prefixes keep Trio's JSON 404.
+        for path in [
+            "/health",
+            "/health/x",
+            "/auth",
+            "/auth/x",
+            "/api/v1/trio",
+            "/api/v1/trio/x",
+            "/api/v1/modules/sales/x",
+        ] {
+            let (status, body) = get_path(&router, path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(body["error"]["code"], "not_found", "{path}");
+        }
+
+        // Without a fallback, every unclaimed path answers the JSON 404.
+        let router = App::new().module(SALES, sales_routes()).build().unwrap();
+        let (status, body) = get_path(&router, "/index.html").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "not_found");
+    }
+
+    #[test]
+    fn an_app_tells_whether_it_has_components() {
+        assert!(!App::new().module(SALES, sales_routes()).has_components());
+        assert!(
+            App::new()
+                .component(Probe::new("one", &[], &[]))
+                .has_components()
+        );
     }
 
     #[test]

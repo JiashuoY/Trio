@@ -24,7 +24,7 @@ cp -R profiles/template profiles/acme
 
 1. In `profiles/acme/Cargo.toml`, rename the package, such as `name = "acme"`.
 2. In `profiles/acme/src/main.rs`, replace every `compile_error!(…)` with your own value. Each one says what to choose, and the comments above it say what the value means, its unit, and, where a protection may be off, what leaving it off means.
-3. Add your modules in `app()`.
+3. Add your modules in `assemble()`.
 4. Build. Until every value is chosen, the build fails and lists each blank left, such as `error: choose how long a session lasts`.
 
 ```sh
@@ -81,7 +81,7 @@ const GREETINGS: Module = Module {
 let app = App::new().module(GREETINGS, Router::new().route("/", get(|| async { "hello" })));
 ```
 
-A profile returns its modules from `Profile::app`. A module that keeps records brings its schema with `App::storage`. Its handlers take the `trio_core::Store` as an extractor to reach that schema, the `trio_core::Actor` to know who is acting, and the `trio_audit::Audit` to record what they change, in the same transaction as the change. The [`trio` crate documentation](crates/trio/src/lib.rs) has a complete module.
+A profile returns its modules from `Profile::assemble`, which runs once the service listens and has connected to the database, so a module can load what it needs before the first request; an error stops the start with its message. `App::fallback_service` answers the paths no module claims, such as with a server of static files, except under `/health`, `/api/v1/modules`, `/api/v1/trio`, and `/auth`, which keep Trio's JSON 404; the fallback is behind sign-in like everything else. A module that keeps records brings its schema with `App::storage`. Its handlers take the `trio_core::Store` as an extractor to reach that schema, the `trio_core::Actor` to know who is acting, and the `trio_audit::Audit` to record what they change, in the same transaction as the change. The [`trio` crate documentation](crates/trio/src/lib.rs) has a complete module.
 
 Trio refuses modules that do not fit together: duplicate or malformed IDs, IDs longer than 63 characters (the longest PostgreSQL schema name), overlapping prefixes, a prefix Trio serves itself, an active module without routes, or a planned one with routes.
 
@@ -116,13 +116,13 @@ A profile implements [`trio::Profile`](crates/trio/src/lib.rs). Every method is 
 |---|---|
 | `name` | The application's name, shown in the banner, the help, and the log |
 | `env_prefix` | The prefix of its environment variables: an uppercase ASCII letter, then uppercase ASCII letters, digits, and underscores |
-| `app` | Its modules |
-| `session_policy` | A `SessionPolicy` |
-| `audit_policy` | An `AuditPolicy` |
-| `guard_policy` | A `GuardPolicy` |
+| `assemble` | Its application: modules, and a fallback or its own components if it brings any. Runs on the started service, with the store, the sign-in configuration, and the bound address in a `trio::Assembly` |
+| `hardened_core` | Where the hardened core comes from: `HardenedCore::Engines` with an `AuditPolicy`, a `SessionPolicy`, and a `GuardPolicy`, or `HardenedCore::Components` |
 | `service_policy` | A `ServicePolicy` |
 
 Its `main` is one line: `fn main() -> ExitCode { trio::main(MyProfile) }`.
+
+With `HardenedCore::Engines`, Trio builds sign-in, the audit trail, and the guard from the three policies below, and refuses an application that adds components of its own. With `HardenedCore::Components`, the application adds its own sign-in, audit, and guard components with `App::component`, and Trio adds none and creates none of its own schemas. Either way one component must authenticate requests, or the application refuses to start: nobody is served without signing in.
 
 ### `SessionPolicy`: always on, every value required
 
@@ -191,6 +191,7 @@ The lengths in whole seconds, and the precision of a service account's last use,
 | `database.acquire_timeout` | How long a request may wait for a database connection, opening one included. Above zero |
 | `database.connection_idle_timeout` | How long an unused connection stays open: `Some` above zero, or `None` to keep it open |
 | `database.connection_max_lifetime` | How long a connection is used before it is replaced: `Some` above zero, or `None` to keep it while it works |
+| `listen` | Which addresses the service may listen on: `Listen::Loopback` refuses a `PREFIX_BIND_ADDR` that is not a loopback address before listening or touching the database; `Listen::AnyAddress` listens wherever it says |
 
 ## Configuration
 
@@ -205,7 +206,7 @@ Where and how the application runs is read from environment variables named afte
 | `PREFIX_PUBLIC_URL` | The address people open the application at; sign-in returns there | refuses to start |
 | `PREFIX_DATABASE_URL` | The PostgreSQL database | refuses to start |
 | `PREFIX_DATABASE_MAX_CONNECTIONS` | The most database connections the application opens, at least 1 | refuses to start |
-| `PREFIX_BIND_ADDR` | The socket address to listen on | refuses to start |
+| `PREFIX_BIND_ADDR` | The socket address to listen on; a loopback one with `Listen::Loopback` | refuses to start |
 | `PREFIX_TRUSTED_PROXIES` | Reverse proxies whose `X-Forwarded-For` header is believed: comma-separated addresses or CIDR networks | no proxy is believed |
 | `PREFIX_LOG` | A tracing filter for the log on stderr, such as `info` | refuses to start |
 
