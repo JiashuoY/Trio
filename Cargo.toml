@@ -1,0 +1,51 @@
+[workspace]
+members = [
+    "crates/trio-core",
+    "crates/trio-audit",
+    "crates/trio-identity",
+    "crates/trio-guard",
+    "crates/trio",
+]
+# Profiles are applications built on Trio, each its own workspace.
+exclude = ["profiles/template"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "AGPL-3.0-only"
+repository = "https://github.com/JiashuoY/trio"
+
+[workspace.dependencies]
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
+base64 = "0.22"
+getrandom = "0.4"
+http-body = "1"
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+rsa = { version = "0.9", features = ["getrandom", "pem"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["json", "macros", "postgres", "runtime-tokio"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
+trio-core = { path = "crates/trio-core", version = "0.1.0" }
+trio-audit = { path = "crates/trio-audit", version = "0.1.0" }
+trio-identity = { path = "crates/trio-identity", version = "0.1.0" }
+trio-guard = { path = "crates/trio-guard", version = "0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+# Test sign-ins generate an RSA key; an unoptimized prime search takes too long.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3

@@ -1,2 +1,277 @@
-# trio
-Trio is a business management platform written in rust
+# Trio
+
+**The open-source business collaboration tool, written in Rust.**
+
+Download Trio, write your own rules for accounting, finance, and everything else your business runs on, and bring your business together in one place with an overview of all of it.
+
+Each set of rules is a module: it describes what it is responsible for and brings the API of its features, and Trio runs the modules together, serves the catalog of what is installed, and refuses modules that clash. Trio does not ship accounting or finance rules; you write the ones your business needs.
+
+Trio runs your modules behind a **hardened core**: mandatory sign-in through any OpenID Connect provider, server-side sessions, an append-only audit trail, and, when you turn them on, request limits per client and switches that take a module, or the whole application, offline.
+
+Trio holds mechanism only. It has no policy values and no defaults: how long a session lasts, how large an audit event may be, how many requests a client may send, all of it is yours to choose. You choose them in a **profile**, a small Rust crate linked with Trio at compile time. A value you have not chosen stops the build.
+
+## Status
+
+Pre-alpha. The interfaces change in any commit until 1.0.
+
+## Quick start
+
+An application is Trio plus a profile. Start from the template profile in [`profiles/template`](profiles/template), where every value is blank:
+
+```sh
+cp -R profiles/template profiles/acme
+```
+
+1. In `profiles/acme/Cargo.toml`, rename the package, such as `name = "acme"`.
+2. In `profiles/acme/src/main.rs`, replace every `compile_error!(…)` with your own value. Each one says what to choose, and the comments above it say what the value means, its unit, and, where a protection may be off, what leaving it off means.
+3. Add your modules in `app()`.
+4. Build. Until every value is chosen, the build fails and lists each blank left, such as `error: choose how long a session lasts`.
+
+```sh
+cargo build --locked --manifest-path profiles/acme/Cargo.toml
+```
+
+A profile is its own Cargo workspace, so a copy builds wherever it sits in the checkout. The template's `Cargo.lock` pins the dependency versions Trio is tested with. When the application starts, Trio checks that the values hold together, such as an idle timeout no longer than the session lifetime, or audit caps with room for the events Trio records itself, and refuses to start with a message naming the value when they do not.
+
+To try it, run PostgreSQL and a development Keycloak with the realm in [`tools/keycloak/trio-realm.json`](tools/keycloak/trio-realm.json). The realm is for development only: its passwords and secrets are public.
+
+```sh
+docker run -d --name trio-postgres -p 127.0.0.1:5432:5432 \
+  -e POSTGRES_USER=trio -e POSTGRES_PASSWORD=trio postgres:16
+docker run -d --name trio-keycloak -p 127.0.0.1:8180:8080 \
+  -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
+  -v "$PWD/tools/keycloak:/opt/keycloak/data/import:ro" \
+  quay.io/keycloak/keycloak:26.0 start-dev --import-realm
+```
+
+Then serve your application, with the environment prefix your profile chose (`ACME` here):
+
+```sh
+export ACME_OIDC_ISSUER=http://127.0.0.1:8180/realms/trio
+export ACME_OIDC_CLIENT_ID=trio
+export ACME_OIDC_CLIENT_SECRET=test-only-trio-client-secret
+export ACME_ADMIN_GROUP=/trio-administrators
+export ACME_DATABASE_URL=postgres://trio:trio@127.0.0.1:5432/postgres
+export ACME_DATABASE_MAX_CONNECTIONS=<your pool size>
+export ACME_BIND_ADDR=127.0.0.1:8000
+export ACME_PUBLIC_URL=http://127.0.0.1:8000
+export ACME_LOG=<your log filter, such as info>
+cargo run --locked --manifest-path profiles/acme/Cargo.toml -- serve
+```
+
+Open <http://127.0.0.1:8000/auth/sign-in> and sign in as `ada` (password `test-only-ada-password`, an administrator) or `ben` (`test-only-ben-password`, a member). The realm also has the client `trio-test-service` (secret `test-only-service-secret`) for trying a service account.
+
+The program a profile builds understands `serve`, `help`, and `--version`.
+
+## Modules
+
+```rust
+use axum::{Router, routing::get};
+use trio_core::{App, Module, Status};
+
+const GREETINGS: Module = Module {
+    id: "greetings",
+    name: "Greetings",
+    summary: "Says hello.",
+    status: Status::Active,
+    requirements: &[],
+    api_prefix: Some("/api/v1/greetings"),
+};
+
+let app = App::new().module(GREETINGS, Router::new().route("/", get(|| async { "hello" })));
+```
+
+A profile returns its modules from `Profile::app`. A module that keeps records brings its schema with `App::storage`. Its handlers take the `trio_core::Store` as an extractor to reach that schema, the `trio_core::Actor` to know who is acting, and the `trio_audit::Audit` to record what they change, in the same transaction as the change. The [`trio` crate documentation](crates/trio/src/lib.rs) has a complete module.
+
+Trio refuses modules that do not fit together: duplicate or malformed IDs, IDs longer than 63 characters (the longest PostgreSQL schema name), overlapping prefixes, a prefix Trio serves itself, an active module without routes, or a planned one with routes.
+
+`cargo run --example minimal` serves a module alone, without sign-in, for experiments: `App::build` skips the hardened core. Anything you deploy runs behind it.
+
+## Hardened core
+
+### What is always on
+
+- **Nobody is served without signing in**, in development too. Every path except `/health/live` and `/auth/*` answers 401 to an anonymous request, unknown paths included. The application refuses to start without an OpenID Connect issuer. No setting turns sign-in off.
+- **Two roles.** A person is an administrator when the provider puts them in the administrators group; everyone else is a member. Applications add their own authorization on top: handlers take the acting [`Actor`](crates/trio-core/src/actor.rs) as an extractor.
+- **Server-side sessions that end.** The session cookie is `HttpOnly` and `SameSite=Lax` (and `Secure` over HTTPS); the database stores only its SHA-256 digest. A session ends at the profile's session lifetime, after the profile's idle timeout without a request, or at once when an administrator revokes it. A request that changes data from another origin is refused.
+- **Service accounts.** Programs call the application with client-credentials bearer tokens, checked against the provider's keys for issuer, audience, and expiry. An administrator registers each client first; service accounts are always members.
+- **Storage.** PostgreSQL, one schema per module named after its ID with underscores, applied at start in module order. Trio's own tables live in `trio_identity`, `trio_audit`, and `trio_guard`. A schema whose SQL changed is refused: pre-alpha, there are no migrations.
+- **Audit trail.** Append-only events: who, when, from which client address, the action, the target, the outcome (`changed` or `refused`), and a JSON detail. Changes are recorded in the same transaction as the change itself; refused changes are recorded by a layer, which never changes the response. Administrators read it through the API. No setting turns it off.
+- **Bounded requests and connections.** A handler reads at most the profile's largest request body; a larger one answers 413. A request waits for a database connection at most the profile's acquire timeout.
+
+### What is off unless the profile turns it on
+
+- **Request limits.** A token bucket per client: the signed-in person, or the client address for anonymous requests (an IPv6 address counts as its network of the profile's prefix length). Forged credentials are throttled per client address before they reach the database, while credentials that authenticated recently still pass. Floods get 429 with `Retry-After`; requests past the timeout get 408. Administrators change the limits live, within the profile's bounds. `/health/live` is never limited and never reads a credential. Off, there are no rate limits, no request timeout, no refusal wait, and no limit endpoints.
+- **Switches and lockdown.** An administrator switches a module off by its ID, with a reason: its API answers members 403 with that reason. Lockdown does the same for every module. Administrators always pass, and Trio's own routes (sign-in, session, health, catalog, switches) are never switched off. Off, no module can be switched off and there are no switch endpoints.
+
+Limits and switches are stored in `trio_guard` and reread by every process at each one's refresh interval. A stored row that falls outside the profile's bounds, or is otherwise unusable, is ignored with a warning, and the last valid settings stay in force. A stored switch or lockdown reason longer than the profile allows stays in force, cut to the longest allowed.
+
+Each request meets the layers in a fixed order: request limits, authentication, limits for the signed-in actor, switches, then the audit layer next to the handlers.
+
+## Profile
+
+A profile implements [`trio::Profile`](crates/trio/src/lib.rs). Every method is required; none has a default body.
+
+| Method | Gives |
+|---|---|
+| `name` | The application's name, shown in the banner, the help, and the log |
+| `env_prefix` | The prefix of its environment variables: an uppercase ASCII letter, then uppercase ASCII letters, digits, and underscores |
+| `app` | Its modules |
+| `session_policy` | A `SessionPolicy` |
+| `audit_policy` | An `AuditPolicy` |
+| `guard_policy` | A `GuardPolicy` |
+| `service_policy` | A `ServicePolicy` |
+
+Its `main` is one line: `fn main() -> ExitCode { trio::main(MyProfile) }`.
+
+### `SessionPolicy`: always on, every value required
+
+| Field | Meaning |
+|---|---|
+| `session_lifetime` | The longest a session lasts, however it is used. Whole seconds, at least one |
+| `idle_timeout` | How long a session lasts without a request. Whole seconds, at least one, and no longer than the session lifetime |
+| `sign_in_attempt_lifetime` | How long a person may take to sign in at the provider. Whole seconds, at least one |
+| `provider_key_lifetime` | How long the provider's signing keys are trusted before they are read again. Above zero |
+| `provider_key_min_refresh` | The shortest wait between two reads of the provider's keys, so tokens naming unknown keys cannot flood the provider. Above zero and shorter than the key lifetime |
+| `provider_request_timeout` | How long a request to the provider may take. Above zero |
+| `token_clock_leeway` | How far the clocks of the application and the provider may disagree when a token's times are checked. May be zero |
+| `max_return_to_chars` | The longest page, in characters, sign-in may be asked to return to afterwards. At least one |
+| `service_account_use_precision` | How precisely a service account's last use is kept: a request writes it again only once this has passed. Zero writes it at every request |
+
+The lengths in whole seconds, and the precision of a service account's last use, are at most 210,866,803,200 seconds, the time between the earliest time PostgreSQL holds and 1970, so the database can always compare times with them.
+
+### `AuditPolicy`: always on, every value required
+
+| Field | Meaning |
+|---|---|
+| `events_per_read` | The most events one read of the audit trail returns, and what a read that asks for no number returns at most. At least one |
+| `max_target_chars` | The longest target an event keeps, in characters. A change with a longer target is refused; a refusal's target is cut to fit. Long enough for Trio's own targets: a person ID, a service account's client ID (255 characters), and, with switches on, a module ID |
+| `max_detail_bytes` | The largest detail an event keeps, in bytes of JSON. A change with a larger detail is refused; a refusal's message is cut to the longest that fits. Large enough for Trio's own details: a refusal's code and message even when empty, a service account's name, and, with switches on, the longest switch reason |
+| `max_refusal_body_bytes` | The largest body of a 403 answer the audit trail reads for its code and message, in bytes. A larger body passes through unread. At least one |
+
+### `GuardPolicy`: each protection off unless given
+
+| Field | Meaning |
+|---|---|
+| `limits` | `Some(LimitPolicy)` turns request limits on; `None` leaves them off |
+| `switches` | `Some(SwitchPolicy)` turns module switches and lockdown on; `None` leaves them off |
+
+`LimitPolicy`, when limits are on. The initial values are what a new database starts with; administrators change them live within the bounds.
+
+| Field | Meaning |
+|---|---|
+| `initial_requests_per_minute` | Requests each client may send a minute. 1 to `max_requests_per_minute` |
+| `initial_request_timeout_seconds` | How long a request may run, in seconds. 1 to `max_request_timeout_seconds` |
+| `initial_refusal_wait_seconds` | How long a refused client stays refused, in seconds; 0 for no wait. 0 to `max_refusal_wait_seconds` |
+| `max_requests_per_minute` | The most requests a minute an administrator may allow. At least one |
+| `max_request_timeout_seconds` | The longest request timeout an administrator may set, in seconds. At least one |
+| `max_refusal_wait_seconds` | The longest refusal wait an administrator may set, in seconds. May be zero |
+| `burst_seconds` | How many seconds of a client's allowance its bucket holds, so a burst passes. At least one |
+| `bucket_idle` | How long a client must have been idle, and out of any refusal wait, before its bucket may be forgotten; idle clients are also looked for at most this often, unless the number of clients has doubled. Above zero |
+| `bucket_prune_above` | How many client buckets are remembered before idle ones are looked for. At least one |
+| `max_clients` | The most client buckets remembered, so a flood from many addresses costs bounded memory. Above `bucket_prune_above` |
+| `recent_authentication` | How long a credential counts as recently authenticated, so it passes the throttle on failed credentials from its client address. Above zero |
+| `max_recent_credentials` | The most recently authenticated credentials remembered. At least one |
+| `ipv6_client_prefix_bits` | How many leading bits of an IPv6 client address name one client. 1 to 128 |
+| `max_refused_reported` | The most refused clients the report of refusals keeps. At least one |
+| `refresh_interval` | How often every process rereads the stored limits. Above zero |
+
+`SwitchPolicy`, when switches are on:
+
+| Field | Meaning |
+|---|---|
+| `max_reason_chars` | The longest reason a module switch or lockdown keeps, in characters. At least one |
+| `refresh_interval` | How often every process rereads the stored switches and lockdown. Above zero |
+
+### `ServicePolicy`: always on, every value required
+
+| Field | Meaning |
+|---|---|
+| `max_request_body_bytes` | The largest request body a handler reads, in bytes; a larger one answers 413. At least one |
+| `database.acquire_timeout` | How long a request may wait for a database connection, opening one included. Above zero |
+| `database.connection_idle_timeout` | How long an unused connection stays open: `Some` above zero, or `None` to keep it open |
+| `database.connection_max_lifetime` | How long a connection is used before it is replaced: `Some` above zero, or `None` to keep it while it works |
+
+## Configuration
+
+Where and how the application runs is read from environment variables named after the profile's prefix: with the prefix `ACME`, `PREFIX_DATABASE_URL` below is `ACME_DATABASE_URL`.
+
+| Variable | Meaning | Without it |
+|---|---|---|
+| `PREFIX_OIDC_ISSUER` | The OpenID Connect issuer people sign in through | refuses to start |
+| `PREFIX_OIDC_CLIENT_ID` | The application's client ID at the provider | refuses to start |
+| `PREFIX_OIDC_CLIENT_SECRET` | The application's client secret at the provider | refuses to start |
+| `PREFIX_ADMIN_GROUP` | The provider group whose members are administrators, as the provider writes it in the `groups` claim | refuses to start |
+| `PREFIX_PUBLIC_URL` | The address people open the application at; sign-in returns there | refuses to start |
+| `PREFIX_DATABASE_URL` | The PostgreSQL database | refuses to start |
+| `PREFIX_DATABASE_MAX_CONNECTIONS` | The most database connections the application opens, at least 1 | refuses to start |
+| `PREFIX_BIND_ADDR` | The socket address to listen on | refuses to start |
+| `PREFIX_TRUSTED_PROXIES` | Reverse proxies whose `X-Forwarded-For` header is believed: comma-separated addresses or CIDR networks | no proxy is believed |
+| `PREFIX_LOG` | A tracing filter for the log on stderr, such as `info` | refuses to start |
+
+The client address used for limits and the audit trail is the TCP peer. Behind a reverse proxy, list the proxy in `PREFIX_TRUSTED_PROXIES`: for a request from a trusted proxy, the client address is the rightmost `X-Forwarded-For` entry that is not a trusted proxy. Without it every client shares the proxy's address.
+
+### Provider setup
+
+Any OpenID Connect provider works. Register the application as a confidential client that:
+
+- uses the authorization code flow with PKCE `S256` and `client_secret_basic`;
+- redirects to `{PREFIX_PUBLIC_URL}/auth/callback` after sign-in, and to `{PREFIX_PUBLIC_URL}/auth/signed-out` after sign-out;
+- puts a `groups` claim with the person's groups in the ID token.
+
+For each program that calls the application, register a client with client credentials whose access tokens name the application's client ID in their audience, then register its client ID through `PUT /api/v1/trio/identity/service-accounts/{client_id}`.
+
+## Endpoints
+
+| Path | Who | Serves |
+|---|---|---|
+| `GET /health/live` | anyone | Liveness check, never limited |
+| `GET /api/v1/modules`, `/api/v1/modules/{id}` | signed in | The module catalog |
+| `GET /auth/sign-in?return_to=` | anyone | Starts signing in |
+| `GET /auth/callback` | anyone | The provider's redirect back |
+| `POST /auth/sign-out`, `GET /auth/signed-out` | anyone | Signing out |
+| `GET /api/v1/trio/identity/me` | signed in | Who you are, your role and session |
+| `GET /api/v1/trio/identity/people` | administrators | People and their open sessions |
+| `DELETE /api/v1/trio/identity/people/{id}/sessions` | administrators | Revokes a person's sessions |
+| `GET, PUT, DELETE /api/v1/trio/identity/service-accounts[/{client_id}]` | administrators | Service accounts |
+| `GET /api/v1/trio/audit/events` | administrators | The audit trail, filtered by `actor_id`, `target`, `action`, `outcome`, paged by `before` and `limit` |
+| `GET, PUT /api/v1/trio/guard/limits` | administrators | Request limits and their bounds; with limits on |
+| `GET /api/v1/trio/guard/refusals` | administrators | Clients the limits refused; with limits on |
+| `GET /api/v1/trio/guard/switches`, `PUT .../switches/{module_id}` | administrators | Module switches; with switches on |
+| `GET, PUT /api/v1/trio/guard/lockdown` | administrators | Lockdown; with switches on |
+| `GET /api/v1/trio/guard/switched-off` | signed in | What is switched off, and whether it applies to you; with switches on |
+| each module's prefix | signed in | That module's routes |
+
+Errors share one JSON envelope with a stable machine code and an English message:
+
+```json
+{"error": {"code": "module_switched_off", "message": "The Greetings module is switched off: Counting stock", "details": {"module_id": "greetings", "reason": "Counting stock"}}}
+```
+
+## Develop
+
+The toolchain is pinned in `rust-toolchain.toml`.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-targets --all-features
+cargo test --locked --workspace --doc
+python3 tools/license_check.py
+python3 tools/cla_check.py origin/main HEAD
+tools/check_template.sh
+```
+
+Tests that need PostgreSQL read `TRIO_TEST_DATABASE_URL`, such as `postgres://trio:trio@127.0.0.1:5432/postgres`, and fail without it. Each test creates a fresh database and drops it afterwards, and signs people in against an in-process OpenID Connect provider, so no Keycloak is needed. The tests use made-up policy values, defined only in test code, behind `cfg(test)` or the engines' `testing` feature; they are not a recommendation, and no profile assembled from them ships.
+
+`tools/check_template.sh` checks that the template profile's lockfile matches the workspace's, that the template stops the build at every blank, and that copies with every blank filled build and hold together, both with request limits and switches on and with them off. After changing `Cargo.lock`, refresh the template's with `tools/check_template.sh --update-lock`.
+
+## Contributing
+
+Read [the decisions](docs/decisions.md) first. Every contributor accepts the [Trio Contributor License Agreement](CLA.md) once, by adding a line to [CLA-SIGNATURES](CLA-SIGNATURES); [CONTRIBUTING.md](CONTRIBUTING.md) explains how.
+
+## License
+
+Licensed under the [GNU Affero General Public License, version 3](LICENSE) (`AGPL-3.0-only`). If you distribute software built on Trio, or let people use it over a network, you must offer its complete source, your modules and profile included, under the same license.
+
+To build closed-source software on Trio, ask the project owner for a commercial license.
