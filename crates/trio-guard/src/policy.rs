@@ -1,5 +1,5 @@
-//! The guard's policy: whether request limits and module switches are on, and the
-//! values they keep to. Both are off unless the application turns them on.
+//! The guard's policy: whether request limits, module switches, and lockdown are on,
+//! and the values they keep to. Each is off unless the application turns it on.
 
 use std::time::Duration;
 
@@ -9,16 +9,18 @@ use trio_core::MAX_MODULE_ID_CHARS;
 
 use crate::{Protection, Settings};
 
-/// What the guard does. Request limits and module switches can safely be off, so each
-/// is off unless the application gives its policy. Trio holds no values of its own and
-/// has no defaults.
+/// What the guard does. Request limits, module switches, and lockdown are each an
+/// option that can safely be off, so each is off unless the application gives its
+/// policy. Trio holds no values of its own and has no defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuardPolicy {
     /// Rate limits per client, the request timeout, and the refusal wait; off when
     /// `None`.
     pub limits: Option<LimitPolicy>,
-    /// Module switches and lockdown; off when `None`.
+    /// Module switches; off when `None`.
     pub switches: Option<SwitchPolicy>,
+    /// Lockdown, which switches every module off at once; off when `None`.
+    pub lockdown: Option<LockdownPolicy>,
 }
 
 /// The request limits: the settings a new database starts with, the bounds within which
@@ -69,13 +71,23 @@ pub struct LimitPolicy {
     pub refresh_interval: Duration,
 }
 
-/// Module switches and lockdown.
+/// Module switches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwitchPolicy {
-    /// The longest reason a module switch or lockdown keeps, in characters.
+    /// The longest reason a module switch keeps, in characters.
     pub max_reason_chars: usize,
-    /// How often every process reads the stored switches and lockdown again, so a
-    /// change made through one process applies in all of them.
+    /// How often every process reads the stored switches again, so a change made
+    /// through one process applies in all of them.
+    pub refresh_interval: Duration,
+}
+
+/// Lockdown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockdownPolicy {
+    /// The longest reason lockdown keeps, in characters.
+    pub max_reason_chars: usize,
+    /// How often every process reads the stored lockdown again, so a change made
+    /// through one process applies in all of them.
     pub refresh_interval: Duration,
 }
 
@@ -88,12 +100,29 @@ impl GuardPolicy {
         if let Some(limits) = &self.limits {
             limits.problems(&mut problems);
         }
-        if let Some(switches) = &self.switches {
-            if switches.max_reason_chars == 0 {
-                problems.push("switches.max_reason_chars must be at least 1".to_owned());
+        let reasons = [
+            (
+                "switches",
+                self.switches
+                    .as_ref()
+                    .map(|switches| (switches.max_reason_chars, switches.refresh_interval)),
+            ),
+            (
+                "lockdown",
+                self.lockdown
+                    .as_ref()
+                    .map(|lockdown| (lockdown.max_reason_chars, lockdown.refresh_interval)),
+            ),
+        ];
+        for (option, values) in reasons {
+            let Some((max_reason_chars, refresh_interval)) = values else {
+                continue;
+            };
+            if max_reason_chars == 0 {
+                problems.push(format!("{option}.max_reason_chars must be at least 1"));
             }
-            if switches.refresh_interval.is_zero() {
-                problems.push("switches.refresh_interval must be above zero".to_owned());
+            if refresh_interval.is_zero() {
+                problems.push(format!("{option}.refresh_interval must be above zero"));
             }
         }
         if problems.is_empty() {
@@ -120,19 +149,27 @@ impl GuardPolicy {
             };
             audit.room_for("guard.change_limits", None, &json!(widest))?;
         }
-        if let Some(switches) = &self.switches {
-            // Reasons are not checked for control characters.
-            let detail = json!({
+        // Reasons are not checked for control characters.
+        let detail = |max_reason_chars: usize| {
+            json!({
                 "state": "off",
-                "reason": widest_text(switches.max_reason_chars, true),
-            });
-            audit.room_for("guard.switch_module", Some(MAX_MODULE_ID_CHARS), &detail)?;
-            audit.room_for("guard.lockdown", None, &detail)?;
+                "reason": widest_text(max_reason_chars, true),
+            })
+        };
+        if let Some(switches) = &self.switches {
+            audit.room_for(
+                "guard.switch_module",
+                Some(MAX_MODULE_ID_CHARS),
+                &detail(switches.max_reason_chars),
+            )?;
+        }
+        if let Some(lockdown) = &self.lockdown {
+            audit.room_for("guard.lockdown", None, &detail(lockdown.max_reason_chars))?;
         }
         Ok(())
     }
 
-    /// Made-up values for Trio's own tests, with limits and switches on. They are not a
+    /// Made-up values for Trio's own tests, with limits, switches, and lockdown on. They are not a
     /// recommendation: an application chooses its own.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
@@ -140,6 +177,7 @@ impl GuardPolicy {
         GuardPolicy {
             limits: Some(LimitPolicy::for_tests()),
             switches: Some(SwitchPolicy::for_tests()),
+            lockdown: Some(LockdownPolicy::for_tests()),
         }
     }
 }
@@ -246,6 +284,19 @@ impl SwitchPolicy {
     }
 }
 
+impl LockdownPolicy {
+    /// Made-up values for Trio's own tests. They are not a recommendation: an
+    /// application chooses its own.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn for_tests() -> LockdownPolicy {
+        LockdownPolicy {
+            max_reason_chars: 71,
+            refresh_interval: Duration::from_secs(59),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,12 +325,24 @@ mod tests {
                 max_reason_chars: audit.max_detail_bytes,
                 ..SwitchPolicy::for_tests()
             }),
+            lockdown: None,
         };
         let error = long_reasons.audit_room(&audit).unwrap_err();
-        assert!(error.contains("max_detail_bytes"), "{error}");
+        assert!(error.contains("guard.switch_module"), "{error}");
+        let long_lockdown = GuardPolicy {
+            limits: None,
+            switches: None,
+            lockdown: Some(LockdownPolicy {
+                max_reason_chars: audit.max_detail_bytes,
+                ..LockdownPolicy::for_tests()
+            }),
+        };
+        let error = long_lockdown.audit_room(&audit).unwrap_err();
+        assert!(error.contains("guard.lockdown"), "{error}");
         let off = GuardPolicy {
             limits: None,
             switches: None,
+            lockdown: None,
         };
         let tiny = AuditPolicy {
             max_target_chars: 1,
@@ -298,6 +361,7 @@ mod tests {
         let off = GuardPolicy {
             limits: None,
             switches: None,
+            lockdown: None,
         };
         assert_eq!(off.validate(), Ok(()));
         let edges = GuardPolicy {
@@ -326,6 +390,20 @@ mod tests {
                 switches: Some(SwitchPolicy {
                     refresh_interval: Duration::ZERO,
                     ..SwitchPolicy::for_tests()
+                }),
+                ..good.clone()
+            },
+            GuardPolicy {
+                lockdown: Some(LockdownPolicy {
+                    max_reason_chars: 0,
+                    ..LockdownPolicy::for_tests()
+                }),
+                ..good.clone()
+            },
+            GuardPolicy {
+                lockdown: Some(LockdownPolicy {
+                    refresh_interval: Duration::ZERO,
+                    ..LockdownPolicy::for_tests()
                 }),
                 ..good.clone()
             },

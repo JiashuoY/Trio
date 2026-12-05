@@ -20,6 +20,7 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/JiashuoY/trio"
 
 [workspace.dependencies]
+argon2 = "0.6"
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 base64 = "0.22"
 getrandom = "0.4"

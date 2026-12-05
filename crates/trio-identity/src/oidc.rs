@@ -19,7 +19,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use crate::SessionPolicy;
+use crate::OidcPolicy;
 
 /// The variable naming the provider's issuer, such as
 /// `https://sso.example.com/realms/acme`, after the profile's prefix and `_`. Required:
@@ -49,7 +49,7 @@ pub(crate) const MAX_SUBJECT_CHARS: usize = 255;
 /// The longest name Trio keeps from an ID token, as the `name` columns allow.
 pub(crate) const MAX_NAME_CHARS: usize = 200;
 /// The longest email address there can be.
-const MAX_EMAIL_CHARS: usize = 254;
+pub(crate) const MAX_EMAIL_CHARS: usize = 254;
 
 /// How Trio reaches the OpenID Connect provider. Its `Debug` output hides the client
 /// secret.
@@ -360,7 +360,7 @@ pub(crate) struct Provider {
 }
 
 impl Provider {
-    pub(crate) fn new(config: OidcConfig, policy: &SessionPolicy) -> Result<Self, String> {
+    pub(crate) fn new(config: OidcConfig, policy: &OidcPolicy) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .timeout(policy.provider_request_timeout)
             .redirect(reqwest::redirect::Policy::none())
@@ -563,8 +563,8 @@ impl Provider {
     }
 
     /// The provider's key with this ID. Keys are read again when they are
-    /// [`SessionPolicy::provider_key_lifetime`] old, or when the ID is unknown, but at
-    /// most once every [`SessionPolicy::provider_key_min_refresh`].
+    /// [`OidcPolicy::provider_key_lifetime`] old, or when the ID is unknown, but at
+    /// most once every [`OidcPolicy::provider_key_min_refresh`].
     async fn key(&self, metadata: &Metadata, kid: &str) -> Result<DecodingKey, OidcError> {
         let mut cached = self.keys.lock().await;
         if let Some((keys, read_at)) = cached.as_ref() {

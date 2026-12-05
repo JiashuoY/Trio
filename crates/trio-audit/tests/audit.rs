@@ -220,7 +220,7 @@ async fn record_refuses_malformed_changes() {
     let (_router, store, audit) = started().await;
     let actor = service("billing-robot");
     let long = "a".repeat(201);
-    let huge = json!({"text": "x".repeat(audit.policy().max_detail_bytes)});
+    let huge = json!({"text": "x".repeat(audit.policy().unwrap().max_detail_bytes)});
     for (action, detail) in [
         ("", json!({})),
         (long.as_str(), json!({})),
@@ -548,7 +548,7 @@ async fn the_trail_is_for_administrators_and_filters() {
             .map(|event| event["position"].as_i64().unwrap())
             .collect()
     };
-    let max = audit.policy().events_per_read;
+    let max = audit.policy().unwrap().events_per_read;
     let all = events(&router, "").await;
     let everything = positions(&all);
     assert_eq!(everything.len(), 5);
@@ -598,7 +598,7 @@ async fn the_trail_is_for_administrators_and_filters() {
 #[tokio::test]
 async fn a_read_returns_at_most_the_events_per_read() {
     let (router, store, audit) = started().await;
-    let max = audit.policy().events_per_read;
+    let max = audit.policy().unwrap().events_per_read;
     let mut transaction = store.write().await.unwrap();
     for index in 0..=max {
         audit
@@ -639,4 +639,41 @@ async fn a_policy_that_does_not_hold_together_is_refused() {
         .err()
         .unwrap();
     assert!(error.contains("events_per_read"), "{error}");
+}
+
+#[tokio::test]
+async fn with_the_trail_off_changes_go_through_and_nothing_is_kept() {
+    let embedded = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let store = embedded.store();
+    let audit = Audit::off();
+    assert!(audit.policy().is_none());
+    assert!(audit.store().is_none());
+    let router = App::new()
+        .module(NOTES, notes())
+        .component(TestAuthentication)
+        .component(audit)
+        .start(&store)
+        .await
+        .expect("the application starts");
+    // Handlers record their changes the same way, and the change is kept.
+    let written = Call::new(Method::POST, "/api/v1/notes")
+        .acting(&member("ada"))
+        .json(json!({"body": "first"}))
+        .send(&router)
+        .await;
+    assert_eq!(written.status, StatusCode::CREATED, "{}", written.body);
+    assert_eq!(embedded.records(NOTES_TABLE).len(), 1);
+    // A refusal answers as before, and nothing is recorded anywhere.
+    let refused = Call::new(Method::POST, "/api/v1/notes/locked")
+        .acting(&member("ada"))
+        .send(&router)
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(count(&embedded).await, 0);
+    // There is no trail to read.
+    let read = Call::new(Method::GET, EVENTS_PATH)
+        .acting(&administrator("root"))
+        .send(&router)
+        .await;
+    assert_eq!(read.status, StatusCode::NOT_FOUND);
 }

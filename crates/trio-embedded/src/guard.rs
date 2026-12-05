@@ -94,12 +94,20 @@ impl GuardStore for Embedded {
         None
     }
 
-    fn prepare<'a>(&'a self, initial: Option<&'a Settings>) -> StorageFuture<'a, ()> {
+    fn prepare<'a>(
+        &'a self,
+        initial: Option<&'a Settings>,
+        lockdown: bool,
+    ) -> StorageFuture<'a, ()> {
         Box::pin(async move {
+            if initial.is_none() && !lockdown {
+                return Ok(());
+            }
             let mut write = self.write().await?;
-            if write
-                .get_from::<SwitchRecord>(LOCKDOWN, LOCKDOWN_KEY)?
-                .is_none()
+            if lockdown
+                && write
+                    .get_from::<SwitchRecord>(LOCKDOWN, LOCKDOWN_KEY)?
+                    .is_none()
             {
                 let off = SwitchRecord::new(SwitchState::Off, "", "trio");
                 write.put_into(LOCKDOWN, LOCKDOWN_KEY, &off)?;

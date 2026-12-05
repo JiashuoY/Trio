@@ -14,7 +14,7 @@ use std::{
 
 use axum::{
     extract::{ConnectInfo, FromRequestParts, OptionalFromRequestParts},
-    http::{Extensions, HeaderMap, header, request::Parts},
+    http::{Extensions, HeaderMap, Method, header, request::Parts},
 };
 use serde::Serialize;
 
@@ -43,7 +43,7 @@ pub struct Actor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActorKind {
-    /// A person who signed in through the provider.
+    /// A person who signed in.
     Person,
     /// A program with a registered client, sending bearer tokens.
     Service,
@@ -245,6 +245,15 @@ pub const X_FORWARDED_FOR: &str = "x-forwarded-for";
 /// cookie.
 pub fn carries_credential(headers: &HeaderMap) -> bool {
     headers.contains_key(header::AUTHORIZATION) || cookie(headers, SESSION_COOKIE).is_some()
+}
+
+/// The path people sign in at. With local accounts, a `POST` there carries a password,
+/// and a refused password counts against the client address like a refused credential.
+pub const SIGN_IN_PATH: &str = "/auth/sign-in";
+
+/// Whether a request tries a password: a `POST` to [`SIGN_IN_PATH`].
+pub fn tries_password(method: &Method, path: &str) -> bool {
+    method == Method::POST && path == SIGN_IN_PATH
 }
 
 /// The value of the cookie `name` in a request's `Cookie` headers.

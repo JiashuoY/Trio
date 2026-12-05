@@ -1,5 +1,6 @@
 //! The identity API under `/api/v1/trio/identity`: who is acting, the people who signed
-//! in and their sessions, and service accounts.
+//! in and their sessions, and service accounts. The local accounts' endpoints are in the
+//! `local` module.
 
 use axum::{
     Extension, Json,
@@ -150,7 +151,10 @@ fn check_client_id(identity: &Identity, client_id: &str) -> Result<(), ApiError>
             "A client ID is 1 to 255 printable ASCII characters.",
         ));
     }
-    if client_id == identity.config().client_id {
+    let own = identity
+        .oidc()
+        .is_some_and(|oidc| oidc.provider.config.client_id == client_id);
+    if own {
         return Err(ApiError::bad_request(
             "client_id_reserved",
             "Trio's own client cannot be a service account.",

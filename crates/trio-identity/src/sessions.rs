@@ -1,10 +1,11 @@
 //! Sign-in, sessions, sign-out, and the authentication layer.
 //!
-//! `GET /auth/sign-in` starts an attempt and sends the browser to the provider;
-//! `GET /auth/callback` finishes it, records the person, and opens a server-side
-//! session held by an `HttpOnly` cookie; `POST /auth/sign-out` ends it here and at the
-//! provider. The authentication layer turns the session cookie, or a service account's
-//! bearer token, into the request's [`Actor`].
+//! With OpenID Connect, `GET /auth/sign-in` starts an attempt and sends the browser to
+//! the provider; `GET /auth/callback` finishes it, records the person, and opens a
+//! server-side session held by an `HttpOnly` cookie. With local accounts, the sign-in
+//! form opens the same session (see the `local` module). `POST /auth/sign-out` ends it,
+//! and at the provider too with OpenID Connect. The authentication layer turns the
+//! session cookie, or a service account's bearer token, into the request's [`Actor`].
 
 use std::net::IpAddr;
 
@@ -24,9 +25,9 @@ use trio_core::{
 };
 
 use crate::{
-    Identity, OidcConfig,
+    Identity,
     oidc::{Attempt, Claims, OidcError, digest, random_token},
-    store::{self, NewSession},
+    store::{self, NewSession, Person},
 };
 
 /// The cookie tying a sign-in attempt to the browser that started it.
@@ -43,19 +44,14 @@ pub(crate) struct Session {
     pub(crate) expires_at: String,
 }
 
-/// The role a person in these groups has.
-pub(crate) fn role(config: &OidcConfig, groups: &[String]) -> Role {
-    if groups.contains(&config.admin_group) {
-        Role::Administrator
-    } else {
-        Role::Member
-    }
-}
-
-/// A person as an actor.
-pub(crate) fn person(config: &OidcConfig, id: String, name: String, groups: Vec<String>) -> Actor {
+/// A person as an actor, an administrator or not as they were at sign-in.
+pub(crate) fn person(id: String, name: String, groups: Vec<String>, administrator: bool) -> Actor {
     Actor {
-        role: role(config, &groups),
+        role: if administrator {
+            Role::Administrator
+        } else {
+            Role::Member
+        },
         id,
         kind: ActorKind::Person,
         name,
@@ -64,7 +60,7 @@ pub(crate) fn person(config: &OidcConfig, id: String, name: String, groups: Vec<
 }
 
 /// Whether `id` can be a person ID: `^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$`.
-pub(crate) fn valid_person_id(id: &str) -> bool {
+pub fn valid_person_id(id: &str) -> bool {
     let mut bytes = id.bytes();
     bytes
         .next()
@@ -84,12 +80,34 @@ pub(crate) fn valid_return_to(path: &str, max_chars: usize) -> bool {
         && path.chars().count() <= max_chars
 }
 
-fn set_cookie(config: &OidcConfig, name: &str, value: &str, path: &str, seconds: i64) -> String {
-    let secure = if config.secure() { "; Secure" } else { "" };
+pub(crate) fn set_cookie(
+    identity: &Identity,
+    name: &str,
+    value: &str,
+    path: &str,
+    seconds: i64,
+) -> String {
+    let secure = if identity.config().secure() {
+        "; Secure"
+    } else {
+        ""
+    };
     format!("{name}={value}; Path={path}; HttpOnly; SameSite=Lax{secure}; Max-Age={seconds}")
 }
 
-fn with_cookies(response: impl IntoResponse, cookies: &[String]) -> Response {
+/// Refuses a page sign-in may not return to.
+pub(crate) fn return_to_refused(max_chars: usize) -> ApiError {
+    ApiError::bad_request(
+        "invalid_return_to",
+        format!(
+            "return_to must be a path of this application outside /auth/, of at most \
+             {max_chars} characters."
+        ),
+    )
+    .with_detail("max", max_chars)
+}
+
+pub(crate) fn with_cookies(response: impl IntoResponse, cookies: &[String]) -> Response {
     let mut response = response.into_response();
     for cookie in cookies {
         if let Ok(value) = HeaderValue::from_str(cookie) {
@@ -140,16 +158,10 @@ pub(crate) async fn sign_in(
         .unwrap_or_else(|| DEFAULT_RETURN_TO.to_owned());
     let max_chars = identity.policy().max_return_to_chars;
     if !valid_return_to(&return_to, max_chars) {
-        return Err(ApiError::bad_request(
-            "invalid_return_to",
-            format!(
-                "return_to must be a path of this application outside /auth/, of at most \
-                 {max_chars} characters."
-            ),
-        )
-        .with_detail("max", max_chars));
+        return Err(return_to_refused(max_chars));
     }
-    let provider = identity.provider();
+    let oidc = identity.oidc().ok_or_else(ApiError::internal)?;
+    let provider = &oidc.provider;
     let started = async {
         let attempt = Attempt::new()?;
         let metadata = provider.metadata().await?;
@@ -163,7 +175,7 @@ pub(crate) async fn sign_in(
                     nonce: attempt.nonce.clone(),
                     return_to: return_to.clone(),
                 },
-                identity.policy().sign_in_attempt_lifetime,
+                oidc.policy.sign_in_attempt_lifetime,
             )
             .await
             .map_err(|error| OidcError::Unavailable(error.to_string()))?;
@@ -173,11 +185,11 @@ pub(crate) async fn sign_in(
         Ok((url, state)) => Ok(with_cookies(
             Redirect::to(&url),
             &[set_cookie(
-                identity.config(),
+                &identity,
                 ATTEMPT_COOKIE,
                 &state,
                 "/auth",
-                identity.policy().attempt_seconds(),
+                oidc.policy.attempt_seconds(),
             )],
         )),
         Err(failure) => {
@@ -201,14 +213,14 @@ pub(crate) async fn callback(
     headers: HeaderMap,
     answer: Result<Query<Callback>, QueryRejection>,
 ) -> Response {
-    let clear_attempt = set_cookie(identity.config(), ATTEMPT_COOKIE, "", "/auth", 0);
+    let clear_attempt = set_cookie(&identity, ATTEMPT_COOKIE, "", "/auth", 0);
     match finish(&identity, client_address, &headers, answer).await {
         Ok((token, return_to)) => with_cookies(
             Redirect::to(&return_to),
             &[
                 clear_attempt,
                 set_cookie(
-                    identity.config(),
+                    &identity,
                     SESSION_COOKIE,
                     &token,
                     "/",
@@ -248,10 +260,11 @@ async fn finish(
         tracing::warn!("a sign-in answer arrived without its attempt cookie");
         return Err(sign_in_expired());
     }
+    let oidc = identity.oidc().ok_or_else(ApiError::internal)?;
     // The attempt is deleted as it is used, so a code cannot be replayed.
     let pending = identity
         .records()
-        .take_attempt(&digest(&state), identity.policy().sign_in_attempt_lifetime)
+        .take_attempt(&digest(&state), oidc.policy.sign_in_attempt_lifetime)
         .await
         .map_err(|error| {
             tracing::error!(%error, "could not read a sign-in attempt");
@@ -266,8 +279,8 @@ async fn finish(
     else {
         return Err(sign_in_expired());
     };
-    let (claims, id_token) = identity
-        .provider()
+    let (claims, id_token) = oidc
+        .provider
         .redeem(&code, &verifier, &nonce)
         .await
         .map_err(|failure| match failure {
@@ -280,7 +293,7 @@ async fn finish(
                 unavailable()
             }
         })?;
-    let token = open_session(identity, client_address, &claims, &id_token)
+    let token = open_oidc_session(identity, client_address, &claims, id_token)
         .await
         .map_err(|error| {
             tracing::error!(%error, "could not open a session");
@@ -289,15 +302,14 @@ async fn finish(
     Ok((token, return_to))
 }
 
-/// Records the person and opens their session, or refuses an account whose person ID
-/// another account already has.
-async fn open_session(
+/// Records the person the provider vouched for and opens their session. They are an
+/// administrator when the provider puts them in the administrators group.
+async fn open_oidc_session(
     identity: &Identity,
     client_address: Option<IpAddr>,
     claims: &Claims,
-    id_token: &str,
+    id_token: String,
 ) -> Result<Result<String, ApiError>, StorageError> {
-    let config = identity.config();
     let username = claims.preferred_username.clone().unwrap_or_default();
     let person_id = if valid_person_id(&username) {
         username
@@ -306,19 +318,78 @@ async fn open_session(
     };
     let name = claims.display_name().unwrap_or_else(|| person_id.clone());
     let groups = claims.groups();
+    let administrator = match identity.config() {
+        crate::SignInConfig::OpenIdConnect(config) => groups.contains(&config.admin_group),
+        crate::SignInConfig::LocalAccounts(_) => false,
+    };
+    let person = Person {
+        person_id,
+        subject: claims.sub.clone(),
+        name,
+        email: claims.email_address(),
+    };
+    open_session(
+        identity,
+        client_address,
+        person,
+        groups,
+        administrator,
+        id_token,
+        Vouched::Provider,
+    )
+    .await
+}
 
+/// Who vouched for a person whose session opens.
+pub(crate) enum Vouched<'a> {
+    /// The OpenID Connect provider.
+    Provider,
+    /// The password of a local account, checked against this hash outside the
+    /// transaction that opens the session, since hashing takes long.
+    Password {
+        /// The hash the password matched.
+        hash: &'a str,
+    },
+}
+
+/// Records the person and opens their session, or refuses an account whose person ID
+/// another account already has. Returns the session token the browser holds.
+///
+/// A password vouches only while its account stays as it was checked: the account is
+/// read again in the transaction that opens the session and held until it commits, and
+/// a session opens only if the account is still enabled with the same hash. A new
+/// password or a disabled account, committed between the check and the session, thus
+/// refuses the sign-in; one committed after it ends the session with the others.
+pub(crate) async fn open_session(
+    identity: &Identity,
+    client_address: Option<IpAddr>,
+    person: Person,
+    groups: Vec<String>,
+    administrator: bool,
+    id_token: String,
+    vouched: Vouched<'_>,
+) -> Result<Result<String, ApiError>, StorageError> {
+    let person_id = person.person_id.clone();
+    let name = person.name.clone();
     let mut transaction = identity.store().begin().await?;
+    if let Vouched::Password { hash } = vouched {
+        let held = identity
+            .records()
+            .hold_account(&mut *transaction, &person_id)
+            .await?;
+        let unchanged =
+            held.is_some_and(|account| account.enabled && account.password_hash == hash);
+        if !unchanged {
+            tracing::info!(
+                %person_id,
+                "refused a password sign-in: the account changed while the password was checked"
+            );
+            return Ok(Err(crate::local::sign_in_refused()));
+        }
+    }
     let recorded = identity
         .records()
-        .record_sign_in(
-            &mut *transaction,
-            &store::Person {
-                person_id: person_id.clone(),
-                subject: claims.sub.clone(),
-                name: name.clone(),
-                email: claims.email_address(),
-            },
-        )
+        .record_sign_in(&mut *transaction, &person)
         .await?;
     // The subject signed in before, perhaps a moment ago in another browser, or another
     // account already has this person ID.
@@ -338,13 +409,14 @@ async fn open_session(
                 token_digest: digest(&token),
                 person_id: person_id.clone(),
                 groups: groups.clone(),
-                id_token: id_token.to_owned(),
+                administrator,
+                id_token,
             },
             identity.policy().session_lifetime,
             identity.policy().idle_timeout,
         )
         .await?;
-    let actor = person(config, person_id.clone(), name, groups);
+    let actor = self::person(person_id.clone(), name, groups, administrator);
     identity
         .audit()
         .record(
@@ -363,13 +435,14 @@ async fn open_session(
     Ok(Ok(token))
 }
 
-/// Ends the session here and sends the browser to end the provider's session too.
+/// Ends the session here and, with OpenID Connect, sends the browser to end the
+/// provider's session too.
 pub(crate) async fn sign_out(
     State(identity): State<Identity>,
     ClientAddress(client_address): ClientAddress,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let clear = set_cookie(identity.config(), SESSION_COOKIE, "", "/", 0);
+    let clear = set_cookie(&identity, SESSION_COOKIE, "", "/", 0);
     let mut target = "/auth/signed-out".to_owned();
     if let Some(token) = cookie(&headers, SESSION_COOKIE) {
         let mut transaction = identity.store().begin().await.map_err(ApiError::storage)?;
@@ -382,10 +455,11 @@ pub(crate) async fn sign_out(
             person_id,
             name,
             groups,
+            administrator,
             id_token,
         }) = ended
         {
-            let actor = person(identity.config(), person_id.clone(), name, groups);
+            let actor = person(person_id.clone(), name, groups, administrator);
             identity
                 .audit()
                 .record(
@@ -402,7 +476,9 @@ pub(crate) async fn sign_out(
                 .map_err(ApiError::storage)?;
             transaction.commit().await.map_err(ApiError::storage)?;
             tracing::info!(%person_id, "signed out");
-            if let Some(url) = identity.provider().end_session_url(&id_token).await {
+            if let Some(oidc) = identity.oidc()
+                && let Some(url) = oidc.provider.end_session_url(&id_token).await
+            {
                 target = url;
             }
         }
@@ -427,14 +503,13 @@ pub(crate) async fn authenticate(
     if request.uri().path() == LIVENESS_PATH {
         return next.run(request).await;
     }
-    let config = identity.config();
     let changes = !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
     );
     if changes
         && let Some(origin) = request.headers().get(header::ORIGIN)
-        && origin.to_str().ok() != Some(config.origin().as_str())
+        && origin.to_str().ok() != Some(identity.config().origin().as_str())
     {
         return ApiError::forbidden(
             "cross_origin_request",
@@ -492,8 +567,12 @@ pub(crate) fn service_actor_id(client_id: &str) -> String {
 /// The service account an access token names. An invalid token answers 401; a valid
 /// one for a client no administrator registered answers 403.
 async fn service_actor(identity: &Identity, token: &str) -> Result<Actor, ApiError> {
-    let client_id = identity
-        .provider()
+    // With local accounts there are no service accounts, so no token is valid.
+    let Some(oidc) = identity.oidc() else {
+        return Err(access_token_invalid());
+    };
+    let client_id = oidc
+        .provider
         .verify_access_token(token)
         .await
         .map_err(|failure| {
@@ -504,7 +583,7 @@ async fn service_actor(identity: &Identity, token: &str) -> Result<Actor, ApiErr
     // write at every request.
     let name = identity
         .records()
-        .use_service_account(&client_id, identity.policy().service_account_use_precision)
+        .use_service_account(&client_id, oidc.policy.service_account_use_precision)
         .await
         .map_err(ApiError::storage)?;
     let Some(name) = name else {
@@ -537,10 +616,10 @@ async fn session_actor(
     Ok(session.map(|session| {
         (
             person(
-                identity.config(),
                 session.person_id,
                 session.name,
                 session.groups,
+                session.administrator,
             ),
             Session {
                 email: session.email,

@@ -1,14 +1,17 @@
-//! Trio as one bootable service: an application's modules behind the hardened core.
+//! Trio as one bootable service: an application's modules behind Trio's core and the
+//! hardening options the application turns on.
 //!
-//! The hardened core puts every application behind mandatory OpenID Connect sign-in,
-//! keeps an append-only audit trail, and can limit requests per client and let
-//! administrators switch modules off or lock the whole application down.
+//! The core puts every application behind mandatory sign-in, through an OpenID Connect
+//! provider or with local accounts, as the application chooses. Around it, four
+//! hardening options can each be turned on: an append-only audit trail, request limits
+//! per client, module switches that let administrators switch a module off, and
+//! lockdown, which switches the whole application off at once.
 //!
 //! Trio holds mechanism only. An application is Trio plus a [`Profile`], linked at
-//! compile time, that names the application and gives every policy value: how long
-//! sessions last, the audit trail's size caps, and whether request limits and module
-//! switches are on and with which values. Trio has no values of its own and no
-//! defaults, and has no binary: a profile's `main` is one line, [`main`].
+//! compile time, that names the application and gives every policy value: how people
+//! sign in, how long sessions last, and which hardening options are on with which
+//! values. Trio has no values of its own and no defaults: an option the profile does
+//! not turn on is off. Trio has no binary: a profile's `main` is one line, [`main`].
 //!
 //! The profile also chooses at compile time where the records are kept, with
 //! [`Profile::storage`] and the matching feature of this crate: `embedded` keeps them in
@@ -17,9 +20,9 @@
 //!
 //! The profile assembles its application on the started service, with the storage,
 //! the sign-in configuration, and the address it listens on at hand, so its modules
-//! can load what they need before the first request. The hardened core comes either
-//! from Trio's engines, built from the profile's policies, or from components the
-//! application brings itself; either way a component must authenticate every request.
+//! can load what they need before the first request. The components around the modules
+//! come either from Trio, built from the profile's policies, or from the application
+//! itself; either way a component must authenticate every request.
 //!
 //! A module's handlers take their storage adapter as an extractor to reach the
 //! module's records, the [`Actor`](trio_core::Actor) to know who is acting, and the
@@ -32,7 +35,7 @@
 //! use std::process::ExitCode;
 //!
 //! use axum::{Router, http::StatusCode, routing::post};
-//! use trio::{AssembleFuture, Assembly, HardenedCore, Profile, ServicePolicy, Storage};
+//! use trio::{AssembleFuture, Assembly, Components, Profile, ServicePolicy, Storage};
 //! use trio_audit::Audit;
 //! use trio_core::{Actor, ApiError, App, ClientAddress, Module, Status};
 //! use trio_embedded::Embedded;
@@ -91,12 +94,12 @@
 //!     }
 //!
 //!     // Every policy value is the application's own choice; Trio offers none.
-//!     fn hardened_core(&self) -> HardenedCore {
-//!         todo!("choose the audit trail's caps, the sessions, and the request limits")
+//!     fn components(&self) -> Components {
+//!         todo!("choose how people sign in, the sessions, and the hardening options")
 //!     }
 //!
 //!     fn service_policy(&self) -> ServicePolicy {
-//!         todo!("choose the largest request body and where to listen")
+//!         todo!("choose the largest request body, where to listen, and the proxies")
 //!     }
 //! }
 //!
@@ -107,8 +110,10 @@
 //! ```
 //!
 //! `serve` reads its configuration from environment variables named after the
-//! profile's prefix and refuses to start without an OpenID Connect issuer or the
-//! storage: Trio serves nobody who has not signed in, in development too.
+//! profile's prefix and refuses to start without the sign-in configuration or the
+//! storage: Trio serves nobody who has not signed in, in development too. With local
+//! accounts, `add-administrator` creates the first administrator, who creates the other
+//! accounts through the identity API.
 
 // Built without a storage adapter, as for its own documentation, the crate has no
 // `Storage` to choose, so whatever follows that choice cannot be reached.
@@ -118,14 +123,20 @@
 )]
 
 use std::{
-    future::Future, io, net::SocketAddr, pin::Pin, process::ExitCode, str::FromStr, sync::Arc,
+    future::Future,
+    io::{self, BufRead, IsTerminal},
+    net::SocketAddr,
+    pin::Pin,
+    process::ExitCode,
+    str::FromStr,
+    sync::Arc,
 };
 
 use axum::{Router, extract::DefaultBodyLimit};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 use trio_audit::{Audit, AuditStore};
-use trio_core::{App, StartError, Store, TrustedProxies};
+use trio_core::{Actor, ActorKind, App, Role, StartError, Store, TrustedProxies};
 use trio_guard::{Guard, GuardStore};
 use trio_identity::{Identity, IdentityStore};
 
@@ -135,10 +146,11 @@ pub use trio_embedded::EmbeddedPolicy;
 pub use trio_postgres::PoolPolicy;
 
 pub use trio_audit::AuditPolicy;
-pub use trio_guard::{GuardPolicy, LimitPolicy, SwitchPolicy};
+pub use trio_guard::{GuardPolicy, LimitPolicy, LockdownPolicy, SwitchPolicy};
 pub use trio_identity::{
-    ADMIN_GROUP_VARIABLE, CLIENT_ID_VARIABLE, CLIENT_SECRET_VARIABLE, ISSUER_VARIABLE, OidcConfig,
-    PUBLIC_URL_VARIABLE, SessionPolicy, variable_name,
+    ADMIN_GROUP_VARIABLE, AccountInput, CLIENT_ID_VARIABLE, CLIENT_SECRET_VARIABLE,
+    ISSUER_VARIABLE, LocalAccountConfig, LocalAccountPolicy, OidcConfig, OidcPolicy,
+    PUBLIC_URL_VARIABLE, SessionPolicy, SignIn, SignInConfig, SignInKind, variable_name,
 };
 
 /// The future [`Profile::assemble`] returns: the application, or why it could not be
@@ -150,17 +162,17 @@ pub type AssembleFuture<'a> = Pin<Box<dyn Future<Output = Result<App, String>> +
 #[derive(Clone, Debug)]
 pub struct Assembly {
     store: Store,
-    oidc: OidcConfig,
+    sign_in: Option<SignInConfig>,
     address: SocketAddr,
 }
 
 impl Assembly {
     /// What [`serve`] hands a profile; for tests and embedding applications that
     /// assemble a profile's application themselves.
-    pub fn new(store: Store, oidc: OidcConfig, address: SocketAddr) -> Assembly {
+    pub fn new(store: Store, sign_in: Option<SignInConfig>, address: SocketAddr) -> Assembly {
         Assembly {
             store,
-            oidc,
+            sign_in,
             address,
         }
     }
@@ -171,9 +183,10 @@ impl Assembly {
         &self.store
     }
 
-    /// How people sign in.
-    pub fn oidc(&self) -> &OidcConfig {
-        &self.oidc
+    /// How people sign in: with Trio's components, or with the application's own when
+    /// its profile asks Trio to read the configuration; `None` otherwise.
+    pub fn sign_in(&self) -> Option<&SignInConfig> {
+        self.sign_in.as_ref()
     }
 
     /// The address the service listens on, as bound: with a port of 0 in the bind
@@ -183,27 +196,87 @@ impl Assembly {
     }
 }
 
-/// Where the hardened core comes from.
+/// Where the components around the application's modules come from.
 // A profile returns it once per check or start, so its size costs nothing, and boxing
 // the policies would keep a profile from naming them as constants.
 #[expect(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
-pub enum HardenedCore {
-    /// Trio builds its identity, audit, and guard engines from these policies and adds
-    /// them to the application, which brings no components of its own.
-    Engines {
-        /// The audit trail's size caps.
-        audit: AuditPolicy,
-        /// How long sessions and sign-in attempts last, and how the provider is used.
-        sessions: SessionPolicy,
-        /// Whether request limits and module switches are on, and their values.
-        guard: GuardPolicy,
-    },
-    /// The application brings its own hardened-core components with
-    /// [`App::component`], and Trio adds none. One of them must authenticate requests:
-    /// [`App::start`] refuses to start without a component at
+pub enum Components {
+    /// Trio builds its components from these policies and adds them to the
+    /// application, which brings no components of its own.
+    Trio(TrioComponents),
+    /// The application brings its own components with [`App::component`], and Trio
+    /// adds none. One of them must authenticate requests: [`App::start`] refuses to
+    /// start without a component at
     /// [`Stage::Authentication`](trio_core::Stage::Authentication).
-    Components,
+    Application {
+        /// The way whose sign-in configuration Trio reads for the application's own
+        /// components: before the service listens, Trio reads and checks it, refusing
+        /// to start without it, lists its variables in the help, and hands it to
+        /// [`Profile::assemble`] in [`Assembly::sign_in`]. `None` reads none, for
+        /// components that read their own.
+        sign_in: Option<SignInKind>,
+    },
+}
+
+impl Components {
+    /// The way whose sign-in configuration Trio reads, if any.
+    fn sign_in_kind(&self) -> Option<SignInKind> {
+        match self {
+            Components::Trio(components) => Some(components.sign_in.kind()),
+            Components::Application { sign_in } => *sign_in,
+        }
+    }
+}
+
+/// Trio's components: sign-in, the core every application has, and each hardening
+/// option the profile turns on. An option is off when its policy is `None`.
+#[derive(Clone, Debug)]
+pub struct TrioComponents {
+    /// How people sign in. Required: the profile chooses explicitly.
+    pub sign_in: SignIn,
+    /// How long sessions last.
+    pub sessions: SessionPolicy,
+    /// The audit trail and its size caps; off when `None`, and changes and refusals
+    /// are then recorded nowhere.
+    pub audit: Option<AuditPolicy>,
+    /// Request limits per client; off when `None`. With them on, refused passwords
+    /// are throttled too.
+    pub limits: Option<LimitPolicy>,
+    /// Module switches; off when `None`.
+    pub switches: Option<SwitchPolicy>,
+    /// Lockdown; off when `None`.
+    pub lockdown: Option<LockdownPolicy>,
+}
+
+impl TrioComponents {
+    /// The guard's share of the options.
+    fn guard(&self) -> GuardPolicy {
+        GuardPolicy {
+            limits: self.limits.clone(),
+            switches: self.switches.clone(),
+            lockdown: self.lockdown.clone(),
+        }
+    }
+
+    /// Checks that each policy holds together, and that the audit trail's caps, with it
+    /// on, leave room for the events sign-in and the guard record.
+    fn validate(&self) -> Vec<Result<(), String>> {
+        let guard = self.guard();
+        let mut checks = vec![
+            self.sessions.validate(),
+            self.sign_in.validate(),
+            guard.validate(),
+        ];
+        if let Some(audit) = &self.audit {
+            checks.extend([
+                audit.validate(),
+                self.sign_in.audit_room(audit),
+                guard.audit_room(audit),
+            ]);
+        }
+        checks
+    }
 }
 
 /// Where the records are kept: the storage adapter a profile chooses. Each adapter is
@@ -237,8 +310,8 @@ impl Storage {
 }
 
 /// An application built on Trio: its name, where its configuration comes from, its
-/// modules, where it keeps its records, and every policy value the hardened core keeps
-/// to.
+/// modules, where it keeps its records, how people sign in, and every policy value
+/// Trio's core and hardening options keep to.
 ///
 /// The methods have no default bodies: Trio holds no policy values, so an application
 /// states each of its own.
@@ -252,7 +325,7 @@ pub trait Profile {
     fn env_prefix(&self) -> &str;
 
     /// The application's modules, and its fallback and components if it brings any,
-    /// served behind the hardened core. It runs once the service listens, has opened
+    /// served behind the components the profile chose. It runs once the service listens, has opened
     /// the storage, and has read the sign-in configuration, inside the service's
     /// runtime, before any schema is applied. An error stops the start with its
     /// message.
@@ -261,11 +334,12 @@ pub trait Profile {
     /// Where the records are kept.
     fn storage(&self) -> Storage;
 
-    /// Where the hardened core comes from: Trio's engines with the profile's policies,
-    /// or the application's own components.
-    fn hardened_core(&self) -> HardenedCore;
+    /// Where the components around the modules come from: Trio's, with how people
+    /// sign in and the hardening options turned on, or the application's own.
+    fn components(&self) -> Components;
 
-    /// The largest request body, and which addresses the service may listen on.
+    /// The largest request body, which addresses the service may listen on, and
+    /// whether reverse proxies are believed.
     fn service_policy(&self) -> ServicePolicy;
 }
 
@@ -278,6 +352,21 @@ pub struct ServicePolicy {
     pub max_request_body_bytes: usize,
     /// Which addresses the service may listen on.
     pub listen: Listen,
+    /// Whether reverse proxies may say which address a request came from.
+    pub forwarded_for: ForwardedFor,
+}
+
+/// Whether reverse proxies may say which address a request came from, in the
+/// `X-Forwarded-For` header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardedFor {
+    /// The trusted proxies variable names the reverse proxies whose header is believed;
+    /// without it, none is, and the client address is the TCP peer.
+    TrustedProxies,
+    /// No reverse proxy is believed: the client address is always the TCP peer. The
+    /// trusted proxies variable is not listed in the help, and `serve` refuses to start
+    /// while it is set.
+    Refused,
 }
 
 /// Which addresses the service may listen on.
@@ -345,9 +434,9 @@ pub const LOG_VARIABLE: &str = "LOG";
 pub const TRUSTED_PROXIES_VARIABLE: &str = "TRUSTED_PROXIES";
 
 /// Checks that a profile holds together: its name and prefix are usable, each of its
-/// policies holds together, and, with Trio's engines, the audit trail's caps leave room
-/// for the events sign-in and the guard record. [`hardened`] runs it before anything
-/// starts.
+/// policies holds together, and, with Trio's components and the audit trail on, the
+/// trail's caps leave room for the events sign-in and the guard record. [`build`] runs it
+/// before anything starts.
 pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
     let mut problems = Vec::new();
     if profile.name().trim().is_empty() {
@@ -371,19 +460,8 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
         profile.service_policy().validate(),
         profile.storage().validate(),
     ];
-    if let HardenedCore::Engines {
-        audit,
-        sessions,
-        guard,
-    } = profile.hardened_core()
-    {
-        checks.extend([
-            audit.validate(),
-            sessions.validate(),
-            guard.validate(),
-            SessionPolicy::audit_room(&audit),
-            guard.audit_room(&audit),
-        ]);
+    if let Components::Trio(components) = profile.components() {
+        checks.extend(components.validate());
     }
     for checked in checks {
         if let Err(problem) = checked {
@@ -397,66 +475,115 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
     }
 }
 
-/// Composes the hardened core around `app`, as the profile's [`HardenedCore`] says,
-/// and starts it on `store`. Every request carries the store, so the modules' handlers
-/// take it as an extractor.
+/// Trio's components, built from the profile's policies on `store`.
+struct Built {
+    identity: Identity,
+    audit: Audit,
+    guard: Option<Guard>,
+}
+
+impl Built {
+    fn new(
+        components: TrioComponents,
+        store: &Store,
+        sign_in: SignInConfig,
+    ) -> Result<Built, StartError> {
+        let refused = |component: &'static str| {
+            move |message: String| StartError::Component { component, message }
+        };
+        let records = EngineStores::of(store).map_err(refused("storage"))?;
+        let guard_policy = components.guard();
+        let audit = match components.audit {
+            Some(policy) => {
+                Audit::new(store.clone(), records.audit, policy).map_err(refused("audit"))?
+            }
+            None => Audit::off(),
+        };
+        let identity = Identity::new(
+            store.clone(),
+            records.identity,
+            audit.clone(),
+            components.sessions,
+            components.sign_in,
+            sign_in,
+        )
+        .map_err(refused("identity"))?;
+        // Without limits, switches, and lockdown, the guard has nothing to do.
+        let nothing_to_guard = guard_policy.limits.is_none()
+            && guard_policy.switches.is_none()
+            && guard_policy.lockdown.is_none();
+        let guard = if nothing_to_guard {
+            None
+        } else {
+            Some(
+                Guard::new(store.clone(), records.guard, audit.clone(), guard_policy)
+                    .map_err(refused("guard"))?,
+            )
+        };
+        Ok(Built {
+            identity,
+            audit,
+            guard,
+        })
+    }
+
+    /// `app` with the components added.
+    fn around(self, app: App) -> App {
+        let app = app.component(self.identity).component(self.audit);
+        match self.guard {
+            Some(guard) => app.component(guard),
+            None => app,
+        }
+    }
+}
+
+/// Composes the components the profile chose around `app`, and starts it on `store`.
+/// Every request carries the store, so the modules' handlers take it as an extractor.
 ///
 /// The profile is checked first; a profile that does not hold together stops the
 /// start before anything touches the storage.
 ///
-/// With [`HardenedCore::Engines`], Trio adds identity, audit, and guard, built from the
-/// profile's policies, and every request also carries the audit trail. An `app` that
-/// brings components of its own is refused. The engines keep their records through
-/// `store`'s adapter; with an adapter that keeps SQL schemas, they are applied in the
-/// order `trio_identity`, `trio_audit`, `trio_guard`, then the modules' schemas in
-/// catalog order. Requests meet the layers from the outermost inward: guard limits, identity
-/// authentication, guard admission, guard switches, and audit refusals.
+/// With [`Components::Trio`], Trio adds identity, signing people in as `sign_in`
+/// configures, the audit trail, or a stand-in that records nothing with the trail off,
+/// and the guard when limits, switches, or lockdown are on, built from the profile's
+/// policies. Every request also carries the [`Audit`]. An `app` that brings components
+/// of its own is refused. Trio's components keep their records through `store`'s
+/// adapter; with an adapter that keeps SQL schemas, they are applied in the order
+/// `trio_identity`, `trio_audit`, `trio_guard`, then the modules' schemas in catalog
+/// order. Requests meet the layers from the outermost inward: guard limits, identity
+/// authentication, guard admission, guard switches and lockdown, and audit refusals.
 ///
-/// With [`HardenedCore::Components`], Trio adds no component and creates none of its
-/// own schemas; `app`'s components are started as they are, and one of them must
-/// authenticate requests.
+/// With [`Components::Application`], Trio adds no component, leaves `sign_in` to the
+/// application, which had it in [`Assembly::sign_in`], and creates none of its own
+/// schemas; `app`'s components are started as they are, and one
+/// of them must authenticate requests.
 ///
 /// A handler reads at most the profile's largest request body.
-pub async fn hardened<P: Profile + ?Sized>(
+pub async fn build<P: Profile + ?Sized>(
     profile: &P,
     app: App,
     store: Store,
-    oidc: OidcConfig,
+    sign_in: Option<SignInConfig>,
 ) -> Result<Router, StartError> {
     let refused = |component: &'static str| {
         move |message: String| StartError::Component { component, message }
     };
     validate(profile).map_err(refused("profile"))?;
-    let app = match profile.hardened_core() {
-        HardenedCore::Engines {
-            audit,
-            sessions,
-            guard,
-        } => {
+    let app = match profile.components() {
+        Components::Trio(components) => {
             if app.has_components() {
                 return Err(refused("profile")(
-                    "the application brings hardened-core components of its own, but the \
-                     profile has Trio build its engines; choose HardenedCore::Components to \
-                     keep the application's"
+                    "the application brings components of its own, but the profile has Trio \
+                     build them; choose Components::Application to keep the application's"
                         .to_owned(),
                 ));
             }
-            let records = EngineStores::of(&store).map_err(refused("storage"))?;
-            let audit =
-                Audit::new(store.clone(), records.audit, audit).map_err(refused("audit"))?;
-            let identity = Identity::new(
-                store.clone(),
-                records.identity,
-                oidc,
-                audit.clone(),
-                sessions,
-            )
-            .map_err(refused("identity"))?;
-            let guard = Guard::new(store.clone(), records.guard, audit.clone(), guard)
-                .map_err(refused("guard"))?;
-            app.component(identity).component(audit).component(guard)
+            let sign_in = sign_in.ok_or_else(|| {
+                refused("identity")("the sign-in configuration is missing".to_owned())
+            })?;
+            Built::new(components, &store, sign_in)?.around(app)
         }
-        HardenedCore::Components => app,
+        Components::Application { .. } => app,
     };
     let router = app.start(&store).await?;
     Ok(router.layer(DefaultBodyLimit::max(
@@ -464,8 +591,8 @@ pub async fn hardened<P: Profile + ?Sized>(
     )))
 }
 
-/// Where Trio's engines keep their records: the adapter of the store, seen through
-/// each engine's storage trait.
+/// Where Trio's components keep their records: the adapter of the store, seen through
+/// each component's storage trait.
 struct EngineStores {
     audit: Arc<dyn AuditStore>,
     identity: Arc<dyn IdentityStore>,
@@ -491,7 +618,7 @@ impl EngineStores {
             });
         }
         Err(format!(
-            "Trio's engines cannot keep their records in {} storage; choose an adapter \
+            "Trio's components cannot keep their records in {} storage; choose an adapter \
              Trio offers",
             store.name()
         ))
@@ -518,71 +645,14 @@ pub enum StorageConfig {
 }
 
 impl StorageConfig {
-    /// Opens the storage the configuration names, as the profile's choice says.
-    pub async fn open(self, storage: &Storage) -> io::Result<Store> {
-        match (self, storage) {
-            #[cfg(feature = "embedded")]
-            (StorageConfig::Embedded { file }, Storage::Embedded(policy)) => {
-                let embedded = trio_embedded::Embedded::open(&file, policy).map_err(|error| {
-                    io::Error::other(format!("cannot open {}: {error}", file.display()))
-                })?;
-                Ok(embedded.store())
-            }
-            #[cfg(feature = "postgres")]
-            (
-                StorageConfig::Postgres {
-                    options,
-                    max_connections,
-                },
-                Storage::Postgres(pool),
-            ) => {
-                let postgres = trio_postgres::Postgres::connect(*options, max_connections, pool)
-                    .await
-                    .map_err(|error| {
-                        let error = match error {
-                            trio_core::StorageError::Failed(error) => error.to_string(),
-                            other => other.to_string(),
-                        };
-                        io::Error::other(format!("could not connect to PostgreSQL: {error}"))
-                    })?;
-                Ok(postgres.store())
-            }
-            #[allow(unreachable_patterns)]
-            _ => Err(invalid(
-                "the storage configuration does not match the profile's storage".to_owned(),
-            )),
-        }
-    }
-}
-
-/// How the service is run, read from the environment variables named after the
-/// profile's prefix.
-#[derive(Clone, Debug)]
-pub struct Config {
-    /// The socket address to listen on.
-    pub bind: SocketAddr,
-    /// Where the records are kept.
-    pub storage: StorageConfig,
-    /// The reverse proxies whose `X-Forwarded-For` header is believed.
-    pub trusted_proxies: TrustedProxies,
-    /// The log filter.
-    pub log: String,
-}
-
-fn invalid(message: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
-impl Config {
-    /// Reads the configuration for the profile's `storage` through `read`, which
-    /// returns a variable's value by its full name, or `None` when it is not set. The
-    /// OpenID Connect issuer is checked first: nobody is served without signing in, so
-    /// nothing else matters without it.
+    /// Reads where the storage `storage` chose is, from the variables named after
+    /// `prefix`, through `read`, which returns a variable's value by its full name, or
+    /// `None` when it is not set.
     pub fn from_variables(
         prefix: &str,
         storage: &Storage,
         read: &dyn Fn(&str) -> io::Result<Option<String>>,
-    ) -> io::Result<Config> {
+    ) -> io::Result<StorageConfig> {
         let name = |variable: &str| variable_name(prefix, variable);
         let read = |variable: &str| -> io::Result<Option<String>> {
             let name = name(variable);
@@ -593,13 +663,6 @@ impl Config {
                 other => Ok(other.map(|value| value.trim().to_owned())),
             }
         };
-        if read(ISSUER_VARIABLE).ok().flatten().is_none() {
-            return Err(invalid(format!(
-                "set {} to the OpenID Connect issuer people sign in through; Trio serves \
-                 nobody who has not signed in, in development too",
-                name(ISSUER_VARIABLE)
-            )));
-        }
         let storage = match *storage {
             #[cfg(feature = "embedded")]
             Storage::Embedded(_) => {
@@ -654,6 +717,94 @@ impl Config {
                 }
             }
         };
+        Ok(storage)
+    }
+}
+
+impl StorageConfig {
+    /// Opens the storage the configuration names, as the profile's choice says.
+    pub async fn open(self, storage: &Storage) -> io::Result<Store> {
+        match (self, storage) {
+            #[cfg(feature = "embedded")]
+            (StorageConfig::Embedded { file }, Storage::Embedded(policy)) => {
+                let embedded = trio_embedded::Embedded::open(&file, policy).map_err(|error| {
+                    io::Error::other(format!("cannot open {}: {error}", file.display()))
+                })?;
+                Ok(embedded.store())
+            }
+            #[cfg(feature = "postgres")]
+            (
+                StorageConfig::Postgres {
+                    options,
+                    max_connections,
+                },
+                Storage::Postgres(pool),
+            ) => {
+                let postgres = trio_postgres::Postgres::connect(*options, max_connections, pool)
+                    .await
+                    .map_err(|error| {
+                        let error = match error {
+                            trio_core::StorageError::Failed(error) => error.to_string(),
+                            other => other.to_string(),
+                        };
+                        io::Error::other(format!("could not connect to PostgreSQL: {error}"))
+                    })?;
+                Ok(postgres.store())
+            }
+            #[allow(unreachable_patterns)]
+            _ => Err(invalid(
+                "the storage configuration does not match the profile's storage".to_owned(),
+            )),
+        }
+    }
+}
+
+/// How the service is run, read from the environment variables named after the
+/// profile's prefix.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The socket address to listen on.
+    pub bind: SocketAddr,
+    /// Where the records are kept.
+    pub storage: StorageConfig,
+    /// How people sign in, with Trio's components; `None` when the application brings
+    /// its own.
+    pub sign_in: Option<SignInConfig>,
+    /// The reverse proxies whose `X-Forwarded-For` header is believed.
+    pub trusted_proxies: TrustedProxies,
+    /// The log filter.
+    pub log: String,
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+impl Config {
+    /// Reads the configuration the profile needs through `read`, which returns a
+    /// variable's value by its full name, or `None` when it is not set. The sign-in
+    /// configuration is read first: nobody is served without signing in, so nothing else
+    /// matters without it.
+    pub fn from_variables<P: Profile + ?Sized>(
+        profile: &P,
+        read: &dyn Fn(&str) -> io::Result<Option<String>>,
+    ) -> io::Result<Config> {
+        let prefix = profile.env_prefix();
+        let name = |variable: &str| variable_name(prefix, variable);
+        let sign_in = match profile.components().sign_in_kind() {
+            Some(kind) => Some(SignInConfig::from_variables(prefix, kind, read)?),
+            None => None,
+        };
+        let storage = StorageConfig::from_variables(prefix, &profile.storage(), read)?;
+        let read = |variable: &str| -> io::Result<Option<String>> {
+            let name = name(variable);
+            match read(&name)? {
+                Some(value) if value.trim().is_empty() => {
+                    Err(invalid(format!("{name} cannot be empty")))
+                }
+                other => Ok(other.map(|value| value.trim().to_owned())),
+            }
+        };
         let bind = read(BIND_ADDR_VARIABLE)?.ok_or_else(|| {
             invalid(format!(
                 "set {} to the socket address the application listens on",
@@ -666,10 +817,20 @@ impl Config {
                 name(BIND_ADDR_VARIABLE)
             ))
         })?;
-        let trusted_proxies = match read(TRUSTED_PROXIES_VARIABLE)? {
-            None => TrustedProxies::default(),
-            Some(value) => TrustedProxies::from_str(&value)
+        let trusted_proxies = match (
+            profile.service_policy().forwarded_for,
+            read(TRUSTED_PROXIES_VARIABLE)?,
+        ) {
+            (_, None) => TrustedProxies::default(),
+            (ForwardedFor::TrustedProxies, Some(value)) => TrustedProxies::from_str(&value)
                 .map_err(|error| invalid(format!("{}: {error}", name(TRUSTED_PROXIES_VARIABLE))))?,
+            (ForwardedFor::Refused, Some(_)) => {
+                return Err(invalid(format!(
+                    "{} is set, but the application believes no reverse proxy about where a \
+                     request came from; unset it",
+                    name(TRUSTED_PROXIES_VARIABLE)
+                )));
+            }
         };
         let log = read(LOG_VARIABLE)?.ok_or_else(|| {
             invalid(format!(
@@ -686,6 +847,7 @@ impl Config {
         Ok(Config {
             bind,
             storage,
+            sign_in,
             trusted_proxies,
             log,
         })
@@ -706,25 +868,34 @@ pub fn environment(name: &str) -> io::Result<Option<String>> {
 pub fn usage<P: Profile + ?Sized>(profile: &P) -> String {
     let prefix = profile.env_prefix();
     let name = |variable: &str| variable_name(prefix, variable);
-    let mut rows = vec![
-        (name(ISSUER_VARIABLE), "OpenID Connect issuer (required)"),
-        (
-            name(CLIENT_ID_VARIABLE),
-            "Client ID at the provider (required)",
-        ),
-        (
-            name(CLIENT_SECRET_VARIABLE),
-            "Client secret at the provider (required)",
-        ),
-        (
-            name(ADMIN_GROUP_VARIABLE),
-            "Provider group of administrators (required)",
-        ),
-        (
+    let components = profile.components();
+    let mut rows = Vec::new();
+    match components.sign_in_kind() {
+        Some(SignInKind::OpenIdConnect) => rows.extend([
+            (name(ISSUER_VARIABLE), "OpenID Connect issuer (required)"),
+            (
+                name(CLIENT_ID_VARIABLE),
+                "Client ID at the provider (required)",
+            ),
+            (
+                name(CLIENT_SECRET_VARIABLE),
+                "Client secret at the provider (required)",
+            ),
+            (
+                name(ADMIN_GROUP_VARIABLE),
+                "Provider group of administrators (required)",
+            ),
+            (
+                name(PUBLIC_URL_VARIABLE),
+                "Address people open the application at (required)",
+            ),
+        ]),
+        Some(SignInKind::LocalAccounts) => rows.push((
             name(PUBLIC_URL_VARIABLE),
             "Address people open the application at (required)",
-        ),
-    ];
+        )),
+        None => {}
+    }
     match profile.storage() {
         #[cfg(feature = "embedded")]
         Storage::Embedded(_) => rows.push((
@@ -740,22 +911,48 @@ pub fn usage<P: Profile + ?Sized>(profile: &P) -> String {
             ),
         ]),
     }
-    rows.extend([
-        (
-            name(BIND_ADDR_VARIABLE),
-            "Socket address to listen on (required)",
-        ),
-        (
+    rows.push((
+        name(BIND_ADDR_VARIABLE),
+        "Socket address to listen on (required)",
+    ));
+    // A variable the application refuses is not offered.
+    if profile.service_policy().forwarded_for == ForwardedFor::TrustedProxies {
+        rows.push((
             name(TRUSTED_PROXIES_VARIABLE),
             "Reverse proxies whose X-Forwarded-For is believed (none when unset)",
-        ),
-        (name(LOG_VARIABLE), "Log filter for stderr (required)"),
+        ));
+    }
+    rows.push((name(LOG_VARIABLE), "Log filter for stderr (required)"));
+    let mut commands = vec![("serve", "Serve the application")];
+    // Trio keeps local accounts only with its own components.
+    if let Components::Trio(TrioComponents {
+        sign_in: SignIn::LocalAccounts(_),
+        ..
+    }) = components
+    {
+        commands.push((
+            "add-administrator <person-id> <name>",
+            "Create an administrator's local account, with the password read from stdin",
+        ));
+    }
+    commands.extend([
+        ("help", "Show this help"),
+        ("--version", "Show the version"),
     ]);
-    let width = rows.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
     let mut text = format!(
-        "{} on Trio\n\nUsage: <program> <command>\n\nCommands:\n  serve       Serve the application behind the hardened core\n  help        Show this help\n  --version   Show the version\n\nConfiguration comes from the environment:\n",
+        "{} on Trio\n\nUsage: <program> <command>\n\nCommands:\n",
         profile.name()
     );
+    let width = commands
+        .iter()
+        .map(|(command, _)| command.len())
+        .max()
+        .unwrap_or(0);
+    for (command, description) in commands {
+        text.push_str(&format!("  {command:width$}  {description}\n"));
+    }
+    text.push_str("\nConfiguration comes from the environment:\n");
+    let width = rows.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
     for (name, description) in rows {
         text.push_str(&format!("  {name:width$}  {description}\n"));
     }
@@ -770,20 +967,31 @@ pub fn main<P: Profile>(profile: P) -> ExitCode {
 }
 
 /// Runs the command with `arguments`, without the program name, reading variables
-/// through `read`: `serve`, `help`, or `--version`.
+/// through `read`: `serve`, `add-administrator`, `help`, or `--version`.
 pub fn run<P: Profile + ?Sized>(
     profile: &P,
     arguments: &[String],
     read: &dyn Fn(&str) -> io::Result<Option<String>>,
 ) -> ExitCode {
+    let done = |result: io::Result<()>| match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}: {error}", profile.name());
+            ExitCode::FAILURE
+        }
+    };
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["serve"] => match serve(profile, read) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{}: {error}", profile.name());
-                ExitCode::FAILURE
-            }
-        },
+        ["serve"] => done(serve(profile, read)),
+        ["add-administrator", person_id, name] => {
+            // Everything is checked before the password is asked for.
+            let result = AdministratorSetup::read(profile, read).and_then(|setup| {
+                let mut password = String::new();
+                io::stdin().lock().read_line(&mut password)?;
+                let password = password.trim_end_matches(['\r', '\n']).to_owned();
+                create_administrator(profile, setup, person_id, name, password)
+            });
+            done(result)
+        }
         ["help" | "--help" | "-h"] => {
             print!("{}", usage(profile));
             ExitCode::SUCCESS
@@ -799,16 +1007,138 @@ pub fn run<P: Profile + ?Sized>(
     }
 }
 
-/// Serves the profile's application behind the hardened core until Ctrl-C, configured
-/// through `read`.
+/// Checks the profile and reads its configuration through `read`, refusing before
+/// anything starts.
+fn checked_config<P: Profile + ?Sized>(
+    profile: &P,
+    read: &dyn Fn(&str) -> io::Result<Option<String>>,
+) -> io::Result<Config> {
+    validate(profile).map_err(invalid)?;
+    Config::from_variables(profile, read)
+}
+
+/// What `add-administrator` needs, checked before the password is asked for: Trio's
+/// components with local accounts, and the sign-in and storage configuration. The
+/// address to listen on and the log filter are not read, since nothing is served.
+struct AdministratorSetup {
+    components: TrioComponents,
+    sign_in: SignInConfig,
+    storage: StorageConfig,
+}
+
+impl AdministratorSetup {
+    fn read<P: Profile + ?Sized>(
+        profile: &P,
+        read: &dyn Fn(&str) -> io::Result<Option<String>>,
+    ) -> io::Result<AdministratorSetup> {
+        let components = match profile.components() {
+            Components::Trio(components) => components,
+            Components::Application { .. } => {
+                return Err(invalid(
+                    "the application brings its own components, so Trio keeps no accounts for \
+                     it"
+                    .to_owned(),
+                ));
+            }
+        };
+        if let SignIn::OpenIdConnect(_) = components.sign_in {
+            return Err(invalid(
+                "people sign in through OpenID Connect, so the provider's administrators group \
+                 names the administrators"
+                    .to_owned(),
+            ));
+        }
+        validate(profile).map_err(invalid)?;
+        let prefix = profile.env_prefix();
+        let sign_in = SignInConfig::from_variables(prefix, components.sign_in.kind(), read)?;
+        let storage = StorageConfig::from_variables(prefix, &profile.storage(), read)?;
+        Ok(AdministratorSetup {
+            components,
+            sign_in,
+            storage,
+        })
+    }
+}
+
+/// Who the audit trail names for accounts created from the command line. It is not a
+/// valid person ID, so no account can be mistaken for it.
+pub const COMMAND_LINE_ACTOR_ID: &str = "trio:command-line";
+
+/// Creates an administrator's local account with `password`, configured through
+/// `read`, as the command line: how the first administrator of an application with local
+/// accounts comes to be. Checks the profile and reads the sign-in and storage
+/// configuration first, then prepares Trio's own records, as `serve` would, and records
+/// the account in the audit trail when it is on, as made by
+/// [`COMMAND_LINE_ACTOR_ID`]. With the embedded adapter, only one process may have the
+/// file open, so the service must be stopped first.
+pub fn add_administrator<P: Profile + ?Sized>(
+    profile: &P,
+    person_id: &str,
+    name: &str,
+    password: String,
+    read: &dyn Fn(&str) -> io::Result<Option<String>>,
+) -> io::Result<()> {
+    let setup = AdministratorSetup::read(profile, read)?;
+    create_administrator(profile, setup, person_id, name, password)
+}
+
+fn create_administrator<P: Profile + ?Sized>(
+    profile: &P,
+    setup: AdministratorSetup,
+    person_id: &str,
+    name: &str,
+    password: String,
+) -> io::Result<()> {
+    let AdministratorSetup {
+        components,
+        sign_in,
+        storage: storage_config,
+    } = setup;
+    let storage = profile.storage();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            let store = storage_config.open(&storage).await?;
+            let built = Built::new(components, &store, sign_in).map_err(io::Error::other)?;
+            let identity = built.identity.clone();
+            // Starting Trio's components alone prepares their records, as serve would.
+            let _unserved = built
+                .around(App::new())
+                .start(&store)
+                .await
+                .map_err(io::Error::other)?;
+            let command_line = Actor {
+                id: COMMAND_LINE_ACTOR_ID.to_owned(),
+                kind: ActorKind::Person,
+                name: "Trio command line".to_owned(),
+                role: Role::Administrator,
+                groups: Vec::new(),
+            };
+            let input = AccountInput {
+                person_id: person_id.to_owned(),
+                name: name.to_owned(),
+                email: None,
+                password,
+                administrator: true,
+            };
+            identity
+                .create_account(&command_line, None, input)
+                .await
+                .map_err(|error| invalid(error.message.clone()))?;
+            println!("{person_id} can now sign in as an administrator");
+            Ok(())
+        })
+}
+
+/// Serves the profile's application until Ctrl-C, configured through `read`.
 pub fn serve<P: Profile + ?Sized>(
     profile: &P,
     read: &dyn Fn(&str) -> io::Result<Option<String>>,
 ) -> io::Result<()> {
     // Refuse before starting anything: a profile that does not hold together, or a
-    // configuration without an issuer or the storage, serves nobody.
-    validate(profile).map_err(invalid)?;
-    let config = Config::from_variables(profile.env_prefix(), &profile.storage(), read)?;
+    // configuration without sign-in or the storage, serves nobody.
+    let config = checked_config(profile, read)?;
     profile
         .service_policy()
         .listen
@@ -820,19 +1150,17 @@ pub fn serve<P: Profile + ?Sized>(
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run_service(profile, config, read))
+        .block_on(run_service(profile, config))
 }
 
-async fn run_service<P: Profile + ?Sized>(
-    profile: &P,
-    config: Config,
-    read: &dyn Fn(&str) -> io::Result<Option<String>>,
-) -> io::Result<()> {
+async fn run_service<P: Profile + ?Sized>(profile: &P, config: Config) -> io::Result<()> {
     let filter = EnvFilter::try_new(&config.log).map_err(|error| invalid(error.to_string()))?;
-    // A subscriber an embedding application set earlier keeps the log.
+    // A subscriber an embedding application set earlier keeps the log. Colours are for
+    // a terminal only, so a log written to a file or a journal stays plain text.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(io::stderr)
+        .with_ansi(io::stderr().is_terminal())
         .try_init();
 
     let listener = tokio::net::TcpListener::bind(config.bind)
@@ -844,9 +1172,8 @@ async fn run_service<P: Profile + ?Sized>(
             )
         })?;
     let bound = listener.local_addr()?;
-    let oidc = OidcConfig::from_variables(profile.env_prefix(), read)?;
     let store = config.storage.open(&profile.storage()).await?;
-    let assembly = Assembly::new(store, oidc, bound);
+    let assembly = Assembly::new(store, config.sign_in, bound);
     let app = profile
         .assemble(&assembly)
         .await
@@ -854,8 +1181,8 @@ async fn run_service<P: Profile + ?Sized>(
             io::Error::other(format!("the application was not assembled: {message}"))
         })?
         .trusted_proxies(config.trusted_proxies);
-    let Assembly { store, oidc, .. } = assembly;
-    let router = hardened(profile, app, store, oidc)
+    let Assembly { store, sign_in, .. } = assembly;
+    let router = build(profile, app, store, sign_in)
         .await
         .map_err(io::Error::other)?
         .layer(TraceLayer::new_for_http());

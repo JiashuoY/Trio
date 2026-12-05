@@ -1,4 +1,4 @@
--- The audit trail of the hardened core: append-only events, recorded in the
+-- The audit trail, a hardening option: append-only events, recorded in the
 -- transaction of the change they describe. Applied in schema trio_audit. The caps on
 -- targets and details come from the application's audit policy and are checked in Rust;
 -- the schema keeps only the structural checks.

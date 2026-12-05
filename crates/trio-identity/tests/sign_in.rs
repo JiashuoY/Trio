@@ -17,7 +17,7 @@ use trio_core::{
 };
 use trio_embedded::{Embedded, EmbeddedPolicy, testing::now};
 use trio_identity::{
-    Identity, OidcConfig, SessionPolicy,
+    Identity, OidcConfig, OidcPolicy, SessionPolicy, SignIn, SignInConfig,
     testing::{Account, FakeProvider, PUBLIC_URL, account},
 };
 
@@ -41,9 +41,10 @@ fn identity(store: &Embedded, config: OidcConfig) -> Identity {
     Identity::new(
         store.store(),
         Arc::new(store.clone()),
-        config,
         audit,
         SessionPolicy::for_tests(),
+        SignIn::oidc_for_tests(),
+        SignInConfig::OpenIdConnect(config),
     )
     .unwrap()
 }
@@ -328,7 +329,7 @@ async fn sign_in_attempts_are_single_use_and_tied_to_the_browser() {
     );
 
     // An attempt older than the policy's attempt lifetime has expired.
-    let lifetime = SessionPolicy::for_tests().sign_in_attempt_lifetime;
+    let lifetime = OidcPolicy::for_tests().sign_in_attempt_lifetime;
     let (callback, attempt) = trio.provider.authorize(&trio.app, &ben()).await;
     trio.store
         .set_time(
@@ -686,7 +687,7 @@ async fn service_accounts_act_as_members_once_registered() {
             .ends_with('Z')
     );
     // The last use is written again only once the policy's precision has passed.
-    let precision = SessionPolicy::for_tests().service_account_use_precision;
+    let precision = OidcPolicy::for_tests().service_account_use_precision;
     let second = Duration::from_secs(1);
     for (age, written) in [(precision - 5 * second, false), (precision + second, true)] {
         trio.store
@@ -832,9 +833,7 @@ async fn nobody_is_served_without_signing_in() {
     assert_eq!(started.status, StatusCode::SEE_OTHER);
     assert!(started.location().starts_with(&trio.provider.issuer()));
     let set = started.set_cookie("trio_sign_in").unwrap();
-    let lifetime = SessionPolicy::for_tests()
-        .sign_in_attempt_lifetime
-        .as_secs();
+    let lifetime = OidcPolicy::for_tests().sign_in_attempt_lifetime.as_secs();
     assert!(
         set.ends_with(&format!(
             "; Path=/auth; HttpOnly; SameSite=Lax; Max-Age={lifetime}"
@@ -906,12 +905,25 @@ async fn a_policy_that_does_not_hold_together_is_refused() {
     };
     let error = Identity::new(
         store.store(),
-        Arc::new(store),
-        provider.config(PUBLIC_URL),
-        audit,
+        Arc::new(store.clone()),
+        audit.clone(),
         broken,
+        SignIn::oidc_for_tests(),
+        SignInConfig::OpenIdConnect(provider.config(PUBLIC_URL)),
     )
     .err()
     .unwrap();
     assert!(error.contains("idle_timeout"), "{error}");
+    // The configuration must be of the way the profile chose.
+    let error = Identity::new(
+        store.store(),
+        Arc::new(store),
+        audit,
+        SessionPolicy::for_tests(),
+        SignIn::local_for_tests(),
+        SignInConfig::OpenIdConnect(provider.config(PUBLIC_URL)),
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("not for the way"), "{error}");
 }

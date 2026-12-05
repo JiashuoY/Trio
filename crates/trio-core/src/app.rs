@@ -1,5 +1,5 @@
-//! The application: modules plugged into one HTTP service, with the components of the
-//! hardened core around them.
+//! The application: modules plugged into one HTTP service, with components, sign-in and
+//! the hardening options, around them.
 
 use std::{convert::Infallible, fmt, net::SocketAddr};
 
@@ -25,7 +25,7 @@ use crate::{
 pub const LIVENESS_PATH: &str = "/health/live";
 /// The path of the module catalog.
 pub const CATALOG_PATH: &str = "/api/v1/modules";
-/// The prefix of the hardened core's own API.
+/// The prefix of the API of Trio's own components.
 pub const TRIO_API_PREFIX: &str = "/api/v1/trio";
 /// The prefix of sign-in and sign-out.
 pub const AUTH_PREFIX: &str = "/auth";
@@ -144,7 +144,7 @@ impl App {
         self
     }
 
-    /// Adds a component of the hardened core.
+    /// Adds a component, such as sign-in or a hardening option.
     pub fn component(mut self, component: impl Component) -> Self {
         self.components.push(Box::new(component));
         self
@@ -170,7 +170,7 @@ impl App {
         self.modules.iter().map(|(module, _)| module)
     }
 
-    /// Whether any component of the hardened core has been added.
+    /// Whether any component has been added.
     pub fn has_components(&self) -> bool {
         !self.components.is_empty()
     }
@@ -207,7 +207,7 @@ impl App {
             .any(|component| component.stages().contains(&Stage::Authentication))
         {
             problems.push(
-                "the hardened core needs a component that authenticates requests; Trio serves \
+                "the application needs a component that authenticates requests; Trio serves \
                  nobody who has not signed in"
                     .into(),
             );

@@ -188,8 +188,22 @@ pub struct Call {
     method: Method,
     path: String,
     headers: HeaderMap,
-    body: Option<Value>,
+    /// The body and its content type.
+    body: Option<(String, &'static str)>,
     from: IpAddr,
+}
+
+/// `text` encoded for a form body.
+fn form_encoded(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(byte).to_string()
+            }
+            b' ' => "+".to_owned(),
+            other => format!("%{other:02X}"),
+        })
+        .collect()
 }
 
 impl Call {
@@ -220,7 +234,19 @@ impl Call {
 
     /// Sends this JSON body with `Content-Type: application/json`.
     pub fn json(mut self, body: Value) -> Self {
-        self.body = Some(body);
+        self.body = Some((body.to_string(), "application/json"));
+        self
+    }
+
+    /// Sends these fields as a form, with
+    /// `Content-Type: application/x-www-form-urlencoded`.
+    pub fn form(mut self, fields: &[(&str, &str)]) -> Self {
+        let body = fields
+            .iter()
+            .map(|(name, value)| format!("{}={}", form_encoded(name), form_encoded(value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        self.body = Some((body, "application/x-www-form-urlencoded"));
         self
     }
 
@@ -239,9 +265,9 @@ impl Call {
             request = request.header(name, value);
         }
         let body = match self.body {
-            Some(body) => {
-                request = request.header(header::CONTENT_TYPE, "application/json");
-                Body::from(body.to_string())
+            Some((body, content_type)) => {
+                request = request.header(header::CONTENT_TYPE, content_type);
+                Body::from(body)
             }
             None => Body::empty(),
         };

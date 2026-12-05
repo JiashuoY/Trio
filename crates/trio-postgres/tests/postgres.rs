@@ -17,7 +17,7 @@ use trio_core::{
 };
 use trio_guard::{Guard, GuardPolicy};
 use trio_identity::{
-    Identity, SessionPolicy,
+    AccountInput, Identity, LocalAccountConfig, SessionPolicy, SignIn, SignInConfig,
     testing::{Account, FakeProvider, PUBLIC_URL, account},
 };
 use trio_postgres::{Postgres, sqlx, testing::TestDatabase};
@@ -261,9 +261,10 @@ async fn engines(postgres: &Postgres, provider: &FakeProvider) -> Router {
     let identity = Identity::new(
         store.clone(),
         records.clone(),
-        provider.config(PUBLIC_URL),
         audit.clone(),
         SessionPolicy::for_tests(),
+        SignIn::oidc_for_tests(),
+        SignInConfig::OpenIdConnect(provider.config(PUBLIC_URL)),
     )
     .unwrap();
     let guard = Guard::new(
@@ -442,4 +443,162 @@ async fn the_engines_keep_their_records_in_postgresql() {
     assert_eq!(limits.body["requests_per_minute"], 500, "{}", limits.body);
     let switches = get_as(&restarted, "/api/v1/trio/guard/switches", &admin).await;
     assert_eq!(switches.body[0]["state"], "off", "{}", switches.body);
+}
+
+#[tokio::test]
+async fn local_accounts_are_kept_in_postgresql() {
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    let store = postgres.store();
+    let records = Arc::new(postgres.clone());
+    let audit = Audit::new(store.clone(), records.clone(), AuditPolicy::for_tests()).unwrap();
+    let identity = Identity::new(
+        store.clone(),
+        records,
+        audit.clone(),
+        SessionPolicy::for_tests(),
+        SignIn::local_for_tests(),
+        SignInConfig::LocalAccounts(LocalAccountConfig {
+            public_url: PUBLIC_URL.to_owned(),
+        }),
+    )
+    .unwrap();
+    let app = App::new()
+        .component(identity.clone())
+        .component(audit)
+        .start(&store)
+        .await
+        .unwrap();
+    let command_line = Actor {
+        id: "trio".to_owned(),
+        kind: trio_core::ActorKind::Person,
+        name: "Trio command line".to_owned(),
+        role: trio_core::Role::Administrator,
+        groups: Vec::new(),
+    };
+    let input = |person_id: &str, administrator| AccountInput {
+        person_id: person_id.to_owned(),
+        name: format!("{person_id} the tester"),
+        email: None,
+        password: "a long password".to_owned(),
+        administrator,
+    };
+    identity
+        .create_account(&command_line, None, input("ada", true))
+        .await
+        .unwrap();
+    let again = identity
+        .create_account(&command_line, None, input("ada", false))
+        .await
+        .unwrap_err();
+    assert_eq!(again.code, "account_exists");
+    let sign_in = |password: &'static str| {
+        Call::new(Method::POST, "/auth/sign-in")
+            .form(&[("person_id", "ada"), ("password", password)])
+    };
+    assert_eq!(
+        sign_in("not the password").send(&app).await.code(),
+        "sign_in_refused"
+    );
+    let signed_in = sign_in("a long password").send(&app).await;
+    assert_eq!(
+        signed_in.status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        signed_in.body
+    );
+    let session = format!("trio_session={}", signed_in.cookie("trio_session").unwrap());
+    let call = |method: Method, path: &str| Call::new(method, path).header("cookie", &session);
+    let me = call(Method::GET, "/api/v1/trio/identity/me")
+        .send(&app)
+        .await;
+    assert_eq!(me.body["role"], "administrator");
+    let created = call(Method::POST, "/api/v1/trio/identity/accounts")
+        .json(json!({
+            "person_id": "bob",
+            "name": "Bob",
+            "email": "bob@trio.test",
+            "password": "bob's password",
+            "administrator": false,
+        }))
+        .send(&app)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let disabled = call(Method::PUT, "/api/v1/trio/identity/accounts/bob/enabled")
+        .json(json!({"enabled": false}))
+        .send(&app)
+        .await;
+    assert_eq!(disabled.body["enabled"], false);
+    let changed = call(Method::PUT, "/api/v1/trio/identity/accounts/bob/password")
+        .json(json!({"password": "bob's new password"}))
+        .send(&app)
+        .await;
+    assert_eq!(changed.body["changed_by"], "ada");
+    let listed = call(Method::GET, "/api/v1/trio/identity/accounts")
+        .send(&app)
+        .await;
+    assert_eq!(listed.body[1]["person_id"], "bob");
+    assert_eq!(listed.body[1]["email"], "bob@trio.test");
+    assert_eq!(listed.body[1]["enabled"], false);
+    let hash: String = sqlx::query_scalar(
+        "SELECT password_hash FROM trio_identity.accounts WHERE person_id = 'bob'",
+    )
+    .fetch_one(postgres.pool())
+    .await
+    .unwrap();
+    assert!(hash.starts_with("$argon2id$"), "{hash}");
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM trio_audit.events WHERE action LIKE 'identity.%' ORDER BY position",
+    )
+    .fetch_all(postgres.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        actions,
+        [
+            "identity.create_account",
+            "identity.sign_in",
+            "identity.create_account",
+            "identity.enable_account",
+            "identity.change_password",
+        ]
+    );
+
+    // An account disabled while its password is checked: the sign-in waits for the
+    // change in progress, sees it once it commits, and opens no session.
+    let created = call(Method::POST, "/api/v1/trio/identity/accounts")
+        .json(json!({
+            "person_id": "cy",
+            "name": "Cy",
+            "password": "cy's password",
+            "administrator": false,
+        }))
+        .send(&app)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let mut change = postgres.pool().begin().await.unwrap();
+    sqlx::query("UPDATE trio_identity.accounts SET enabled = false WHERE person_id = 'cy'")
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    let signing_in = tokio::spawn({
+        let app = app.clone();
+        async move {
+            Call::new(Method::POST, "/auth/sign-in")
+                .form(&[("person_id", "cy"), ("password", "cy's password")])
+                .send(&app)
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!signing_in.is_finished());
+    change.commit().await.unwrap();
+    let refused = signing_in.await.unwrap();
+    assert_eq!(refused.code(), "sign_in_refused", "{}", refused.body);
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM trio_identity.sessions WHERE person_id = 'cy'")
+            .fetch_one(postgres.pool())
+            .await
+            .unwrap();
+    assert_eq!(sessions, 0);
 }

@@ -3,10 +3,11 @@
 #
 # 1. Its lockfile pins the same dependency versions as the workspace's.
 # 2. As shipped, it does not build, and the build names every blank still to choose.
-# 3. A copy with every blank filled, every protection that can be off turned on, and
-#    PostgreSQL storage, builds and its profile holds together.
-# 4. A copy with those protections off, as the template says to leave them off, and the
-#    embedded storage, builds and its profile holds together too.
+# 3. A copy with every blank filled, OpenID Connect sign-in, every hardening option
+#    turned on, and PostgreSQL storage, builds and its profile holds together.
+# 4. A copy with local accounts, every hardening option off, as the template says to
+#    leave them off, and the embedded storage, builds and its profile holds together
+#    too.
 #
 # The values filled in below are made up for this check only. They are not a
 # recommendation: an application chooses its own.
@@ -72,7 +73,7 @@ if [ "$missing" -ne 0 ]; then
 fi
 echo "check_template: the template stops the build at all $count blanks"
 
-# Fills the first blank left for $2 in the copy at $1 with $3. A key two policies share,
+# Fills the first blank left for $2 in the copy at $1 with $3. A key several policies share,
 # such as refresh_interval, is filled in the order the template lists it.
 fill() {
     local file="$1/src/main.rs" key="$2" value="$3"
@@ -103,8 +104,8 @@ use_adapter() {
     rm -f "$manifest.orig"
 }
 
-# Replaces a protection that can be off, from its constant to the closing `});`, with
-# `None` of type $3, as the template says to leave it off.
+# Replaces a hardening option, from its constant to the closing `});`, with `None` of
+# type $3, as the template says to leave it off.
 turn_off() {
     local file="$1/src/main.rs" constant="$2" type="$3"
     if ! awk -v constant="$constant" -v type="$type" '
@@ -118,7 +119,7 @@ turn_off() {
         { print }
         END { exit found ? 0 : 1 }
     ' "$file" >"$file.new"; then
-        echo "check_template: no protection $constant to turn off" >&2
+        echo "check_template: no option $constant to turn off" >&2
         exit 1
     fi
     mv "$file.new" "$file"
@@ -130,24 +131,14 @@ fill_always_on() {
     fill "$1" ENV_PREFIX '"TEMPLATE_CHECK"'
     fill "$1" session_lifetime 'Duration::from_secs(6_543)'
     fill "$1" idle_timeout 'Duration::from_secs(321)'
-    fill "$1" sign_in_attempt_lifetime 'Duration::from_secs(99)'
-    fill "$1" provider_key_lifetime 'Duration::from_secs(876)'
-    fill "$1" provider_key_min_refresh 'Duration::from_secs(13)'
-    fill "$1" provider_request_timeout 'Duration::from_secs(9)'
-    fill "$1" token_clock_leeway 'Duration::from_secs(3)'
     fill "$1" max_return_to_chars '1_111'
-    fill "$1" service_account_use_precision 'Duration::from_secs(37)'
-    fill "$1" events_per_read '41'
-    fill "$1" max_target_chars '333'
-    fill "$1" max_detail_bytes '3_333'
-    fill "$1" max_refusal_body_bytes '2_222'
     fill "$1" max_request_body_bytes '65_432'
     fill "$1" listen 'Listen::Loopback'
 }
 
 # Builds the copy at $1 and checks that its profile holds together: `serve` checks the
-# profile first, so with an empty environment it gets as far as asking for the OpenID
-# Connect issuer.
+# profile first, so with an empty environment it gets as far as asking for the first
+# sign-in variable, $2.
 build_and_start() {
     if grep -q 'compile_error!(' "$1/src/main.rs"; then
         echo "check_template: blanks left after filling:" >&2
@@ -161,19 +152,26 @@ build_and_start() {
         echo "check_template: serve started with an empty environment" >&2
         exit 1
     fi
-    if ! grep -qF "TEMPLATE_CHECK_OIDC_ISSUER" "$work/serve.log"; then
+    if ! grep -qF "$2" "$work/serve.log"; then
         echo "check_template: the filled profile was refused:" >&2
         cat "$work/serve.log" >&2
         exit 1
     fi
 }
 
-# 3. Every blank filled, with request limits and switches on, on PostgreSQL.
+# 3. Every blank filled, with OpenID Connect and every hardening option on, on
+#    PostgreSQL.
 filled="$work/filled"
 copy_template "$filled"
 use_adapter "$filled" postgres
 fill_always_on "$filled"
 fill "$filled" STORAGE 'Storage::Postgres(trio::PoolPolicy { acquire_timeout: Duration::from_secs(17), connection_idle_timeout: Some(Duration::from_secs(444)), connection_max_lifetime: None })'
+fill "$filled" SIGN_IN 'SignIn::OpenIdConnect(trio::OidcPolicy { sign_in_attempt_lifetime: Duration::from_secs(99), provider_key_lifetime: Duration::from_secs(876), provider_key_min_refresh: Duration::from_secs(13), provider_request_timeout: Duration::from_secs(9), token_clock_leeway: Duration::from_secs(3), service_account_use_precision: Duration::from_secs(37) })'
+fill "$filled" forwarded_for 'ForwardedFor::TrustedProxies'
+fill "$filled" events_per_read '41'
+fill "$filled" max_target_chars '333'
+fill "$filled" max_detail_bytes '3_333'
+fill "$filled" max_refusal_body_bytes '2_222'
 
 fill "$filled" initial_requests_per_minute '432'
 fill "$filled" initial_request_timeout_seconds '19'
@@ -193,18 +191,25 @@ fill "$filled" refresh_interval 'Duration::from_secs(14)'
 fill "$filled" max_reason_chars '88'
 # The switches' refresh interval, after the limits' above.
 fill "$filled" refresh_interval 'Duration::from_secs(16)'
-build_and_start "$filled"
-echo "check_template: a copy on PostgreSQL with every protection on builds and its profile holds together"
+# Lockdown's, after the switches'.
+fill "$filled" max_reason_chars '77'
+fill "$filled" refresh_interval 'Duration::from_secs(18)'
+build_and_start "$filled" TEMPLATE_CHECK_OIDC_ISSUER
+echo "check_template: a copy on PostgreSQL with OpenID Connect and every hardening option on builds and its profile holds together"
 
-# 4. Request limits and switches left off, as the template says: `None`, on the
-#    embedded adapter.
+# 4. Local accounts, with every hardening option left off, as the template says:
+#    `None`, on the embedded adapter.
 off="$work/off"
 copy_template "$off"
 use_adapter "$off" embedded
 fill_always_on "$off"
 fill "$off" STORAGE 'Storage::Embedded(trio::EmbeddedPolicy { write_wait_timeout: Duration::from_secs(7) })'
+fill "$off" SIGN_IN 'SignIn::LocalAccounts(trio::LocalAccountPolicy { min_password_chars: 11, max_password_chars: 222, hash_memory_kib: 4_321, hash_iterations: 2, hash_parallelism: 1, max_concurrent_hashes: 5 })'
+fill "$off" forwarded_for 'ForwardedFor::Refused'
 
+turn_off "$off" AUDIT AuditPolicy
 turn_off "$off" REQUEST_LIMITS LimitPolicy
 turn_off "$off" SWITCHES SwitchPolicy
-build_and_start "$off"
-echo "check_template: an embedded copy with request limits and switches off builds and its profile holds together"
+turn_off "$off" LOCKDOWN LockdownPolicy
+build_and_start "$off" TEMPLATE_CHECK_PUBLIC_URL
+echo "check_template: an embedded copy with local accounts and every hardening option off builds and its profile holds together"

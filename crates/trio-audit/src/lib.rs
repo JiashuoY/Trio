@@ -1,5 +1,5 @@
-//! The audit trail of Trio's hardened core: append-only events that say who changed or
-//! was refused what, when, and from which client address.
+//! The audit trail, a hardening option around Trio's core: append-only events that say
+//! who changed or was refused what, when, and from which client address.
 //!
 //! A change is recorded with [`Audit::record`] inside the transaction that makes it, so
 //! a rollback discards the event with the change. A refusal is recorded with
@@ -9,11 +9,13 @@
 //!
 //! The [`Audit`] component brings a layer that records every change an actor was
 //! refused with 403, and the administrators' read endpoint
-//! `GET /api/v1/trio/audit/events`. Every request inside the hardened core carries the
-//! [`Audit`], so handlers take it as an extractor.
+//! `GET /api/v1/trio/audit/events`. Every request carries the [`Audit`], so handlers
+//! take it as an extractor.
 //!
-//! The audit trail cannot be switched off. Its size caps come from the application's
-//! [`AuditPolicy`]; Trio holds no values of its own.
+//! The audit trail is an option, off unless the application turns it on with its
+//! [`AuditPolicy`], which gives its size caps; Trio holds no values of its own. With it
+//! off, [`Audit::off`] stands in: handlers record their changes the same way, and
+//! nothing is kept, refused requests are not recorded, and there is no read endpoint.
 
 use std::{
     collections::VecDeque,
@@ -345,11 +347,11 @@ fn truncate(text: &str, limit: usize) -> &str {
     }
 }
 
-/// The audit trail as a component of the hardened core, and the handle that records
-/// changes and refusals in it.
+/// The audit trail as a component, and the handle that records changes and refusals in
+/// it; or, with the trail off, a stand-in that records nothing.
 #[derive(Clone)]
 pub struct Audit {
-    inner: Arc<Inner>,
+    inner: Option<Arc<Inner>>,
 }
 
 struct Inner {
@@ -368,22 +370,28 @@ impl Audit {
     ) -> Result<Audit, String> {
         policy.validate()?;
         Ok(Audit {
-            inner: Arc::new(Inner {
+            inner: Some(Arc::new(Inner {
                 store,
                 events,
                 policy,
-            }),
+            })),
         })
     }
 
-    /// The policy the audit trail keeps to.
-    pub fn policy(&self) -> &AuditPolicy {
-        &self.inner.policy
+    /// The audit trail switched off: it records nothing, keeps no records, and serves no
+    /// endpoint, so handlers record their changes the same way either way.
+    pub fn off() -> Audit {
+        Audit { inner: None }
     }
 
-    /// Where the events are kept.
-    pub fn store(&self) -> &dyn AuditStore {
-        &*self.inner.events
+    /// The policy the audit trail keeps to; `None` with the trail off.
+    pub fn policy(&self) -> Option<&AuditPolicy> {
+        self.inner.as_ref().map(|inner| &inner.policy)
+    }
+
+    /// Where the events are kept; `None` with the trail off.
+    pub fn store(&self) -> Option<&dyn AuditStore> {
+        self.inner.as_ref().map(|inner| &*inner.events)
     }
 
     /// Records a change in the caller's transaction, so a rollback discards the event
@@ -396,14 +404,17 @@ impl Audit {
         client_address: Option<IpAddr>,
         change: Change<'_>,
     ) -> Result<(), StorageError> {
+        let Some(inner) = &self.inner else {
+            return Ok(());
+        };
         let event = event(
-            self.policy(),
+            &inner.policy,
             actor,
             client_address,
             Outcome::Changed,
             change,
         )?;
-        self.inner.events.append(transaction, &event).await
+        inner.events.append(transaction, &event).await
     }
 
     /// Records a refused request on its own, with the error code and message as
@@ -415,25 +426,23 @@ impl Audit {
         client_address: Option<IpAddr>,
         refusal: Refusal<'_>,
     ) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let policy = &inner.policy;
         // Cut what a refusal names to the limits, so that a long path or message still
         // leaves a record.
         let change = Change {
             action: truncate(refusal.action, MAX_ACTION_CHARS),
             target: refusal
                 .target
-                .map(|target| truncate(target, self.policy().max_target_chars)),
-            detail: refusal_detail(self.policy(), refusal.code, refusal.message),
+                .map(|target| truncate(target, policy.max_target_chars)),
+            detail: refusal_detail(policy, refusal.code, refusal.message),
         };
         let recorded = async {
-            let event = event(
-                self.policy(),
-                actor,
-                client_address,
-                Outcome::Refused,
-                change,
-            )?;
-            let mut transaction = self.inner.store.begin().await?;
-            self.inner.events.append(&mut *transaction, &event).await?;
+            let event = event(policy, actor, client_address, Outcome::Refused, change)?;
+            let mut transaction = inner.store.begin().await?;
+            inner.events.append(&mut *transaction, &event).await?;
             transaction.commit().await
         };
         if let Err(error) = recorded.await {
@@ -445,8 +454,8 @@ impl Audit {
 impl<S: Send + Sync> FromRequestParts<S> for Audit {
     type Rejection = ApiError;
 
-    /// The audit trail the hardened core attached to the request; 500 for a service
-    /// built without one.
+    /// The audit trail, or its stand-in, attached to the request; 500 for a service
+    /// built without either.
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         parts.extensions.get::<Audit>().cloned().ok_or_else(|| {
             tracing::error!("a handler asked for the audit trail, but the service has none");
@@ -461,11 +470,15 @@ impl Component for Audit {
     }
 
     fn schema(&self) -> Option<Schema> {
-        self.inner.events.schema()
+        self.store().and_then(AuditStore::schema)
     }
 
     fn paths(&self) -> &'static [&'static str] {
-        &["/api/v1/trio/audit"]
+        if self.inner.is_some() {
+            &["/api/v1/trio/audit"]
+        } else {
+            &[]
+        }
     }
 
     fn stages(&self) -> &'static [Stage] {
@@ -473,24 +486,29 @@ impl Component for Audit {
     }
 
     fn routes(&self, _catalog: Catalog) -> Router {
+        if self.inner.is_none() {
+            return Router::new();
+        }
         Router::new()
             .route(EVENTS_PATH, get(list_events))
             .with_state(self.clone())
     }
 
     fn wrap(&self, stage: Stage, router: Router, _catalog: Catalog) -> Router {
-        if stage == Stage::Refusals {
-            // Every route sits inside this layer, so every handler can take the audit
-            // trail as an extractor.
-            router
-                .layer(middleware::from_fn_with_state(
-                    self.clone(),
-                    record_refusals,
-                ))
-                .layer(Extension(self.clone()))
+        if stage != Stage::Refusals {
+            return router;
+        }
+        // Every route sits inside this layer, so every handler can take the audit trail
+        // as an extractor.
+        let router = if self.inner.is_some() {
+            router.layer(middleware::from_fn_with_state(
+                self.clone(),
+                record_refusals,
+            ))
         } else {
             router
-        }
+        };
+        router.layer(Extension(self.clone()))
     }
 }
 
@@ -499,6 +517,10 @@ impl Component for Audit {
 /// through untouched; failing to record, or to read the body, leaves the response as it
 /// was.
 async fn record_refusals(State(audit): State<Audit>, request: Request, next: Next) -> Response {
+    let Some(max_refusal_body_bytes) = audit.policy().map(|policy| policy.max_refusal_body_bytes)
+    else {
+        return next.run(request).await;
+    };
     if matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
@@ -515,7 +537,7 @@ async fn record_refusals(State(audit): State<Audit>, request: Request, next: Nex
         return response;
     }
     let (parts, body) = response.into_parts();
-    let (envelope, body) = read_refusal(body, audit.policy().max_refusal_body_bytes).await;
+    let (envelope, body) = read_refusal(body, max_refusal_body_bytes).await;
     let code = envelope["error"]["code"].as_str().unwrap_or(FALLBACK_CODE);
     let message = envelope["error"]["message"]
         .as_str()
@@ -674,7 +696,10 @@ async fn list_events(
     if filter.before.is_some_and(|before| before < 1) {
         return Err(invalid_query("before must be a position of at least 1."));
     }
-    let events_per_read = audit.policy().events_per_read;
+    let events_per_read = audit
+        .policy()
+        .ok_or_else(ApiError::internal)?
+        .events_per_read;
     let limit = filter.limit.unwrap_or(i64::from(events_per_read));
     let Some(limit) = u32::try_from(limit)
         .ok()
@@ -687,6 +712,7 @@ async fn list_events(
     };
     let events = audit
         .store()
+        .ok_or_else(ApiError::internal)?
         .events(&EventQuery {
             actor_id: filter.actor_id,
             target: filter.target,
