@@ -21,7 +21,8 @@ use axum::{
 use serde_json::{Value, json};
 use trio::{
     AssembleFuture, Assembly, Components, Config, ForwardedFor, Listen, PoolPolicy, Profile,
-    ServicePolicy, SignIn, SignInConfig, SignInKind, Storage, StorageConfig, TrioComponents,
+    RefusedRoles, ServicePolicy, SignIn, SignInConfig, SignInKind, Storage, StorageConfig,
+    TrioComponents,
 };
 use trio_audit::{Audit, AuditPolicy, Change};
 use trio_core::{
@@ -33,7 +34,10 @@ use trio_embedded::{Embedded, EmbeddedPolicy};
 use trio_guard::GuardPolicy;
 use trio_identity::SessionPolicy;
 use trio_identity::testing::{Account, FakeProvider, PUBLIC_URL, account};
-use trio_postgres::{Postgres, testing::TestDatabase};
+use trio_postgres::{
+    Postgres,
+    testing::{self, TestDatabase},
+};
 
 /// Trio's components with OpenID Connect, every hardening option on, and the made-up
 /// values of each component's test policy.
@@ -707,7 +711,7 @@ async fn on_postgresql_resetting_keeps_trios_records() {
     })
     .await;
     assert_eq!(
-        schemas(&postgres).await,
+        testing::schemas(postgres.pool()).await,
         ["greetings", "trio_audit", "trio_guard", "trio_identity"]
     );
 }
@@ -735,19 +739,6 @@ const NOTES: Module = Module {
 /// Routes that answer with a module's ID at its prefix.
 fn routes_of(module: Module) -> Router {
     Router::new().route("/", get(move || async move { module.id }))
-}
-
-/// The schemas of the database `postgres` keeps, other than PostgreSQL's own and
-/// `public`, in order.
-async fn schemas(postgres: &Postgres) -> Vec<String> {
-    trio_postgres::sqlx::query_scalar(
-        "SELECT nspname::text FROM pg_namespace \
-         WHERE nspname NOT LIKE 'pg\\_%' AND nspname NOT IN ('information_schema', 'public') \
-         ORDER BY nspname",
-    )
-    .fetch_all(postgres.pool())
-    .await
-    .unwrap()
 }
 
 #[tokio::test]
@@ -806,9 +797,44 @@ async fn on_postgresql_trio_starts_with_no_modules() {
         .await;
     assert_eq!(catalog.body, json!([]));
     assert_eq!(
-        schemas(&postgres).await,
+        testing::schemas(postgres.pool()).await,
         ["trio_audit", "trio_guard", "trio_identity"]
     );
+}
+
+#[tokio::test]
+async fn on_postgresql_a_refused_role_stops_the_open_in_its_own_words() {
+    let database = TestDatabase::new().await;
+    let (rolsuper, rolbypassrls): (bool, bool) = trio_postgres::sqlx::query_as(
+        "SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(database.postgres().await.pool())
+    .await
+    .unwrap();
+    let storage = Storage::Postgres(PoolPolicy {
+        refused_roles: RefusedRoles {
+            superuser: true,
+            bypass_row_level_security: true,
+        },
+        ..PoolPolicy::for_tests()
+    });
+    let config = StorageConfig::Postgres {
+        options: Box::new(database.options()),
+        max_connections: 2,
+    };
+    let opened = config.open(&storage).await;
+    // The test role decides which branch runs: CI connects as a superuser, and a local
+    // ordinary role is not refused.
+    if rolsuper || rolbypassrls {
+        let error = opened.unwrap_err().to_string();
+        assert!(error.starts_with("the database role "), "{error}");
+        assert!(
+            error.contains("which bypasses row-level security; the profile refuses it"),
+            "{error}"
+        );
+    } else {
+        assert_eq!(opened.unwrap().name(), "PostgreSQL");
+    }
 }
 
 #[tokio::test]
@@ -883,7 +909,7 @@ async fn on_postgresql_schemas_follow_the_modules_dependencies() {
         .await
         .unwrap();
     assert_eq!(
-        schemas(&postgres).await,
+        testing::schemas(postgres.pool()).await,
         [
             "notes",
             "owners",

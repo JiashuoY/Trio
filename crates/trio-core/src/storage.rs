@@ -250,6 +250,8 @@ pub enum StorageError {
     /// Something the adapter does not keep, such as a schema that brings only SQL to an
     /// adapter without SQL.
     Unsupported(String),
+    /// The storage is reached as something the profile refuses, such as a database role.
+    Refused(String),
     /// A transaction another adapter began.
     ForeignTransaction,
 }
@@ -279,7 +281,9 @@ impl fmt::Display for StorageError {
             Self::Apply { schema, error } => {
                 write!(formatter, "could not create schema {schema}: {error}")
             }
-            Self::Invalid(message) | Self::Unsupported(message) => formatter.write_str(message),
+            Self::Invalid(message) | Self::Unsupported(message) | Self::Refused(message) => {
+                formatter.write_str(message)
+            }
             Self::ForeignTransaction => {
                 formatter.write_str("the transaction was begun by another storage adapter")
             }

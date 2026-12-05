@@ -165,7 +165,7 @@ filled="$work/filled"
 copy_template "$filled"
 use_adapter "$filled" postgres
 fill_always_on "$filled"
-fill "$filled" STORAGE 'Storage::Postgres(trio::PoolPolicy { acquire_timeout: Duration::from_secs(17), connection_idle_timeout: Some(Duration::from_secs(444)), connection_max_lifetime: None })'
+fill "$filled" STORAGE 'Storage::Postgres(trio::PoolPolicy { acquire_timeout: Duration::from_secs(17), connection_idle_timeout: Some(Duration::from_secs(444)), connection_max_lifetime: None, refused_roles: trio::RefusedRoles { superuser: true, bypass_row_level_security: false } })'
 fill "$filled" SIGN_IN 'SignIn::OpenIdConnect(trio::OidcPolicy { sign_in_attempt_lifetime: Duration::from_secs(99), provider_key_lifetime: Duration::from_secs(876), provider_key_min_refresh: Duration::from_secs(13), provider_request_timeout: Duration::from_secs(9), token_clock_leeway: Duration::from_secs(3), service_account_use_precision: Duration::from_secs(37) })'
 fill "$filled" forwarded_for 'ForwardedFor::TrustedProxies'
 fill "$filled" events_per_read '41'

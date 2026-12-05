@@ -10,6 +10,11 @@
 //! and a database whose schema came from different SQL is refused; start again with a
 //! new database. A module that brings no SQL is refused at start.
 //!
+//! [`Postgres::connect`] refuses the database role it connects as when the profile's
+//! [`RefusedRoles`] say to: a superuser, which bypasses row-level security and can switch
+//! triggers off, such as those that keep the audit trail append-only, and a role with
+//! BYPASSRLS, which row-level security does not apply to.
+//!
 //! For development and tests, `Store::reset` drops the modules' schemas with every
 //! record in them and creates them again from their SQL, in one transaction: Trio's own
 //! schemas and the components' are kept. A dropped schema takes along what depends on
@@ -110,6 +115,40 @@ pub struct PoolPolicy {
     /// How long a connection is used before it is closed and replaced; `None` keeps it
     /// for as long as it works. Above zero when set.
     pub connection_max_lifetime: Option<Duration>,
+    /// The database roles the pool refuses to connect as.
+    pub refused_roles: RefusedRoles,
+}
+
+/// The database roles the pool refuses to connect as, checked when the pool is
+/// connected. Each is refused only when its field says so: `false` leaves that
+/// protection off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefusedRoles {
+    /// Refuse to connect as a superuser, which bypasses row-level security and can switch
+    /// triggers off.
+    pub superuser: bool,
+    /// Refuse to connect as a role with BYPASSRLS, which row-level security does not apply
+    /// to.
+    pub bypass_row_level_security: bool,
+}
+
+/// Why `refused` refuses the role `role` with these attributes, or `None`. Superusers
+/// are checked first. The attributes are taken as they are: a superuser without
+/// BYPASSRLS is refused only when superusers are.
+fn refusal(refused: &RefusedRoles, role: &str, superuser: bool, bypass: bool) -> Option<String> {
+    if refused.superuser && superuser {
+        Some(format!(
+            "the database role {role} is a superuser, which bypasses row-level security; the \
+             profile refuses it, so connect as an ordinary role"
+        ))
+    } else if refused.bypass_row_level_security && bypass {
+        Some(format!(
+            "the database role {role} has BYPASSRLS, which bypasses row-level security; the \
+             profile refuses it, so connect as a role without it"
+        ))
+    } else {
+        None
+    }
 }
 
 impl PoolPolicy {
@@ -150,6 +189,11 @@ impl PoolPolicy {
             acquire_timeout: Duration::from_secs(23),
             connection_idle_timeout: Some(Duration::from_secs(97)),
             connection_max_lifetime: None,
+            // Made up; refuses nothing, so tests may connect as any role.
+            refused_roles: RefusedRoles {
+                superuser: false,
+                bypass_row_level_security: false,
+            },
         }
     }
 }
@@ -165,9 +209,11 @@ pub(crate) fn failed(error: sqlx::Error) -> StorageError {
 }
 
 impl Postgres {
-    /// Connects a pool of at most `max_connections`, kept as `policy` says. Connections
-    /// are opened as they are needed. A superuser role is accepted with a warning, since
-    /// it can bypass the triggers that keep the audit trail append-only.
+    /// Connects a pool of at most `max_connections`, kept as `policy` says, and checks
+    /// the role it connects as with [`Postgres::refuse_roles`] and the policy's
+    /// `refused_roles`: a refused role closes the pool again. Connections are opened as
+    /// they are needed. A superuser role the policy does not refuse is accepted with a
+    /// warning, since it can bypass the triggers that keep the audit trail append-only.
     pub async fn connect(
         options: PgConnectOptions,
         max_connections: u32,
@@ -182,23 +228,51 @@ impl Postgres {
             .connect_with(options)
             .await
             .map_err(failed)?;
-        let superuser: bool =
-            sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
-                .fetch_one(&pool)
-                .await
-                .map_err(failed)?;
+        let postgres = Self { pool };
+        let superuser = match postgres.check_role(&policy.refused_roles).await {
+            Ok(superuser) => superuser,
+            Err(error) => {
+                postgres.pool.close().await;
+                return Err(error);
+            }
+        };
         if superuser {
             tracing::warn!(
                 "the database role is a superuser, which can bypass the append-only audit \
                  trail; connect as an ordinary role"
             );
         }
-        Ok(Self { pool })
+        Ok(postgres)
     }
 
-    /// The adapter around an existing pool.
+    /// The adapter around an existing pool. It checks nothing about the pool's role;
+    /// [`Postgres::refuse_roles`] does.
     pub fn from_pool(pool: PgPool) -> Postgres {
         Self { pool }
+    }
+
+    /// Refuses the role the pool connects as, with [`StorageError::Refused`] naming it,
+    /// when `refused` says to: a superuser, or a role with BYPASSRLS. [`Postgres::connect`]
+    /// checks its pool with the profile's choice; an application can check a pool it
+    /// brought itself, such as in its tests.
+    pub async fn refuse_roles(&self, refused: &RefusedRoles) -> Result<(), StorageError> {
+        self.check_role(refused).await.map(|_| ())
+    }
+
+    /// Refuses the pool's role as [`Postgres::refuse_roles`] does, and otherwise says
+    /// whether it is a superuser.
+    async fn check_role(&self, refused: &RefusedRoles) -> Result<bool, StorageError> {
+        let (role, superuser, bypass): (String, bool, bool) = sqlx::query_as(
+            "SELECT current_user::text, rolsuper, rolbypassrls FROM pg_roles \
+             WHERE rolname = current_user",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(failed)?;
+        match refusal(refused, &role, superuser, bypass) {
+            Some(message) => Err(StorageError::Refused(message)),
+            None => Ok(superuser),
+        }
     }
 
     /// The connection pool, for a module's SQL.
@@ -464,6 +538,42 @@ mod tests {
             },
         ] {
             assert!(broken.validate().is_err(), "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn roles_are_refused_as_the_policy_says() {
+        let superuser = Some(
+            "the database role a is a superuser, which bypasses row-level security; the profile \
+             refuses it, so connect as an ordinary role",
+        );
+        let bypass = Some(
+            "the database role a has BYPASSRLS, which bypasses row-level security; the profile \
+             refuses it, so connect as a role without it",
+        );
+        // Each role kind, as (rolsuper, rolbypassrls), with what each policy, as
+        // (superuser, bypass_row_level_security), answers it.
+        let cases = [
+            ((false, false), [None, None, None, None]),
+            ((true, false), [None, None, superuser, superuser]),
+            ((false, true), [None, bypass, None, bypass]),
+            ((true, true), [None, bypass, superuser, superuser]),
+        ];
+        let policies = [(false, false), (false, true), (true, false), (true, true)];
+        for ((is_superuser, has_bypass), answers) in cases {
+            for ((superuser, bypass_row_level_security), answer) in
+                policies.into_iter().zip(answers)
+            {
+                let refused = RefusedRoles {
+                    superuser,
+                    bypass_row_level_security,
+                };
+                assert_eq!(
+                    refusal(&refused, "a", is_superuser, has_bypass).as_deref(),
+                    answer,
+                    "{refused:?} against rolsuper {is_superuser}, rolbypassrls {has_bypass}"
+                );
+            }
         }
     }
 }
