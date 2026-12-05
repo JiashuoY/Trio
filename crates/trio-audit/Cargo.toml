@@ -1,0 +1,31 @@
+[package]
+name = "trio-audit"
+description = "The audit trail of Trio's hardened core: append-only events recorded with the changes they describe."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[features]
+# Made-up policy values for Trio's own tests; never a recommendation.
+testing = []
+
+[dependencies]
+trio-core.workspace = true
+axum.workspace = true
+http-body.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+trio-core = { workspace = true, features = ["testing"] }
+trio-audit = { path = ".", features = ["testing"] }
+tower.workspace = true
+
+[lints]
+workspace = true

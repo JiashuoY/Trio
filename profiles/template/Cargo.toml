@@ -1,0 +1,17 @@
+# Trio's template profile. Copy this directory, choose every value in src/main.rs,
+# then build. See "Quick start" in the README.
+[package]
+name = "trio-profile-template"
+description = "A blank Trio profile: every policy value is left for the application to choose."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+trio = { path = "../../crates/trio" }
+trio-core = { path = "../../crates/trio-core" }
+
+# A profile is its own workspace, so a copy builds wherever it sits in the checkout.
+[workspace]

@@ -1,0 +1,39 @@
+[package]
+name = "trio-identity"
+description = "Sign-in for Trio's hardened core: OpenID Connect, server-side sessions, and service accounts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[features]
+testing = ["dep:rsa", "trio-core/testing", "trio-audit/testing"]
+
+[dependencies]
+trio-core.workspace = true
+trio-audit.workspace = true
+axum.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+jsonwebtoken.workspace = true
+reqwest.workspace = true
+rsa = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+trio-core = { workspace = true, features = ["testing"] }
+tower.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "sign_in"
+required-features = ["testing"]

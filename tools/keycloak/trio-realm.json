@@ -1,0 +1,107 @@
+{
+  "realm": "trio",
+  "displayName": "Trio development",
+  "enabled": true,
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "groups": [
+    { "name": "trio-administrators", "path": "/trio-administrators" },
+    { "name": "staff", "path": "/staff" }
+  ],
+  "clients": [
+    {
+      "clientId": "trio",
+      "name": "Trio",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "test-only-trio-client-secret",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": ["http://127.0.0.1*", "http://localhost*"],
+      "webOrigins": ["+"],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://127.0.0.1*##http://localhost*"
+      },
+      "protocolMappers": [
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "consentRequired": false,
+          "config": {
+            "claim.name": "groups",
+            "full.path": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "trio-test-service",
+      "name": "Trio test service account",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "test-only-service-secret",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "protocolMappers": [
+        {
+          "name": "trio audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "trio",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "ada",
+      "enabled": true,
+      "email": "ada@trio.test",
+      "emailVerified": true,
+      "firstName": "Ada",
+      "lastName": "Administrator",
+      "groups": ["/trio-administrators", "/staff"],
+      "credentials": [
+        { "type": "password", "value": "test-only-ada-password", "temporary": false }
+      ],
+      "requiredActions": []
+    },
+    {
+      "username": "ben",
+      "enabled": true,
+      "email": "ben@trio.test",
+      "emailVerified": true,
+      "firstName": "Ben",
+      "lastName": "Member",
+      "groups": ["/staff"],
+      "credentials": [
+        { "type": "password", "value": "test-only-ben-password", "temporary": false }
+      ],
+      "requiredActions": []
+    },
+    {
+      "username": "service-account-trio-test-service",
+      "enabled": true,
+      "serviceAccountClientId": "trio-test-service"
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+[package]
+name = "trio-guard"
+description = "Request limits, module switches, and lockdown for Trio's hardened core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[features]
+# Made-up policy values for Trio's own tests; never a recommendation.
+testing = ["trio-audit/testing"]
+
+[dependencies]
+trio-core.workspace = true
+trio-audit.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+trio-core = { workspace = true, features = ["testing"] }
+trio-audit = { workspace = true, features = ["testing"] }
+trio-guard = { path = ".", features = ["testing"] }
+tower.workspace = true
+
+[lints]
+workspace = true

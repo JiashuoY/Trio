@@ -1,0 +1,11 @@
+# Trio development instructions
+
+- Read [the decisions](docs/decisions.md) first. Trio is a business collaboration tool on which each business writes its own rules as modules; keep any one business's rules and feature tracking out of Trio itself.
+- Write code, comments, documentation, and commits in English.
+- Trio is AGPL-3.0-only, but reuse only permissively licensed code that allows closed-source use, keep its notices, and never read or adapt copyleft code. `python3 tools/license_check.py` must pass.
+- Author commits only with an email listed in `CLA-SIGNATURES`; `python3 tools/cla_check.py origin/main HEAD` must pass.
+- Run the checks in [the README](README.md#develop) before reporting a change complete. Tests that need PostgreSQL read `TRIO_TEST_DATABASE_URL` (such as `postgres://trio:trio@127.0.0.1:5432/postgres`) and fail without it.
+- Keep the hardened core generic: nothing in it names or is specific to one application.
+- Keep policy out of Trio: no limits, bounds, lifetimes, intervals, size caps, windows, or defaults in the engines. Every such value comes from the profile, as [the decisions](docs/decisions.md#profiles-and-policy) describe. A protection that can be off stays off unless the profile turns it on; one that cannot be off requires its values.
+- A new policy value is a field in the engine's policy, a blank in `profiles/template` with a `compile_error!` that says what to choose, a row in the README, and a made-up value in the engine's `for_tests()`. `tools/check_template.sh` must pass.
+- Tests use made-up values from test code only; never present a value as a recommendation.
