@@ -2,11 +2,13 @@
 //! opens itself, with no database server, on [redb](https://docs.rs/redb).
 //!
 //! Trio's engines keep their records in tables whose names start with `trio_`. Modules
-//! keep theirs in tables of their own, named after the module, such as
-//! `greetings.messages`: each table maps text keys, in byte order, to JSON values. A
-//! handler takes [`Embedded`] as an extractor, reads in a [`ReadTransaction`], and
-//! changes records in a [`WriteTransaction`] it shares with the audit record of its
-//! change:
+//! keep theirs in tables of their own, which each module declares with
+//! `App::embedded_tables` and which are named after its schema, `Module::schema`, its ID
+//! with underscores: the table `messages` of the module `greetings` is
+//! `greetings.messages`. Each table maps text keys, in byte order, to JSON values, and
+//! a module reaches no table it did not declare. A handler takes [`Embedded`] as an
+//! extractor, reads in a [`ReadTransaction`], and changes records in a
+//! [`WriteTransaction`] it shares with the audit record of its change:
 //!
 //! ```no_run
 //! use trio_audit::{Audit, Change};
@@ -42,13 +44,18 @@
 //! ```
 //!
 //! One write transaction runs at a time; the next waits for it to commit or drop, for
-//! at most the [`EmbeddedPolicy`]'s wait, and then fails. Reads never wait. Trio is
-//! pre-alpha and has no migrations: a record Trio cannot read is reported, never
-//! converted.
+//! at most the [`EmbeddedPolicy`]'s wait, and then fails. Reads never wait. The adapter
+//! keeps no row-level security. Trio is pre-alpha and has no migrations: the file
+//! records each module's declared tables and refuses a changed declaration, and a
+//! record Trio cannot read is reported, never converted; start again with a new file.
+//!
+//! For development and tests, `Store::reset` empties the modules' declared tables in
+//! one write: Trio's own tables and the components' are kept.
 
 use std::{
+    collections::BTreeSet,
     path::Path,
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -59,7 +66,10 @@ use redb::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{Mutex, OwnedMutexGuard};
-use trio_core::{Adapter, ApiError, Schema, StorageError, StorageFuture, Store};
+use trio_core::{
+    Adapter, ApiError, Schema, StorageError, StorageFuture, Store, valid_schema_name,
+    valid_table_name,
+};
 
 mod audit;
 mod guard;
@@ -104,12 +114,20 @@ impl EmbeddedPolicy {
     }
 }
 
+/// The table that records each module's declared tables: the schema's name, and the
+/// sorted JSON array of its table names.
+pub(crate) const SCHEMAS: JsonTable = JsonTable::new("trio_storage.schemas");
+
+/// The full names, `<schema>.<table>`, of the tables applied schemas declare.
+type Declared = Arc<RwLock<BTreeSet<String>>>;
+
 /// The embedded adapter: one database file every component and module shares.
 #[derive(Clone)]
 pub struct Embedded {
     database: Arc<Database>,
     writer: Arc<Mutex<()>>,
     write_wait_timeout: Duration,
+    declared: Declared,
     #[cfg(feature = "testing")]
     broken: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -126,7 +144,8 @@ pub(crate) fn failed(error: impl Into<Box<dyn std::error::Error + Send + Sync>>)
 
 impl Embedded {
     /// Opens the database file at `path`, creating it when it does not exist, with
-    /// writes taking turns as `policy` says. Only one process may have the file open.
+    /// writes taking turns as `policy` says. One process at a time may have the file
+    /// open, because redb locks it: a second open fails while the first is open.
     pub fn open(path: impl AsRef<Path>, policy: &EmbeddedPolicy) -> Result<Embedded, StorageError> {
         policy.validate().map_err(StorageError::Invalid)?;
         Ok(Self::around(
@@ -150,6 +169,7 @@ impl Embedded {
             database: Arc::new(database),
             writer: Arc::new(Mutex::new(())),
             write_wait_timeout: policy.write_wait_timeout,
+            declared: Declared::default(),
             #[cfg(feature = "testing")]
             broken: Arc::default(),
         }
@@ -166,6 +186,7 @@ impl Embedded {
         self.check()?;
         Ok(ReadTransaction {
             inner: self.database.begin_read().map_err(failed)?,
+            declared: Arc::clone(&self.declared),
         })
     }
 
@@ -186,6 +207,7 @@ impl Embedded {
         })?;
         Ok(WriteTransaction {
             inner: self.database.begin_write().map_err(failed)?,
+            declared: Arc::clone(&self.declared),
             _writer: writer,
         })
     }
@@ -210,17 +232,54 @@ impl Adapter for Embedded {
         "embedded"
     }
 
-    /// The embedded adapter keeps no SQL: a module that brings a schema is refused.
+    /// Records each schema's declared tables, in one write, and makes them reachable.
+    /// A schema recorded before must declare the same tables, or the result is
+    /// [`StorageError::Mismatch`]; one that declares none, such as a schema with SQL
+    /// alone, is refused. The tables themselves are created when first written. The
+    /// names `trio` and `trio_*` are Trio's own.
     fn apply<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()> {
         Box::pin(async move {
-            match schemas.first() {
-                None => Ok(()),
-                Some(schema) => Err(StorageError::Unsupported(format!(
-                    "the embedded adapter keeps no SQL, so it cannot create schema {}; keep the \
-                     module's records in its own tables instead",
-                    schema.name
-                ))),
+            if schemas.is_empty() {
+                return Ok(());
             }
+            let mut write = self.write().await?;
+            apply_in(&mut write, schemas)?;
+            // Before the next write may begin, so that a reset committed after this
+            // apply is not undone here.
+            write
+                .commit_then(|| {
+                    self.declared
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend(full_names(schemas));
+                })
+                .await
+        })
+    }
+
+    /// Deletes every table of these schemas, in reverse order, and records their
+    /// declarations again, in order, in one write: when it fails nothing changes. The
+    /// names `trio` and `trio_*`, which hold Trio's own records, are refused.
+    fn reset<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()> {
+        Box::pin(async move {
+            let mut write = self.write().await?;
+            reset_in(&mut write, schemas)?;
+            // Before the next write may begin, so that an apply or reset committed after
+            // this one is not undone here, and in one change, so that a concurrent
+            // request never finds the tables undeclared.
+            write
+                .commit_then(|| {
+                    let mut declared = self
+                        .declared
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for schema in schemas {
+                        let prefix = format!("{}.", schema.name);
+                        declared.retain(|name| !name.starts_with(&prefix));
+                    }
+                    declared.extend(full_names(schemas));
+                })
+                .await
         })
     }
 
@@ -250,31 +309,119 @@ impl<S: Send + Sync> FromRequestParts<S> for Embedded {
     }
 }
 
-/// Whether a module may name a table `name`: 1 to 200 lowercase letters, digits, dots,
-/// underscores, or hyphens, starting with a letter, and not `trio` or starting with
-/// `trio_` or `trio.`, which Trio keeps for itself.
-pub fn valid_table_name(name: &str) -> bool {
-    name.bytes()
-        .next()
-        .is_some_and(|first| first.is_ascii_lowercase())
-        && name.len() <= 200
-        && name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._-".contains(&byte)
-        })
-        && name != "trio"
-        && !name.starts_with("trio_")
-        && !name.starts_with("trio.")
+/// The full names, `<schema>.<table>`, of the tables `schemas` declare.
+fn full_names(schemas: &[Schema]) -> impl Iterator<Item = String> + '_ {
+    schemas.iter().flat_map(|schema| {
+        schema
+            .tables
+            .iter()
+            .map(move |table| format!("{}.{table}", schema.name))
+    })
 }
 
-fn module_table(
-    name: &str,
-) -> Result<TableDefinition<'_, &'static str, &'static [u8]>, StorageError> {
-    if valid_table_name(name) {
+/// Whether `name`, a schema's or a table's, is one Trio keeps for its own records.
+fn trios_own(name: &str) -> bool {
+    name == "trio" || name.starts_with("trio_") || name.starts_with("trio.")
+}
+
+/// The name and the sorted, distinct table names of each schema, once every schema has
+/// a name a module may use and declares tables with valid names.
+fn checked(schemas: &[Schema]) -> Result<Vec<(&str, Vec<&'static str>)>, StorageError> {
+    schemas
+        .iter()
+        .map(|schema| {
+            let name = schema.name.as_str();
+            if trios_own(name) {
+                return Err(StorageError::Invalid(format!(
+                    "schema {name} is Trio's own: the names trio and trio_* hold Trio's own \
+                     records"
+                )));
+            }
+            if !valid_schema_name(name) {
+                return Err(StorageError::InvalidName(name.to_owned()));
+            }
+            if schema.tables.is_empty() {
+                return Err(StorageError::Unsupported(format!(
+                    "schema {name} declares no tables, which the embedded adapter keeps; a \
+                     module declares its tables with App::embedded_tables"
+                )));
+            }
+            if let Some(table) = schema.tables.iter().find(|table| !valid_table_name(table)) {
+                return Err(StorageError::Invalid(format!(
+                    "schema {name} declares table name {table:?}, which is not a lowercase \
+                     letter followed by up to 62 lowercase letters, digits, or underscores"
+                )));
+            }
+            let mut tables = schema.tables.to_vec();
+            tables.sort_unstable();
+            tables.dedup();
+            Ok((name, tables))
+        })
+        .collect()
+}
+
+/// Records the declared tables of each schema in `write`, in order: a schema recorded
+/// before must declare the same tables.
+fn apply_in(write: &mut WriteTransaction, schemas: &[Schema]) -> Result<(), StorageError> {
+    for (name, tables) in checked(schemas)? {
+        match write.get_from::<Vec<String>>(SCHEMAS, name)? {
+            Some(recorded) if recorded == tables => {}
+            Some(_) => {
+                return Err(StorageError::Mismatch {
+                    schema: name.to_owned(),
+                });
+            }
+            None => write.put_into(SCHEMAS, name, &tables)?,
+        }
+    }
+    Ok(())
+}
+
+/// Deletes every table of each schema in `write`, in reverse order, with its record,
+/// then records the declarations again, in order.
+fn reset_in(write: &mut WriteTransaction, schemas: &[Schema]) -> Result<(), StorageError> {
+    let checked = checked(schemas)?;
+    for (name, _) in checked.iter().rev() {
+        let prefix = format!("{name}.");
+        let tables: Vec<_> = write
+            .inner
+            .list_tables()
+            .map_err(failed)?
+            .filter(|table| table.name().starts_with(&prefix))
+            .collect();
+        for table in tables {
+            write.inner.delete_table(table).map_err(failed)?;
+        }
+        write.remove_from(SCHEMAS, name)?;
+    }
+    for (name, tables) in &checked {
+        write.put_into(SCHEMAS, name, tables)?;
+    }
+    Ok(())
+}
+
+/// A module's table `name`, which an applied schema declared.
+fn module_table<'n>(
+    declared: &RwLock<BTreeSet<String>>,
+    name: &'n str,
+) -> Result<TableDefinition<'n, &'static str, &'static [u8]>, StorageError> {
+    if trios_own(name) {
+        return Err(StorageError::Invalid(format!(
+            "{name:?} is not a table name a module may use; Trio keeps trio, trio_*, and \
+             trio.* for its own records"
+        )));
+    }
+    let known = declared
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(name);
+    if known {
         Ok(TableDefinition::new(name))
     } else {
         Err(StorageError::Invalid(format!(
-            "{name:?} is not a table name a module may use; use the module's ID, a dot, and a \
-             name of lowercase letters, digits, underscores, or hyphens"
+            "table {name} is not declared; a module declares its tables with \
+             App::embedded_tables and names them <its schema>.<table>, such as \
+             greetings.messages"
         )))
     }
 }
@@ -329,6 +476,7 @@ pub(crate) fn entries_in<V: DeserializeOwned>(
 /// A read of the records as they were when it began.
 pub struct ReadTransaction {
     inner: redb::ReadTransaction,
+    declared: Declared,
 }
 
 impl ReadTransaction {
@@ -338,7 +486,7 @@ impl ReadTransaction {
         table: &str,
         key: &str,
     ) -> Result<Option<V>, StorageError> {
-        self.get_from(module_table(table)?, key)
+        self.get_from(module_table(&self.declared, table)?, key)
     }
 
     /// Every key of a module's table that starts with `prefix`, with its value, in key
@@ -348,7 +496,7 @@ impl ReadTransaction {
         table: &str,
         prefix: &str,
     ) -> Result<Vec<(String, V)>, StorageError> {
-        self.entries_from(module_table(table)?, prefix)
+        self.entries_from(module_table(&self.declared, table)?, prefix)
     }
 
     /// The redb transaction, for reads the table API does not offer. It reads every
@@ -390,6 +538,7 @@ pub struct WriteTransaction {
     // Declared before the writer's guard, so the transaction ends before the next
     // write may begin.
     inner: redb::WriteTransaction,
+    declared: Declared,
     _writer: OwnedMutexGuard<()>,
 }
 
@@ -401,7 +550,7 @@ impl WriteTransaction {
         table: &str,
         key: &str,
     ) -> Result<Option<V>, StorageError> {
-        self.get_from(module_table(table)?, key)
+        self.get_from(module_table(&self.declared, table)?, key)
     }
 
     /// Every key of a module's table that starts with `prefix`, with its value, in key
@@ -411,7 +560,7 @@ impl WriteTransaction {
         table: &str,
         prefix: &str,
     ) -> Result<Vec<(String, V)>, StorageError> {
-        self.entries_from(module_table(table)?, prefix)
+        self.entries_from(module_table(&self.declared, table)?, prefix)
     }
 
     /// Keeps `value` under `key` in a module's table, replacing any value there.
@@ -421,23 +570,31 @@ impl WriteTransaction {
         key: &str,
         value: &V,
     ) -> Result<(), StorageError> {
-        self.put_into(module_table(table)?, key, value)
+        self.put_into(module_table(&self.declared, table)?, key, value)
     }
 
     /// Removes `key` from a module's table. Returns whether it was there.
     pub fn remove(&mut self, table: &str, key: &str) -> Result<bool, StorageError> {
-        self.remove_from(module_table(table)?, key)
+        self.remove_from(module_table(&self.declared, table)?, key)
     }
 
     /// Commits the changes.
     pub async fn commit(self) -> Result<(), StorageError> {
-        let WriteTransaction { inner, _writer } = self;
+        self.commit_then(|| {}).await
+    }
+
+    /// Commits the changes and, once they are kept, runs `then` before the next write
+    /// may begin.
+    async fn commit_then(self, then: impl FnOnce()) -> Result<(), StorageError> {
+        let WriteTransaction { inner, _writer, .. } = self;
         // Committing writes the file and waits for the disk.
-        let committed = tokio::task::spawn_blocking(move || inner.commit())
+        tokio::task::spawn_blocking(move || inner.commit())
             .await
+            .map_err(failed)?
             .map_err(failed)?;
+        then();
         drop(_writer);
-        committed.map_err(failed)
+        Ok(())
     }
 
     pub(crate) fn get_from<V: DeserializeOwned>(
@@ -510,38 +667,52 @@ pub(crate) fn millis(duration: std::time::Duration) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::Value;
+
     use super::*;
 
-    #[test]
-    fn modules_name_their_own_tables() {
-        for good in [
-            "greetings.messages",
-            "a",
-            "sales-orders.lines_2",
-            &"a".repeat(200),
-        ] {
-            assert!(valid_table_name(good), "{good}");
+    /// The made-up greetings module's schema, declaring three tables.
+    fn greetings_schema() -> Schema {
+        Schema {
+            name: "greetings".to_owned(),
+            sql: None,
+            tables: &["messages", "other", "counts"],
         }
-        for bad in [
-            "",
-            "trio",
-            "trio_audit.events",
-            "trio.anything",
-            "Greetings.messages",
-            "1table",
-            ".table",
-            "a b",
-            &"a".repeat(201),
-        ] {
-            assert!(!valid_table_name(bad), "{bad}");
+    }
+
+    /// A made-up notes module's schema, declaring one table.
+    fn notes_schema() -> Schema {
+        Schema {
+            name: "notes".to_owned(),
+            sql: None,
+            tables: &["notes"],
         }
-        // A module ID that merely starts with the letters is not Trio's.
-        assert!(valid_table_name("triolet.notes"));
+    }
+
+    /// An adapter kept in memory, with the greetings schema applied.
+    async fn greetings() -> Embedded {
+        let embedded = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+        embedded.apply(&[greetings_schema()]).await.unwrap();
+        embedded
+    }
+
+    /// A path for a database file in a directory of its own, removed with
+    /// `std::fs::remove_dir_all` on the path's parent.
+    fn file_path(test: &str) -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "trio-embedded-test-{test}-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory.join("trio.redb")
     }
 
     #[tokio::test]
     async fn writes_are_kept_when_committed_and_discarded_when_dropped() {
-        let embedded = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+        let embedded = greetings().await;
         let read = embedded.read().unwrap();
         assert_eq!(read.get::<String>("greetings.messages", "a").unwrap(), None);
 
@@ -582,7 +753,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_value_of_another_shape_is_reported() {
-        let embedded = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+        let embedded = greetings().await;
         let mut write = embedded.write().await.unwrap();
         write.put("greetings.counts", "a", &"many").unwrap();
         let unreadable = write.get::<u64>("greetings.counts", "a").unwrap_err();
@@ -594,7 +765,7 @@ mod tests {
 
     #[tokio::test]
     async fn writes_wait_for_each_other() {
-        let embedded = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+        let embedded = greetings().await;
         let first = embedded.write().await.unwrap();
         let waiting = tokio::spawn({
             let embedded = embedded.clone();
@@ -658,20 +829,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_keeps_its_records() {
-        let directory = std::env::temp_dir().join(format!(
-            "trio-embedded-test-{}-{}",
-            std::process::id(),
-            now()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("trio.redb");
+        let path = file_path("records");
         {
             let embedded = Embedded::open(&path, &EmbeddedPolicy::for_tests()).unwrap();
+            embedded.apply(&[greetings_schema()]).await.unwrap();
             let mut write = embedded.write().await.unwrap();
             write.put("greetings.messages", "a", &"kept").unwrap();
             write.commit().await.unwrap();
         }
         let embedded = Embedded::open(&path, &EmbeddedPolicy::for_tests()).unwrap();
+        embedded.apply(&[greetings_schema()]).await.unwrap();
         let kept: Option<String> = embedded
             .read()
             .unwrap()
@@ -679,20 +846,320 @@ mod tests {
             .unwrap();
         assert_eq!(kept.as_deref(), Some("kept"));
         drop(embedded);
-        std::fs::remove_dir_all(&directory).unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]
-    async fn schemas_are_refused() {
-        let embedded = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
-        embedded.apply(&[]).await.unwrap();
+    async fn a_second_open_of_the_same_file_is_refused() {
+        let path = file_path("second-open");
+        let first = Embedded::open(&path, &EmbeddedPolicy::for_tests()).unwrap();
+        let refused = Embedded::open(&path, &EmbeddedPolicy::for_tests()).unwrap_err();
+        assert!(matches!(refused, StorageError::Failed(_)), "{refused}");
+        // Once the first is closed, the file opens again.
+        drop(first);
+        drop(Embedded::open(&path, &EmbeddedPolicy::for_tests()).unwrap());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn declared_tables_are_recorded_and_a_changed_declaration_is_refused() {
+        let path = file_path("declared");
+        let changed = Schema {
+            tables: &["messages", "counts"],
+            ..greetings_schema()
+        };
+        let expected = BTreeMap::from([(
+            "greetings".to_owned(),
+            vec![
+                "counts".to_owned(),
+                "messages".to_owned(),
+                "other".to_owned(),
+            ],
+        )]);
+        {
+            let embedded = Embedded::open(&path, &EmbeddedPolicy::for_tests()).unwrap();
+            // Nothing to apply writes nothing.
+            embedded.apply(&[]).await.unwrap();
+            assert!(embedded.table_names().is_empty());
+            embedded.apply(&[greetings_schema()]).await.unwrap();
+            assert_eq!(embedded.declared(), expected);
+            // The same tables in another order, or named twice, are the same declaration.
+            let same = Schema {
+                tables: &["other", "counts", "messages", "counts"],
+                ..greetings_schema()
+            };
+            embedded.apply(&[same]).await.unwrap();
+            match embedded.apply(std::slice::from_ref(&changed)).await {
+                Err(StorageError::Mismatch { schema }) => assert_eq!(schema, "greetings"),
+                other => panic!("expected a mismatch, got {other:?}"),
+            }
+            assert_eq!(embedded.declared(), expected);
+        }
+        // A restarted process brings the same declaration, or is refused.
+        let embedded = Embedded::open(&path, &EmbeddedPolicy::for_tests()).unwrap();
+        embedded.apply(&[greetings_schema()]).await.unwrap();
+        let refused = embedded.apply(&[changed]).await.unwrap_err();
+        assert!(
+            matches!(&refused, StorageError::Mismatch { schema } if schema == "greetings"),
+            "{refused}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            "schema greetings in the storage was made from a different declaration than the one \
+             the application brings; Trio is pre-alpha and has no migrations, so start again \
+             with new storage"
+        );
+        // A failed apply records nothing: the schema before the mismatched one is not
+        // recorded either.
         let refused = embedded
-            .apply(&[Schema {
-                name: "greetings".to_owned(),
-                sql: "CREATE TABLE greetings (text text)",
-            }])
+            .apply(&[
+                notes_schema(),
+                Schema {
+                    tables: &["messages"],
+                    ..greetings_schema()
+                },
+            ])
             .await
             .unwrap_err();
-        assert!(matches!(refused, StorageError::Unsupported(_)), "{refused}");
+        assert!(
+            matches!(refused, StorageError::Mismatch { .. }),
+            "{refused}"
+        );
+        assert_eq!(embedded.declared(), expected);
+        let unreachable = embedded.read().unwrap().get::<String>("notes.notes", "a");
+        assert!(matches!(unreachable, Err(StorageError::Invalid(_))));
+        drop(embedded);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sql_without_tables_and_trios_names_are_refused() {
+        let embedded = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+        let sql_only = Schema {
+            name: "greetings".to_owned(),
+            sql: Some("CREATE TABLE greetings (text text)"),
+            tables: &[],
+        };
+        let refused = embedded
+            .apply(std::slice::from_ref(&sql_only))
+            .await
+            .unwrap_err();
+        match &refused {
+            StorageError::Unsupported(message) => assert_eq!(
+                message,
+                "schema greetings declares no tables, which the embedded adapter keeps; a module \
+                 declares its tables with App::embedded_tables"
+            ),
+            other => panic!("expected the schema to be refused, got {other}"),
+        }
+        let with_tables = |name: &str, tables: &'static [&'static str]| Schema {
+            name: name.to_owned(),
+            sql: None,
+            tables,
+        };
+        for (schema, invalid) in [
+            (with_tables("trio", &["things"]), true),
+            (with_tables("trio_audit", &["events"]), true),
+            (with_tables("trio_storage", &["schemas"]), true),
+            (with_tables("greetings", &["Messages"]), true),
+            (with_tables("greetings", &["a.b"]), true),
+            (with_tables("Greetings", &["messages"]), false),
+        ] {
+            for result in [
+                embedded.apply(std::slice::from_ref(&schema)).await,
+                embedded.reset(std::slice::from_ref(&schema)).await,
+            ] {
+                match result {
+                    Err(StorageError::Invalid(_)) if invalid => {}
+                    Err(StorageError::InvalidName(name)) if !invalid => {
+                        assert_eq!(name, schema.name);
+                    }
+                    other => panic!("{schema:?}: expected a refusal, got {other:?}"),
+                }
+            }
+        }
+        // SQL is ignored next to tables.
+        embedded
+            .apply(&[Schema {
+                tables: &["messages"],
+                ..sql_only
+            }])
+            .await
+            .unwrap();
+        assert_eq!(embedded.declared().len(), 1);
+        // A module's ID that merely starts with the letters is not Trio's.
+        embedded
+            .apply(&[with_tables("triolet", &["notes"])])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_declared_tables_are_reachable() {
+        let embedded = greetings().await;
+        let mut write = embedded.write().await.unwrap();
+        write.put("greetings.messages", "a", &"hello").unwrap();
+        for table in [
+            "greetings.missing",
+            "notes.notes",
+            "greetings",
+            "messages",
+            "greetings-messages",
+        ] {
+            let refusals = [
+                write.get::<String>(table, "a").err(),
+                write.entries::<String>(table, "").err(),
+                write.put(table, "a", &"hello").err(),
+                write.remove(table, "a").err(),
+                embedded.read().unwrap().get::<String>(table, "a").err(),
+                embedded.read().unwrap().entries::<String>(table, "").err(),
+            ];
+            for refusal in refusals {
+                match refusal {
+                    Some(StorageError::Invalid(message)) => assert_eq!(
+                        message,
+                        format!(
+                            "table {table} is not declared; a module declares its tables with \
+                             App::embedded_tables and names them <its schema>.<table>, such as \
+                             greetings.messages"
+                        )
+                    ),
+                    other => panic!("{table}: expected a refusal, got {other:?}"),
+                }
+            }
+        }
+        // Trio's tables are refused to modules whatever is declared.
+        for table in [
+            "trio",
+            "trio_audit.events",
+            "trio_storage.schemas",
+            "trio.anything",
+        ] {
+            let refused = write.get::<Value>(table, "a").unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("Trio keeps trio, trio_*, and trio.*"),
+                "{table}: {refused}"
+            );
+            assert!(write.put(table, "a", &"forged").is_err(), "{table}");
+        }
+        write.commit().await.unwrap();
+        let entries: Vec<(String, String)> = embedded
+            .read()
+            .unwrap()
+            .entries("greetings.messages", "")
+            .unwrap();
+        assert_eq!(entries, [("a".to_owned(), "hello".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn reset_empties_the_declared_schemas() {
+        let embedded = greetings().await;
+        embedded.apply(&[notes_schema()]).await.unwrap();
+        let mut write = embedded.write().await.unwrap();
+        write.put("greetings.messages", "a", &"hello").unwrap();
+        write.put("greetings.counts", "hello", &1_u64).unwrap();
+        write.put("notes.notes", "a", &"kept").unwrap();
+        write.commit().await.unwrap();
+        let declared = embedded.declared();
+        assert_eq!(
+            embedded.table_names(),
+            [
+                "greetings.counts",
+                "greetings.messages",
+                "notes.notes",
+                "trio_storage.schemas"
+            ]
+        );
+
+        // A reset that fails changes nothing.
+        embedded.break_storage();
+        assert!(embedded.reset(&[greetings_schema()]).await.is_err());
+        embedded.mend_storage();
+        assert_eq!(embedded.records("greetings.messages").len(), 1);
+        // Neither does one whose write is dropped before it commits.
+        let mut write = embedded.write().await.unwrap();
+        reset_in(&mut write, &[greetings_schema(), notes_schema()]).unwrap();
+        drop(write);
+        assert_eq!(embedded.records("greetings.messages").len(), 1);
+        assert_eq!(embedded.records("greetings.counts").len(), 1);
+        assert_eq!(embedded.declared(), declared);
+        assert_eq!(embedded.table_names().len(), 4);
+
+        embedded.reset(&[greetings_schema()]).await.unwrap();
+        // The records are gone, and the declarations are kept.
+        assert_eq!(
+            embedded.table_names(),
+            ["notes.notes", "trio_storage.schemas"]
+        );
+        assert_eq!(embedded.declared(), declared);
+        let read = embedded.read().unwrap();
+        assert_eq!(read.get::<String>("greetings.messages", "a").unwrap(), None);
+        assert!(
+            read.entries::<u64>("greetings.counts", "")
+                .unwrap()
+                .is_empty()
+        );
+        // Another schema's tables are untouched.
+        assert_eq!(
+            read.get::<String>("notes.notes", "a").unwrap().as_deref(),
+            Some("kept")
+        );
+        drop(read);
+        // The tables are reachable again at once.
+        let mut write = embedded.write().await.unwrap();
+        write.put("greetings.messages", "b", &"again").unwrap();
+        write.commit().await.unwrap();
+        assert_eq!(embedded.records("greetings.messages").len(), 1);
+
+        // A reset records the declaration it is given.
+        let fewer = Schema {
+            tables: &["messages"],
+            ..greetings_schema()
+        };
+        embedded.reset(std::slice::from_ref(&fewer)).await.unwrap();
+        assert_eq!(embedded.declared()["greetings"], ["messages"]);
+        let read = embedded.read().unwrap();
+        assert!(read.get::<u64>("greetings.counts", "hello").is_err());
+        assert!(
+            read.entries::<String>("greetings.messages", "")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn racing_apply_and_reset_leave_only_the_recorded_tables_reachable() {
+        let fewer = Schema {
+            tables: &["messages"],
+            ..greetings_schema()
+        };
+        for _ in 0..50 {
+            let embedded = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+            let applying = tokio::spawn({
+                let embedded = embedded.clone();
+                async move { embedded.apply(&[greetings_schema()]).await }
+            });
+            let resetting = tokio::spawn({
+                let embedded = embedded.clone();
+                let fewer = fewer.clone();
+                async move { embedded.reset(&[fewer]).await }
+            });
+            // An apply that comes second meets the reset's declaration and is refused.
+            match applying.await.unwrap() {
+                Ok(()) | Err(StorageError::Mismatch { .. }) => {}
+                Err(error) => panic!("{error}"),
+            }
+            resetting.await.unwrap().unwrap();
+            // Whichever wrote first, the reset's declaration is the one recorded and
+            // the one that decides which tables are reachable.
+            assert_eq!(embedded.declared()["greetings"], ["messages"]);
+            let read = embedded.read().unwrap();
+            assert_eq!(read.get::<String>("greetings.messages", "a").unwrap(), None);
+            for undeclared in ["greetings.counts", "greetings.other"] {
+                assert!(read.get::<u64>(undeclared, "a").is_err());
+            }
+        }
     }
 }

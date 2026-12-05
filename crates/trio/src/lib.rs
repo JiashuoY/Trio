@@ -19,10 +19,15 @@
 //! in a PostgreSQL server, through `trio-postgres`.
 //!
 //! The profile assembles its application on the started service, with the storage,
-//! the sign-in configuration, and the address it listens on at hand, so its modules
-//! can load what they need before the first request. The components around the modules
-//! come either from Trio, built from the profile's policies, or from the application
-//! itself; either way a component must authenticate every request.
+//! the sign-in configuration, and the address it listens on at hand, before any
+//! storage is prepared. Each module declares its storage for each adapter it supports:
+//! its SQL with [`App::postgres_sql`], its tables with [`App::embedded_tables`]. Trio
+//! then prepares the storage, each module's after the modules it requires, and starts
+//! the components; a module that reads its records before the first request does so in
+//! a component's [`Component::start`](trio_core::Component::start), which runs once
+//! every schema is prepared. The components around the modules come either from Trio,
+//! built from the profile's policies, or from the application itself; either way a
+//! component must authenticate every request.
 //!
 //! A module's handlers take their storage adapter as an extractor to reach the
 //! module's records, the [`Actor`] to know who is acting, and the [`Audit`] to record
@@ -86,7 +91,9 @@
 //!
 //!     fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
 //!         Box::pin(async {
-//!             Ok(App::new().module(GREETINGS, Router::new().route("/", post(send))))
+//!             Ok(App::new()
+//!                 .module(GREETINGS, Router::new().route("/", post(send)))
+//!                 .embedded_tables("greetings", &["greetings"]))
 //!         })
 //!     }
 //!
@@ -179,7 +186,9 @@ impl Assembly {
     }
 
     /// The storage, before any schema is applied. A module reaches its adapter's
-    /// native access with [`Store::adapter`].
+    /// native access with [`Store::adapter`]. A module given a clone can
+    /// [`Store::reset`] what [`App::start`] prepared for the modules, for development
+    /// and tests.
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -285,15 +294,16 @@ impl TrioComponents {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Storage {
     /// One file the application opens itself, with no database server, named by the
-    /// file variable. Modules keep their records in tables of their own through
-    /// `trio_embedded::Embedded`; a module that brings SQL is refused at start. Writes
-    /// take turns as the policy says.
+    /// file variable. Modules declare their tables with
+    /// [`App::embedded_tables`](trio_core::App::embedded_tables) and keep their records
+    /// in them through `trio_embedded::Embedded`; a module that brings only SQL is
+    /// refused at start. Writes take turns as the policy says.
     #[cfg(feature = "embedded")]
     Embedded(EmbeddedPolicy),
     /// A PostgreSQL server, named by the URL variable, through a pool of connections
-    /// kept as the policy says. Modules bring SQL schemas with
-    /// [`App::storage`](trio_core::App::storage) and run their SQL through
-    /// `trio_postgres::Postgres`.
+    /// kept as the policy says. Modules bring their SQL with
+    /// [`App::postgres_sql`](trio_core::App::postgres_sql) and run their SQL through
+    /// `trio_postgres::Postgres`; a module that brings only tables is refused at start.
     #[cfg(feature = "postgres")]
     Postgres(PoolPolicy),
 }
@@ -325,11 +335,13 @@ pub trait Profile {
     /// digits, and underscores.
     fn env_prefix(&self) -> &str;
 
-    /// The application's modules, and its fallback and components if it brings any,
-    /// served behind the components the profile chose. It runs once the service listens, has opened
-    /// the storage, and has read the sign-in configuration, inside the service's
-    /// runtime, before any schema is applied. An error stops the start with its
-    /// message.
+    /// The application's modules, their storage, and its fallback and components if it
+    /// brings any, served behind the components the profile chose. It runs once the
+    /// service listens, has opened the storage, and has read the sign-in configuration,
+    /// inside the service's runtime, before any storage is prepared. A module that reads
+    /// its records before the first request does so in a component's
+    /// [`Component::start`](trio_core::Component::start), which runs once every schema
+    /// is prepared. An error stops the start with its message.
     fn assemble<'a>(&'a self, assembly: &'a Assembly) -> AssembleFuture<'a>;
 
     /// Where the records are kept.
@@ -552,6 +564,8 @@ impl Built {
 /// adapter; with an adapter that keeps SQL schemas, they are applied in the order
 /// `trio_identity`, `trio_audit`, `trio_guard`, then the modules' schemas in dependency
 /// order; a missing or cyclic requirement is refused before anything is applied.
+/// `store` remembers the modules' schemas, so that [`Store::reset`] on it, or on a
+/// clone, prepares them again.
 /// Requests meet the layers from the outermost inward: guard limits, identity
 /// authentication, guard admission, guard switches and lockdown, and audit refusals.
 ///

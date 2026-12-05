@@ -70,7 +70,8 @@ impl GuardStore for Postgres {
     fn schema(&self) -> Option<Schema> {
         Some(Schema {
             name: GUARD_SCHEMA.to_owned(),
-            sql: include_str!("../sql/guard.sql"),
+            sql: Some(include_str!("../sql/guard.sql")),
+            tables: &[],
         })
     }
 

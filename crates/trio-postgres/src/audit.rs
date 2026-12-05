@@ -47,7 +47,8 @@ impl AuditStore for Postgres {
     fn schema(&self) -> Option<Schema> {
         Some(Schema {
             name: AUDIT_SCHEMA.to_owned(),
-            sql: include_str!("../sql/audit.sql"),
+            sql: Some(include_str!("../sql/audit.sql")),
+            tables: &[],
         })
     }
 

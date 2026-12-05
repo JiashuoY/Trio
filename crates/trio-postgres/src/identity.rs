@@ -123,7 +123,8 @@ impl IdentityStore for Postgres {
     fn schema(&self) -> Option<Schema> {
         Some(Schema {
             name: IDENTITY_SCHEMA.to_owned(),
-            sql: include_str!("../sql/identity.sql"),
+            sql: Some(include_str!("../sql/identity.sql")),
+            tables: &[],
         })
     }
 

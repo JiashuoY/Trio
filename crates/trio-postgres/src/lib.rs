@@ -2,10 +2,18 @@
 //!
 //! Trio's engines keep their records in the PostgreSQL schemas `trio_identity`,
 //! `trio_audit`, and `trio_guard`, created from the SQL this crate holds; each module
-//! keeps its own in the schema named after its ID, created from the SQL it brings with
-//! `App::storage`. Each schema is created once and marked with the MD5 digest of its
-//! SQL. Trio is pre-alpha and has no migrations: SQL is edited in place, and a database
-//! whose schema came from different SQL is refused.
+//! keeps its own in the schema `Module::schema` names, its ID with underscores, created
+//! from the SQL it brings with `App::postgres_sql`. `App::start` creates the modules'
+//! schemas in dependency order, each after the schemas of the modules it requires, so
+//! its SQL may refer to theirs. Each schema is created once and marked with the MD5
+//! digest of its SQL. Trio is pre-alpha and has no migrations: SQL is edited in place,
+//! and a database whose schema came from different SQL is refused; start again with a
+//! new database. A module that brings no SQL is refused at start.
+//!
+//! For development and tests, `Store::reset` drops the modules' schemas with every
+//! record in them and creates them again from their SQL, in one transaction: Trio's own
+//! schemas and the components' are kept. A dropped schema takes along what depends on
+//! it in other schemas, such as a foreign key that refers to one of its tables.
 //!
 //! Modules use PostgreSQL natively: a handler takes [`Postgres`] as an extractor and
 //! runs its SQL on the [pool](Postgres::pool), or in a [`Transaction`] it shares with
@@ -208,75 +216,132 @@ impl Postgres {
         Ok(Transaction(self.pool.begin().await.map_err(failed)?))
     }
 
-    async fn apply_schemas(&self, schemas: &[Schema]) -> Result<(), StorageError> {
-        let failed_in = |schema: &str| {
-            let schema = schema.to_owned();
-            move |error: sqlx::Error| StorageError::Apply {
-                schema,
-                error: Box::new(error),
-            }
-        };
+    /// Begins a transaction that holds Trio's advisory lock until it ends, so that
+    /// applies and resets wait for each other.
+    async fn begin_locked(
+        &self,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, StorageError> {
         let mut transaction = self.pool.begin().await.map_err(failed)?;
         sqlx::query("SELECT pg_advisory_xact_lock($1, 0)")
             .bind(LOCK_NAMESPACE)
             .execute(&mut *transaction)
             .await
             .map_err(failed)?;
-        for schema in schemas {
+        Ok(transaction)
+    }
+
+    async fn apply_schemas(&self, schemas: &[Schema]) -> Result<(), StorageError> {
+        let mut transaction = self.begin_locked().await?;
+        apply_in(&mut transaction, schemas).await?;
+        transaction.commit().await.map_err(failed)
+    }
+
+    async fn reset_schemas(&self, schemas: &[Schema]) -> Result<(), StorageError> {
+        let mut transaction = self.begin_locked().await?;
+        for (name, _) in checked(schemas)? {
+            if name == "trio" || name.starts_with("trio_") {
+                return Err(StorageError::Invalid(format!(
+                    "schema {name} holds Trio's own records, which a reset never drops"
+                )));
+            }
+        }
+        for schema in schemas.iter().rev() {
+            // The name was validated above, so it is safe to splice into SQL.
+            sqlx::query(AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                schema.name
+            )))
+            .execute(&mut *transaction)
+            .await
+            .map_err(failed)?;
+        }
+        apply_in(&mut transaction, schemas).await?;
+        transaction.commit().await.map_err(failed)
+    }
+}
+
+/// The name and SQL of each schema, once every name is valid and every schema brings
+/// SQL.
+fn checked(schemas: &[Schema]) -> Result<Vec<(&str, &'static str)>, StorageError> {
+    schemas
+        .iter()
+        .map(|schema| {
             if !trio_core::valid_schema_name(&schema.name) {
                 return Err(StorageError::InvalidName(schema.name.clone()));
             }
-            let name = schema.name.as_str();
-            let mark = format!(
-                "trio-schema md5:{}",
-                sqlx::query_scalar::<_, String>("SELECT md5($1)")
-                    .bind(schema.sql)
-                    .fetch_one(&mut *transaction)
-                    .await
-                    .map_err(failed_in(name))?
-            );
-            let existing: Option<Option<String>> = sqlx::query_scalar(
-                "SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = $1",
-            )
-            .bind(name)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(failed_in(name))?;
-            match existing {
-                Some(found) if found.as_deref() == Some(mark.as_str()) => continue,
-                Some(_) => {
-                    return Err(StorageError::Mismatch {
-                        schema: name.to_owned(),
-                    });
-                }
-                None => {}
+            let sql = schema.sql.ok_or_else(|| {
+                StorageError::Unsupported(format!(
+                    "schema {} brings no SQL, which the PostgreSQL adapter needs; a module gives \
+                     its SQL with App::postgres_sql",
+                    schema.name
+                ))
+            })?;
+            Ok((schema.name.as_str(), sql))
+        })
+        .collect()
+}
+
+/// Creates each schema that does not exist yet, in the given order, in `transaction`,
+/// and checks that each that does was created from the same SQL. Nothing runs until
+/// every name is valid and every schema brings SQL.
+async fn apply_in(transaction: &mut PgConnection, schemas: &[Schema]) -> Result<(), StorageError> {
+    let failed_in = |schema: &str| {
+        let schema = schema.to_owned();
+        move |error: sqlx::Error| StorageError::Apply {
+            schema,
+            error: Box::new(error),
+        }
+    };
+    for (name, sql) in checked(schemas)? {
+        let mark = format!(
+            "trio-schema md5:{}",
+            sqlx::query_scalar::<_, String>("SELECT md5($1)")
+                .bind(sql)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(failed_in(name))?
+        );
+        let existing: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = $1",
+        )
+        .bind(name)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(failed_in(name))?;
+        match existing {
+            Some(found) if found.as_deref() == Some(mark.as_str()) => continue,
+            Some(_) => {
+                return Err(StorageError::Mismatch {
+                    schema: name.to_owned(),
+                });
             }
-            // The name was validated above, so it is safe to splice into SQL.
-            for statement in [
-                format!("CREATE SCHEMA {name}"),
-                format!("SET LOCAL search_path TO {name}, pg_catalog"),
-            ] {
-                sqlx::query(AssertSqlSafe(statement))
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(failed_in(name))?;
-            }
-            sqlx::raw_sql(schema.sql)
+            None => {}
+        }
+        // The name was validated above, so it is safe to splice into SQL.
+        for statement in [
+            format!("CREATE SCHEMA {name}"),
+            format!("SET LOCAL search_path TO {name}, pg_catalog"),
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
                 .execute(&mut *transaction)
                 .await
                 .map_err(failed_in(name))?;
-            for statement in [
-                format!("COMMENT ON SCHEMA {name} IS '{mark}'"),
-                "SET LOCAL search_path TO DEFAULT".to_owned(),
-            ] {
-                sqlx::query(AssertSqlSafe(statement))
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(failed_in(name))?;
-            }
         }
-        transaction.commit().await.map_err(failed)
+        sqlx::raw_sql(sql)
+            .execute(&mut *transaction)
+            .await
+            .map_err(failed_in(name))?;
+        for statement in [
+            format!("COMMENT ON SCHEMA {name} IS '{mark}'"),
+            "SET LOCAL search_path TO DEFAULT".to_owned(),
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
+                .execute(&mut *transaction)
+                .await
+                .map_err(failed_in(name))?;
+        }
     }
+    Ok(())
 }
 
 impl Adapter for Postgres {
@@ -285,10 +350,20 @@ impl Adapter for Postgres {
     }
 
     /// Creates each schema that does not exist yet, in the given order, in one
-    /// transaction. A schema that exists must have been created from the same SQL.
-    /// Concurrent calls wait for each other on an advisory lock.
+    /// transaction. A schema that exists must have been created from the same SQL, and
+    /// a schema without SQL is refused. Concurrent applies and resets wait for each
+    /// other on an advisory lock.
     fn apply<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()> {
         Box::pin(self.apply_schemas(schemas))
+    }
+
+    /// Drops each schema with `DROP SCHEMA ... CASCADE`, in reverse order, and creates
+    /// them again, in order, in one transaction under the same advisory lock. CASCADE
+    /// also drops what depends on a schema from outside the list, such as a foreign key
+    /// in another schema that refers to one of its tables. `trio` and `trio_*`, which
+    /// hold Trio's own records, are refused.
+    fn reset<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()> {
+        Box::pin(self.reset_schemas(schemas))
     }
 
     fn begin(&self) -> StorageFuture<'_, Box<dyn trio_core::Transaction>> {

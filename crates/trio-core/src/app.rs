@@ -18,7 +18,7 @@ use crate::{
     component::{Component, Stage},
     error::ApiError,
     module::{Module, Status, check_modules, dependency_order, nested},
-    storage::{Schema, StorageError, Store},
+    storage::{Schema, StorageError, Store, valid_table_name},
 };
 
 /// The path of the liveness check.
@@ -101,7 +101,8 @@ impl Catalog {
 #[derive(Default)]
 pub struct App {
     modules: Vec<(Module, Option<Router>)>,
-    storage: Vec<(&'static str, &'static str)>,
+    postgres_sql: Vec<(&'static str, &'static str)>,
+    embedded_tables: Vec<(&'static str, &'static [&'static str])>,
     components: Vec<Box<dyn Component>>,
     trusted_proxies: TrustedProxies,
     fallback: Option<Router>,
@@ -128,12 +129,26 @@ impl App {
         self
     }
 
-    /// Gives an active module its SQL schema, created from `sql` at start in a schema
-    /// named [`Module::schema`], for a storage adapter that keeps SQL schemas. The SQL
-    /// must not create the schema itself. An adapter without SQL refuses to start with
-    /// one.
-    pub fn storage(mut self, module_id: &'static str, sql: &'static str) -> Self {
-        self.storage.push((module_id, sql));
+    /// Gives an active module its SQL, for the PostgreSQL adapter, run at start in the
+    /// schema [`Module::schema`] names, after the schemas of the modules it requires. The
+    /// SQL must not create the schema itself. A module that supports both adapters gives
+    /// both its SQL and its [tables](App::embedded_tables).
+    pub fn postgres_sql(mut self, module_id: &'static str, sql: &'static str) -> Self {
+        self.postgres_sql.push((module_id, sql));
+        self
+    }
+
+    /// Declares an active module's tables, for the embedded adapter, named
+    /// `<Module::schema>.<table>`, such as `greetings.messages` for the table
+    /// `messages`: each name passes [`valid_table_name`]. A module reaches no table it
+    /// did not declare. A module that supports both adapters gives both its tables and
+    /// its [SQL](App::postgres_sql).
+    pub fn embedded_tables(
+        mut self,
+        module_id: &'static str,
+        tables: &'static [&'static str],
+    ) -> Self {
+        self.embedded_tables.push((module_id, tables));
         self
     }
 
@@ -182,7 +197,10 @@ impl App {
     /// with [`App::start`].
     pub fn build(self) -> Result<Router, AppError> {
         let mut problems = self.problems();
-        if !self.storage.is_empty() || !self.components.is_empty() {
+        if !self.postgres_sql.is_empty()
+            || !self.embedded_tables.is_empty()
+            || !self.components.is_empty()
+        {
             problems
                 .push("the application has storage or components; start it with App::start".into());
         }
@@ -197,13 +215,14 @@ impl App {
     /// and builds the HTTP service with each component's layers around it.
     ///
     /// It checks everything first, a missing or cyclic requirement among the modules
-    /// included, and prepares nothing while any problem is left. Schemas are then
-    /// prepared in order: the components' in the order they were added, then the
-    /// modules' in dependency order, each after the schemas of the modules it requires
-    /// and otherwise in catalog order. An application without modules starts too, with
-    /// an empty catalog. Layers sit, from the outermost inward, at [`Stage::Limits`],
-    /// [`Stage::Authentication`], [`Stage::Admission`], [`Stage::Switches`], and
-    /// [`Stage::Refusals`].
+    /// included, and prepares nothing while any problem is left. The schemas
+    /// [`App::schemas`] lists are then prepared in one call of the adapter, and the
+    /// store remembers the modules' for [`Store::reset`]. The components start once
+    /// every schema is prepared, so a module that reads its records before the first
+    /// request does so in a component's [`Component::start`]. An application without
+    /// modules starts too, with an empty catalog. Layers sit, from the outermost inward,
+    /// at [`Stage::Limits`], [`Stage::Authentication`], [`Stage::Admission`],
+    /// [`Stage::Switches`], and [`Stage::Refusals`].
     pub async fn start(self, store: &Store) -> Result<Router, StartError> {
         let mut problems = self.problems();
         if !self
@@ -221,22 +240,11 @@ impl App {
             return Err(StartError::App(AppError { problems }));
         }
 
-        let mut schemas: Vec<Schema> = self
-            .components
-            .iter()
-            .filter_map(|component| component.schema())
-            .collect();
-        let descriptors: Vec<Module> = self.modules().copied().collect();
-        for index in dependency_order(&descriptors) {
-            let module = &descriptors[index];
-            if let Some((_, sql)) = self.storage.iter().find(|(id, _)| *id == module.id) {
-                schemas.push(Schema {
-                    name: module.schema(),
-                    sql,
-                });
-            }
-        }
-        store.apply(&schemas).await.map_err(StartError::Storage)?;
+        let (components, modules) = self.declared();
+        store
+            .prepare(&components, &modules)
+            .await
+            .map_err(StartError::Storage)?;
         for component in &self.components {
             component
                 .start(store)
@@ -280,6 +288,61 @@ impl App {
             )))
     }
 
+    /// The schemas [`App::start`] prepares, in order: the components' in the order they
+    /// were added, then one for each module with SQL or tables, named
+    /// [`Module::schema`], in dependency order, each after the schemas of the modules it
+    /// requires and otherwise in catalog order. Unlike start, it does not require a
+    /// component that authenticates requests; any other problem is an error.
+    pub fn schemas(&self) -> Result<Vec<Schema>, AppError> {
+        let problems = self.problems();
+        if !problems.is_empty() {
+            return Err(AppError { problems });
+        }
+        let (mut schemas, modules) = self.declared();
+        schemas.extend(modules);
+        Ok(schemas)
+    }
+
+    /// The components' schemas, and the modules', as [`App::schemas`] lists them.
+    fn declared(&self) -> (Vec<Schema>, Vec<Schema>) {
+        let components = self
+            .components
+            .iter()
+            .filter_map(|component| component.schema())
+            .collect();
+        let descriptors: Vec<Module> = self.modules().copied().collect();
+        let mut modules = Vec::new();
+        for index in dependency_order(&descriptors) {
+            let module = &descriptors[index];
+            let sql = self.sql_of(module.id);
+            let tables = self.tables_of(module.id);
+            if sql.is_some() || tables.is_some() {
+                modules.push(Schema {
+                    name: module.schema(),
+                    sql,
+                    tables: tables.unwrap_or_default(),
+                });
+            }
+        }
+        (components, modules)
+    }
+
+    /// The SQL given for the module with this ID, if any.
+    fn sql_of(&self, module_id: &str) -> Option<&'static str> {
+        self.postgres_sql
+            .iter()
+            .find(|(id, _)| *id == module_id)
+            .map(|(_, sql)| *sql)
+    }
+
+    /// The tables given for the module with this ID, if any.
+    fn tables_of(&self, module_id: &str) -> Option<&'static [&'static str]> {
+        self.embedded_tables
+            .iter()
+            .find(|(id, _)| *id == module_id)
+            .map(|(_, tables)| *tables)
+    }
+
     /// Every reason the modules, their storage, and the components do not fit together.
     fn problems(&self) -> Vec<String> {
         let descriptors: Vec<Module> = self.modules().copied().collect();
@@ -311,21 +374,7 @@ impl App {
                 ));
             }
         }
-        for (index, (module_id, _)) in self.storage.iter().enumerate() {
-            match descriptors.iter().find(|module| module.id == *module_id) {
-                None => problems.push(format!("storage is given for unknown module {module_id}")),
-                Some(module) if module.status == Status::Planned => problems.push(format!(
-                    "storage is given for planned module {module_id}, which serves nothing"
-                )),
-                Some(_) => {}
-            }
-            if self.storage[..index]
-                .iter()
-                .any(|(other, _)| other == module_id)
-            {
-                problems.push(format!("storage is given twice for module {module_id}"));
-            }
-        }
+        problems.extend(self.storage_problems(&descriptors));
         let mut paths: Vec<(&'static str, &'static str)> = Vec::new();
         for (index, component) in self.components.iter().enumerate() {
             let name = component.name();
@@ -350,6 +399,78 @@ impl App {
                 }
                 paths.push((name, path));
             }
+        }
+        problems
+    }
+
+    /// Every reason the modules' storage declarations, and the components' schemas, do
+    /// not fit together.
+    fn storage_problems(&self, descriptors: &[Module]) -> Vec<String> {
+        let mut problems = Vec::new();
+        let sql_ids: Vec<&str> = self.postgres_sql.iter().map(|(id, _)| *id).collect();
+        let table_ids: Vec<&str> = self.embedded_tables.iter().map(|(id, _)| *id).collect();
+        for (given, ids) in [("SQL is", &sql_ids), ("tables are", &table_ids)] {
+            for (index, module_id) in ids.iter().enumerate() {
+                match descriptors.iter().find(|module| module.id == *module_id) {
+                    None => problems.push(format!("{given} given for unknown module {module_id}")),
+                    Some(module) if module.status == Status::Planned => problems.push(format!(
+                        "{given} given for planned module {module_id}, which serves nothing"
+                    )),
+                    Some(_) => {}
+                }
+                if ids[..index].contains(module_id) {
+                    problems.push(format!("{given} given twice for module {module_id}"));
+                }
+            }
+        }
+        for (module_id, tables) in &self.embedded_tables {
+            if tables.is_empty() {
+                problems.push(format!("module {module_id} declares no tables"));
+            }
+            for (index, table) in tables.iter().enumerate() {
+                let earlier = tables[..index]
+                    .iter()
+                    .filter(|other| *other == table)
+                    .count();
+                if earlier == 1 {
+                    problems.push(format!("module {module_id} declares table {table} twice"));
+                }
+                if earlier == 0 && !valid_table_name(table) {
+                    problems.push(format!(
+                        "module {module_id} declares table name {table:?}, which is not a \
+                         lowercase letter followed by up to 62 lowercase letters, digits, or \
+                         underscores"
+                    ));
+                }
+            }
+        }
+        // A schema name belongs to one component or module.
+        let module_schemas: Vec<(&str, String)> = descriptors
+            .iter()
+            .filter(|module| sql_ids.contains(&module.id) || table_ids.contains(&module.id))
+            .map(|module| (module.id, module.schema()))
+            .collect();
+        let mut component_schemas: Vec<(&str, String)> = Vec::new();
+        for component in &self.components {
+            let Some(schema) = component.schema() else {
+                continue;
+            };
+            let name = component.name();
+            for (other, theirs) in &component_schemas {
+                if *theirs == schema.name {
+                    problems.push(format!(
+                        "schema {theirs} is given by components {other} and {name}"
+                    ));
+                }
+            }
+            for (module_id, theirs) in &module_schemas {
+                if *theirs == schema.name {
+                    problems.push(format!(
+                        "schema {theirs} is given by component {name} and module {module_id}"
+                    ));
+                }
+            }
+            component_schemas.push((name, schema.name));
         }
         problems
     }
@@ -662,32 +783,33 @@ mod tests {
 
     #[test]
     fn storage_and_components_need_start_and_must_fit() {
-        let error = App::new()
-            .module(SALES, sales_routes())
-            .storage("sales", "SELECT 1;")
-            .build()
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("start it with App::start"),
-            "{error}"
-        );
+        for app in [
+            App::new()
+                .module(SALES, sales_routes())
+                .postgres_sql("sales", "SELECT 1;"),
+            App::new()
+                .module(SALES, sales_routes())
+                .embedded_tables("sales", &["things"]),
+            App::new()
+                .module(SALES, sales_routes())
+                .component(Probe::new("one", &[], &[])),
+        ] {
+            let error = app.build().unwrap_err();
+            assert_eq!(
+                error.problems,
+                ["the application has storage or components; start it with App::start"]
+            );
+        }
 
         let error = App::new()
             .module(SALES, sales_routes())
             .planned(BILLING)
-            .storage("sales", "SELECT 1;")
-            .storage("sales", "SELECT 2;")
-            .storage("billing", "SELECT 1;")
-            .storage("nobody", "SELECT 1;")
             .component(Probe::new("one", &["/api/v1/trio/one"], &[]))
             .component(Probe::new("one", &["/api/v1/trio/one/deeper"], &[]))
             .component(Probe::new("stray", &["/api/v1/stray"], &[]))
             .build()
             .unwrap_err();
         for expected in [
-            "storage is given twice for module sales",
-            "storage is given for planned module billing",
-            "storage is given for unknown module nobody",
             "component name one is used twice",
             "serve overlapping paths /api/v1/trio/one and /api/v1/trio/one/deeper",
             "component stray serves /api/v1/stray, outside /auth and /api/v1/trio",
@@ -697,6 +819,92 @@ mod tests {
                 "missing {expected:?} in {error}"
             );
         }
+    }
+
+    /// A component that keeps its records in the schema of this name.
+    struct Holder {
+        name: &'static str,
+        schema: &'static str,
+    }
+
+    impl Component for Holder {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn schema(&self) -> Option<Schema> {
+            Some(Schema {
+                name: self.schema.to_owned(),
+                sql: Some("SELECT 1;"),
+                tables: &[],
+            })
+        }
+    }
+
+    #[test]
+    fn storage_declarations_must_fit() {
+        let error = App::new()
+            .module(SALES, sales_routes())
+            .planned(BILLING)
+            .module(OWNERS, hello_routes())
+            .module(NOTES, hello_routes())
+            .postgres_sql("sales", "SELECT 1;")
+            .postgres_sql("sales", "SELECT 2;")
+            .postgres_sql("billing", "SELECT 1;")
+            .postgres_sql("nobody", "SELECT 1;")
+            .embedded_tables("sales", &["things"])
+            .embedded_tables("sales", &["things"])
+            .embedded_tables("billing", &["a"])
+            .embedded_tables("nobody", &["things"])
+            .embedded_tables("owners", &[])
+            .embedded_tables("notes", &["notes", "a", "notes", "notes", "Notes", "a-b"])
+            .component(Holder {
+                name: "keeper-one",
+                schema: "kept",
+            })
+            .component(Holder {
+                name: "keeper-two",
+                schema: "kept",
+            })
+            .component(Holder {
+                name: "thief",
+                schema: "owners",
+            })
+            .build()
+            .unwrap_err();
+        let not_a_name = "which is not a lowercase letter followed by up to 62 lowercase \
+                          letters, digits, or underscores";
+        assert_eq!(
+            error.problems,
+            [
+                "SQL is given twice for module sales".to_owned(),
+                "SQL is given for planned module billing, which serves nothing".to_owned(),
+                "SQL is given for unknown module nobody".to_owned(),
+                "tables are given twice for module sales".to_owned(),
+                "tables are given for planned module billing, which serves nothing".to_owned(),
+                "tables are given for unknown module nobody".to_owned(),
+                "module owners declares no tables".to_owned(),
+                "module notes declares table notes twice".to_owned(),
+                format!("module notes declares table name \"Notes\", {not_a_name}"),
+                format!("module notes declares table name \"a-b\", {not_a_name}"),
+                "schema kept is given by components keeper-one and keeper-two".to_owned(),
+                "schema owners is given by component thief and module owners".to_owned(),
+                "the application has storage or components; start it with App::start".to_owned(),
+            ]
+        );
+
+        // A module may give both, and a component's schema may share no module's name.
+        assert!(
+            App::new()
+                .module(SALES, sales_routes())
+                .postgres_sql("sales", "SELECT 1;")
+                .embedded_tables("sales", &["a", "b"])
+                .component(Holder {
+                    name: "keeper",
+                    schema: "kept",
+                })
+                .schemas()
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -903,7 +1111,8 @@ mod tests {
             fn schema(&self) -> Option<crate::Schema> {
                 Some(crate::Schema {
                     name: "trio_keeper".into(),
-                    sql: "SELECT 1;",
+                    sql: Some("SELECT 1;"),
+                    tables: &[],
                 })
             }
         }
@@ -964,7 +1173,7 @@ mod tests {
             let (store, adapter) = TestAdapter::store();
             let router = App::new()
                 .module(SALES, sales_routes())
-                .storage("sales", "CREATE TABLE orders (id integer);")
+                .postgres_sql("sales", "CREATE TABLE orders (id integer);")
                 .component(TestAuthentication)
                 .start(&store)
                 .await
@@ -1004,9 +1213,9 @@ mod tests {
                 .module(THINGS, hello_routes())
                 .module(NOTES, hello_routes())
                 .module(OWNERS, hello_routes())
-                .storage("things", "SELECT 1;")
-                .storage("notes", "SELECT 1;")
-                .storage("owners", "SELECT 1;")
+                .postgres_sql("things", "SELECT 1;")
+                .postgres_sql("notes", "SELECT 1;")
+                .postgres_sql("owners", "SELECT 1;")
                 .component(TestAuthentication)
                 .component(Keeper)
                 .start(&store)
@@ -1032,11 +1241,73 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn schemas_lists_what_start_applies() {
+            let app = || {
+                App::new()
+                    .module(THINGS, hello_routes())
+                    .module(NOTES, hello_routes())
+                    .module(OWNERS, hello_routes())
+                    .postgres_sql("things", "SELECT 1;")
+                    .embedded_tables("notes", &["notes"])
+                    .postgres_sql("owners", "SELECT 2;")
+                    .embedded_tables("owners", &["owners", "names"])
+                    .component(TestAuthentication)
+                    .component(Keeper)
+            };
+            let schemas = app().schemas().unwrap();
+            assert_eq!(
+                schemas,
+                [
+                    Keeper.schema().unwrap(),
+                    Schema {
+                        name: "owners".into(),
+                        sql: Some("SELECT 2;"),
+                        tables: &["owners", "names"],
+                    },
+                    Schema {
+                        name: "notes".into(),
+                        sql: None,
+                        tables: &["notes"],
+                    },
+                    Schema {
+                        name: "things".into(),
+                        sql: Some("SELECT 1;"),
+                        tables: &[],
+                    },
+                ]
+            );
+            let (store, adapter) = TestAdapter::store();
+            let _ = app().start(&store).await.unwrap();
+            let names: Vec<String> = schemas.into_iter().map(|schema| schema.name).collect();
+            assert_eq!(adapter.applied(), names);
+            // The store remembers the modules' schemas alone.
+            assert_eq!(store.resettable(), ["owners", "notes", "things"]);
+
+            // Unlike start, it needs no authenticating component, but refuses what does not
+            // fit.
+            let schemas = App::new()
+                .module(OWNERS, hello_routes())
+                .postgres_sql("owners", "SELECT 1;")
+                .schemas()
+                .unwrap();
+            assert_eq!(schemas.len(), 1);
+            let error = App::new()
+                .module(NOTES, hello_routes())
+                .postgres_sql("notes", "SELECT 1;")
+                .schemas()
+                .unwrap_err();
+            assert_eq!(
+                error.problems,
+                ["module notes requires module owners, which the application does not have"]
+            );
+        }
+
+        #[tokio::test]
         async fn a_missing_required_module_stops_the_start_before_anything_is_applied() {
             let (store, adapter) = TestAdapter::store();
             let error = App::new()
                 .module(NOTES, hello_routes())
-                .storage("notes", "SELECT 1;")
+                .postgres_sql("notes", "SELECT 1;")
                 .component(TestAuthentication)
                 .component(Keeper)
                 .start(&store)
@@ -1064,8 +1335,8 @@ mod tests {
                     },
                     hello_routes(),
                 )
-                .storage("notes", "SELECT 1;")
-                .storage("owners", "SELECT 1;")
+                .postgres_sql("notes", "SELECT 1;")
+                .postgres_sql("owners", "SELECT 1;")
                 .component(TestAuthentication)
                 .component(Keeper)
                 .start(&store)

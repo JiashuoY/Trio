@@ -42,15 +42,16 @@ const ENV_PREFIX: &str = compile_error!("choose the prefix of the environment va
 //
 // - `Storage::Embedded(trio::EmbeddedPolicy { .. })` (feature "embedded") keeps every
 //   record in one file, named by `<prefix>_DATABASE_FILE`, with no database server.
-//   Modules keep their records in tables of their own through `trio_embedded::Embedded`.
-//   One write runs at a time. The policy's value is required:
+//   Modules declare their tables with `App::embedded_tables` and keep their records in
+//   them through `trio_embedded::Embedded`. One write runs at a time. The policy's value
+//   is required:
 //   - `write_wait_timeout`: how long a write may wait for the write before it to end
 //     before it fails, so one slow write cannot hold up every request that writes.
 //     Above zero.
 // - `Storage::Postgres(trio::PoolPolicy { .. })` (feature "postgres") keeps them in the
 //   PostgreSQL database named by `<prefix>_DATABASE_URL`, through a pool of at most
 //   `<prefix>_DATABASE_MAX_CONNECTIONS` connections. Modules bring their SQL with
-//   `App::storage` and run it through `trio_postgres::Postgres`. The pool policy's
+//   `App::postgres_sql` and run it through `trio_postgres::Postgres`. The pool policy's
 //   values are required:
 //   - `acquire_timeout`: how long a request may wait for a database connection,
 //     opening one included, before it fails. Above zero.
@@ -243,11 +244,14 @@ impl Profile for Application {
     }
 
     fn assemble<'a>(&'a self, assembly: &'a Assembly) -> AssembleFuture<'a> {
-        // Add the application's modules here with `App::module` and `App::storage`, and
-        // a fallback for the paths no module claims with `App::fallback_service`. This
-        // runs once the service listens: `assembly` holds the storage, the sign-in
-        // configuration, and the address listened on, for modules that need them
-        // before the first request. An `Err` stops the start with its message.
+        // Add the application's modules here with `App::module`, each naming the modules
+        // it requires in `Module::requires`, their storage with `App::postgres_sql` or
+        // `App::embedded_tables`, and a fallback for the paths no module claims with
+        // `App::fallback_service`. This runs once the service listens: `assembly` holds
+        // the storage, the sign-in configuration, and the address listened on. Storage
+        // is prepared after this returns, each module's after the modules it requires;
+        // read records before the first request in a component's `start`. An `Err`
+        // stops the start with its message.
         let _ = assembly;
         Box::pin(async { Ok(App::new()) })
     }

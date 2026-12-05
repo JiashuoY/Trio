@@ -7,10 +7,17 @@
 //! which the adapter's own crate offers.
 //!
 //! This module holds what every adapter shares: the [`Store`] handle every request
-//! carries, the [`Adapter`] it wraps, the [`Transaction`] a change and its audit record
-//! share, and the [`StorageError`] adapters report.
+//! carries, the [`Adapter`] it wraps, the [`Schema`] a component or module declares its
+//! storage with, the [`Transaction`] a change and its audit record share, and the
+//! [`StorageError`] adapters report.
 
-use std::{any::Any, fmt, future::Future, pin::Pin, sync::Arc};
+use std::{
+    any::Any,
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use axum::{extract::FromRequestParts, http::request::Parts};
 
@@ -26,9 +33,17 @@ pub trait Adapter: Any + Send + Sync {
     /// The adapter's name, for messages, such as `PostgreSQL`.
     fn name(&self) -> &'static str;
 
-    /// Prepares the schemas components and modules bring, in the given order. An adapter
-    /// that keeps no schemas refuses any with [`StorageError::Unsupported`].
+    /// Prepares the schemas components and modules bring, in the given order, in one
+    /// transaction. A schema the storage already holds must come from the same
+    /// declaration, or the result is [`StorageError::Mismatch`]. A schema that brings
+    /// nothing the adapter keeps is refused with [`StorageError::Unsupported`].
     fn apply<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()>;
+
+    /// Drops these schemas with every record in them and prepares them again, in the
+    /// given order, in one transaction: when it fails nothing changes. For development
+    /// and tests. Adapters refuse a schema named `trio` or `trio_*`, which holds Trio's
+    /// own records.
+    fn reset<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()>;
 
     /// Begins a transaction: changes made in it, and the audit records made with them,
     /// are kept together when it commits, and discarded together when it is dropped.
@@ -60,9 +75,14 @@ pub fn downcast<T: Transaction>(transaction: &mut dyn Transaction) -> Result<&mu
 /// Under [`App::start`](crate::App::start) every request carries the store, so a
 /// handler takes it as an extractor; the adapter's crate offers an extractor of its own
 /// with native access.
+///
+/// A store remembers the modules' schemas it prepared, so that [`Store::reset`] can
+/// prepare them again. Clones share what it remembers; a store made anew from an
+/// adapter remembers nothing.
 #[derive(Clone)]
 pub struct Store {
     adapter: Arc<dyn Adapter>,
+    resettable: Arc<Mutex<Vec<Schema>>>,
 }
 
 impl fmt::Debug for Store {
@@ -70,15 +90,17 @@ impl fmt::Debug for Store {
         formatter
             .debug_struct("Store")
             .field("adapter", &self.adapter.name())
+            .field("resettable", &self.resettable())
             .finish()
     }
 }
 
 impl Store {
-    /// A store kept by `adapter`.
+    /// A store kept by `adapter`, remembering no schema yet.
     pub fn new(adapter: impl Adapter) -> Store {
         Store {
             adapter: Arc::new(adapter),
+            resettable: Arc::default(),
         }
     }
 
@@ -93,9 +115,75 @@ impl Store {
         any.downcast_ref::<A>()
     }
 
-    /// Prepares these schemas, in order; see [`Adapter::apply`].
+    /// Prepares these schemas, in order, and remembers each for [`Store::reset`]; see
+    /// [`Adapter::apply`]. A schema remembered before under the same name is replaced in
+    /// place; a failed apply remembers nothing.
     pub async fn apply(&self, schemas: &[Schema]) -> Result<(), StorageError> {
-        self.adapter.apply(schemas).await
+        self.adapter.apply(schemas).await?;
+        self.remember(schemas);
+        Ok(())
+    }
+
+    /// Prepares the components' schemas and then the modules', in one call of the
+    /// adapter, and remembers only the modules'. Trio's own records and the components'
+    /// records, including what [`Component::start`](crate::Component::start) seeds, are
+    /// never reset.
+    pub(crate) async fn prepare(
+        &self,
+        components: &[Schema],
+        modules: &[Schema],
+    ) -> Result<(), StorageError> {
+        let schemas: Vec<Schema> = components.iter().chain(modules).cloned().collect();
+        self.adapter.apply(&schemas).await?;
+        self.remember(modules);
+        Ok(())
+    }
+
+    fn remember(&self, schemas: &[Schema]) {
+        let mut resettable = self
+            .resettable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for schema in schemas {
+            match resettable
+                .iter_mut()
+                .find(|remembered| remembered.name == schema.name)
+            {
+                Some(remembered) => *remembered = schema.clone(),
+                None => resettable.push(schema.clone()),
+            }
+        }
+    }
+
+    /// The names of the schemas [`Store::reset`] prepares again, in order.
+    pub fn resettable(&self) -> Vec<String> {
+        self.resettable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|schema| schema.name.clone())
+            .collect()
+    }
+
+    /// For development and tests: drops every remembered schema with its records and
+    /// prepares it again, in one transaction; see [`Adapter::reset`]. Under
+    /// [`App::start`](crate::App::start) these are the modules' schemas. Trio's own
+    /// records and the components' are kept, and
+    /// [`Component::start`](crate::Component::start) is not repeated.
+    pub async fn reset(&self) -> Result<(), StorageError> {
+        let schemas = self
+            .resettable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if schemas.is_empty() {
+            return Err(StorageError::Invalid(
+                "no module's schema was applied through this store, so there is nothing to \
+                 reset"
+                    .to_owned(),
+            ));
+        }
+        self.adapter.reset(&schemas).await
     }
 
     /// Begins a transaction; see [`Adapter::begin`].
@@ -117,18 +205,23 @@ impl<S: Send + Sync> FromRequestParts<S> for Store {
     }
 }
 
-/// A SQL schema to create, for an adapter that keeps SQL schemas.
-///
-/// The SQL must not create its own schema: the adapter creates it and runs the SQL with
-/// the schema first on the search path. It may qualify names, and may reference schemas
-/// applied before it.
+/// The storage a component or module keeps its records in, declared for each adapter
+/// it supports: SQL for an adapter that keeps SQL schemas, such as PostgreSQL, and table
+/// names for an adapter that keeps tables of its own, such as the embedded one. An
+/// adapter refuses a schema that brings nothing it keeps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Schema {
     /// The schema's name: a lowercase letter, then up to 62 lowercase letters, digits,
     /// or underscores.
     pub name: String,
-    /// The SQL that creates the schema's tables, functions, and rows.
-    pub sql: &'static str,
+    /// The SQL that creates the schema's tables, functions, and rows, for an adapter
+    /// that keeps SQL schemas. It must not create the schema itself: the adapter creates
+    /// it and runs the SQL with the schema first on the search path. It may qualify
+    /// names, and may reference schemas applied before it.
+    pub sql: Option<&'static str>,
+    /// The names of the schema's tables, without the schema, for an adapter that keeps
+    /// tables of its own; each passes [`valid_table_name`].
+    pub tables: &'static [&'static str],
 }
 
 /// Why storage could not be opened, prepared, read, or changed.
@@ -138,7 +231,8 @@ pub enum StorageError {
     Failed(Box<dyn std::error::Error + Send + Sync>),
     /// A schema name Trio does not accept.
     InvalidName(String),
-    /// The schema exists but was created from different SQL.
+    /// The storage holds the schema, made from a different declaration (SQL or table
+    /// list) than the one given.
     Mismatch {
         /// The schema's name.
         schema: String,
@@ -153,8 +247,8 @@ pub enum StorageError {
     /// A record the storage refuses to keep, such as an audit event over the policy's
     /// caps.
     Invalid(String),
-    /// Something the adapter does not keep, such as a SQL schema in an adapter without
-    /// SQL.
+    /// Something the adapter does not keep, such as a schema that brings only SQL to an
+    /// adapter without SQL.
     Unsupported(String),
     /// A transaction another adapter began.
     ForeignTransaction,
@@ -178,8 +272,9 @@ impl fmt::Display for StorageError {
             ),
             Self::Mismatch { schema } => write!(
                 formatter,
-                "schema {schema} was created from different SQL; Trio is pre-alpha and has no \
-                 migrations, so drop the schema (or the database) and start again"
+                "schema {schema} in the storage was made from a different declaration than the \
+                 one the application brings; Trio is pre-alpha and has no migrations, so start \
+                 again with new storage"
             ),
             Self::Apply { schema, error } => {
                 write!(formatter, "could not create schema {schema}: {error}")
@@ -207,6 +302,13 @@ pub fn valid_schema_name(name: &str) -> bool {
     bytes.next().is_some_and(|first| first.is_ascii_lowercase())
         && name.len() <= 63
         && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+/// Whether `name` may name a table of a [`Schema`]: by the rule for schema names,
+/// `^[a-z][a-z0-9_]{0,62}$`, so a module can use the same table names with either
+/// adapter. A table's full name, `<schema>.<table>`, is then at most 127 characters.
+pub fn valid_table_name(name: &str) -> bool {
+    valid_schema_name(name)
 }
 
 /// The text Trio answers times with: UTC with milliseconds, such as
@@ -280,6 +382,117 @@ mod tests {
             previous = date;
         }
         assert_eq!(previous, (2369, 12, 31));
+    }
+
+    #[test]
+    fn table_names_follow_the_rule_for_schema_names() {
+        for good in ["a", "messages", "lines_2", &"a".repeat(63)] {
+            assert!(valid_table_name(good), "{good}");
+        }
+        for bad in ["", "1a", "_a", "Things", "a-b", "a.b", &"a".repeat(64)] {
+            assert!(!valid_table_name(bad), "{bad}");
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn store_reset_prepares_again_what_was_applied() {
+        use crate::{
+            App, Component, Module, Status,
+            testing::{TestAdapter, TestAuthentication},
+        };
+        use axum::Router;
+
+        fn schema(name: &str, sql: &'static str) -> Schema {
+            Schema {
+                name: name.to_owned(),
+                sql: Some(sql),
+                tables: &[],
+            }
+        }
+
+        let (store, adapter) = TestAdapter::store();
+        let nothing = store.reset().await.unwrap_err();
+        assert!(
+            matches!(&nothing, StorageError::Invalid(message) if message.contains("nothing to reset")),
+            "{nothing}"
+        );
+        assert!(adapter.resets().is_empty());
+
+        store
+            .apply(&[schema("a", "SELECT 1;"), schema("b", "SELECT 1;")])
+            .await
+            .unwrap();
+        // The same name replaces the earlier schema in its place.
+        store.apply(&[schema("b", "SELECT 2;")]).await.unwrap();
+        // A failed apply is not remembered.
+        let refused = store
+            .apply(&[schema("c", "SELECT 1;"), schema("Bad", "SELECT 1;")])
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, StorageError::InvalidName(_)), "{refused}");
+        assert_eq!(store.resettable(), ["a", "b"]);
+        // Clones share what the store remembers; a store made anew remembers nothing.
+        assert_eq!(store.clone().resettable(), ["a", "b"]);
+        assert!(Store::new(adapter.clone()).resettable().is_empty());
+        store.reset().await.unwrap();
+        assert_eq!(adapter.resets(), [["a", "b"]]);
+        // Trio's own schemas are never reset.
+        for own in ["trio", "trio_things"] {
+            let refused = adapter
+                .reset(&[schema("a", "SELECT 1;"), schema(own, "SELECT 1;")])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&refused, StorageError::Invalid(message) if message.contains("Trio's own records")),
+                "{refused}"
+            );
+        }
+        assert_eq!(adapter.resets(), [["a", "b"]]);
+
+        // App::start remembers the modules' schemas in dependency order, and not the
+        // components'.
+        struct Keeper;
+        impl Component for Keeper {
+            fn name(&self) -> &'static str {
+                "keeper"
+            }
+            fn schema(&self) -> Option<Schema> {
+                Some(schema("c", "SELECT 1;"))
+            }
+        }
+        const M1: Module = Module {
+            id: "m1",
+            name: "First",
+            summary: "Comes first.",
+            status: Status::Active,
+            requirements: &[],
+            requires: &[],
+            api_prefix: Some("/api/v1/m1"),
+        };
+        const M2: Module = Module {
+            id: "m2",
+            name: "Second",
+            summary: "Needs the first.",
+            requires: &["m1"],
+            api_prefix: Some("/api/v1/m2"),
+            ..M1
+        };
+        let (store, adapter) = TestAdapter::store();
+        let _ = App::new()
+            .module(M2, Router::new())
+            .module(M1, Router::new())
+            .postgres_sql("m2", "SELECT 1;")
+            .embedded_tables("m1", &["things"])
+            .component(TestAuthentication)
+            .component(Keeper)
+            .start(&store)
+            .await
+            .unwrap();
+        assert_eq!(adapter.applied(), ["c", "m1", "m2"]);
+        assert_eq!(store.resettable(), ["m1", "m2"]);
+        store.reset().await.unwrap();
+        assert_eq!(adapter.resets(), [["m1", "m2"]]);
     }
 
     #[test]

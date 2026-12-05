@@ -1,13 +1,13 @@
 //! Helpers for Trio's tests: they reach Trio's own tables, which modules never do,
 //! to read records as kept, tamper with them, make them older, or break the storage.
 
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{collections::BTreeMap, sync::atomic::Ordering, time::Duration};
 
-use redb::{ReadableTable, TableDefinition, TableError};
+use redb::{ReadableTable, TableDefinition, TableError, TableHandle};
 use serde_json::Value;
 use trio_core::Store;
 
-use crate::{Embedded, audit::EVENTS, millis};
+use crate::{Embedded, SCHEMAS, audit::EVENTS, millis};
 
 /// Milliseconds since 1970, as the adapter keeps times.
 pub fn now() -> i64 {
@@ -25,6 +25,30 @@ impl Embedded {
             .adapter::<Embedded>()
             .cloned()
             .expect("the store is kept by the embedded adapter")
+    }
+
+    /// The name of every table in the file, Trio's and the modules', sorted.
+    pub fn table_names(&self) -> Vec<String> {
+        let read = self.read().expect("read the tables");
+        let mut names: Vec<String> = read
+            .inner
+            .list_tables()
+            .expect("list the tables")
+            .map(|table| table.name().to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The tables each schema declares, as the file records them: the embedded
+    /// counterpart of the schemas PostgreSQL keeps.
+    pub fn declared(&self) -> BTreeMap<String, Vec<String>> {
+        self.read()
+            .expect("read the declarations")
+            .entries_from(SCHEMAS, "")
+            .expect("declarations are JSON")
+            .into_iter()
+            .collect()
     }
 
     /// Every record of a table with text keys, Trio's or a module's, as JSON, in key

@@ -155,6 +155,7 @@ async fn started() -> (Router, Embedded, Audit) {
     .unwrap();
     let router = App::new()
         .module(NOTES, notes())
+        .embedded_tables("notes", &["notes"])
         .component(TestAuthentication)
         .component(PublicRefusal)
         .component(audit.clone())
@@ -651,6 +652,7 @@ async fn with_the_trail_off_changes_go_through_and_nothing_is_kept() {
     assert!(audit.store().is_none());
     let router = App::new()
         .module(NOTES, notes())
+        .embedded_tables("notes", &["notes"])
         .component(TestAuthentication)
         .component(audit)
         .start(&store)
