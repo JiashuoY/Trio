@@ -95,6 +95,7 @@ const GREETINGS: Module = Module {
     summary: "Says hello and keeps the greetings it was sent.",
     status: Status::Active,
     requirements: &[],
+    requires: &[],
     api_prefix: Some("/api/v1/greetings"),
 };
 
@@ -619,6 +620,202 @@ async fn on_postgresql_restarting_is_idempotent_and_changed_sql_is_refused() {
         }
         other => panic!("expected a mismatch, got {:?}", other.err()),
     }
+}
+
+const OWNERS: Module = Module {
+    id: "owners",
+    name: "Owners",
+    summary: "Keeps who owns the notes.",
+    status: Status::Active,
+    requirements: &[],
+    requires: &[],
+    api_prefix: Some("/api/v1/owners"),
+};
+
+const NOTES: Module = Module {
+    id: "notes",
+    name: "Notes",
+    summary: "Keeps notes, each with its owner.",
+    status: Status::Active,
+    requirements: &[],
+    requires: &["owners"],
+    api_prefix: Some("/api/v1/notes"),
+};
+
+/// Routes that answer with a module's ID at its prefix.
+fn routes_of(module: Module) -> Router {
+    Router::new().route("/", get(move || async move { module.id }))
+}
+
+/// The schemas of the database `postgres` keeps, other than PostgreSQL's own and
+/// `public`, in order.
+async fn schemas(postgres: &Postgres) -> Vec<String> {
+    trio_postgres::sqlx::query_scalar(
+        "SELECT nspname::text FROM pg_namespace \
+         WHERE nspname NOT LIKE 'pg\\_%' AND nspname NOT IN ('information_schema', 'public') \
+         ORDER BY nspname",
+    )
+    .fetch_all(postgres.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn trio_starts_with_no_modules() {
+    let provider = FakeProvider::start().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let router = trio::build(
+        &TestProfile,
+        App::new(),
+        store.store(),
+        signing_in(&provider),
+    )
+    .await
+    .unwrap();
+    let live = Call::get("/health/live").send(&router).await;
+    assert_eq!(live.status, StatusCode::OK);
+    assert_eq!(live.body, json!({"status": "live"}));
+    let anonymous = Call::get("/api/v1/modules").send(&router).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.code(), "unauthenticated");
+    let ben = provider.sign_in(&router, &ben()).await.unwrap();
+    let catalog = Call::get("/api/v1/modules")
+        .header("cookie", &ben)
+        .send(&router)
+        .await;
+    assert_eq!(catalog.status, StatusCode::OK, "{}", catalog.body);
+    assert_eq!(catalog.body, json!([]));
+
+    // Trio keeps its own records, and nothing else.
+    let tables = tables(&store);
+    assert!(!tables.is_empty());
+    assert!(
+        tables.iter().all(|table| table.starts_with("trio_")),
+        "{tables:?}"
+    );
+}
+
+#[tokio::test]
+async fn on_postgresql_trio_starts_with_no_modules() {
+    let provider = FakeProvider::start().await;
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    let router = trio::build(
+        &TestProfile,
+        App::new(),
+        postgres.store(),
+        signing_in(&provider),
+    )
+    .await
+    .unwrap();
+    let ben = provider.sign_in(&router, &ben()).await.unwrap();
+    let catalog = Call::get("/api/v1/modules")
+        .header("cookie", &ben)
+        .send(&router)
+        .await;
+    assert_eq!(catalog.body, json!([]));
+    assert_eq!(
+        schemas(&postgres).await,
+        ["trio_audit", "trio_guard", "trio_identity"]
+    );
+}
+
+#[tokio::test]
+async fn a_missing_required_module_stops_the_start() {
+    let provider = FakeProvider::start().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let started = trio::build(
+        &TestProfile,
+        App::new().module(NOTES, routes_of(NOTES)),
+        store.store(),
+        signing_in(&provider),
+    )
+    .await;
+    match started {
+        Err(StartError::App(error)) => assert_eq!(
+            error.problems,
+            ["module notes requires module owners, which the application does not have"]
+        ),
+        other => panic!("expected the modules to be refused, got {:?}", other.err()),
+    }
+    // Nothing was applied, and no component started.
+    assert!(tables(&store).is_empty(), "{:?}", tables(&store));
+}
+
+#[tokio::test]
+async fn a_cycle_of_requirements_stops_the_start() {
+    let provider = FakeProvider::start().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let owners = Module {
+        requires: &["notes"],
+        ..OWNERS
+    };
+    let started = trio::build(
+        &TestProfile,
+        App::new()
+            .module(NOTES, routes_of(NOTES))
+            .module(owners, routes_of(owners)),
+        store.store(),
+        signing_in(&provider),
+    )
+    .await;
+    match started {
+        Err(StartError::App(error)) => assert_eq!(
+            error.problems,
+            ["modules require each other in a cycle: notes -> owners -> notes"]
+        ),
+        other => panic!("expected the modules to be refused, got {:?}", other.err()),
+    }
+    // Nothing was applied, and no component started.
+    assert!(tables(&store).is_empty(), "{:?}", tables(&store));
+}
+
+#[tokio::test]
+async fn on_postgresql_schemas_follow_the_modules_dependencies() {
+    let provider = FakeProvider::start().await;
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    // Notes come first in the catalog, but their table refers to the owners' table, so
+    // the start succeeds only if the owners' schema is created first.
+    let app = App::new()
+        .module(NOTES, routes_of(NOTES))
+        .module(OWNERS, routes_of(OWNERS))
+        .storage(
+            "notes",
+            "CREATE TABLE notes (\
+                text text NOT NULL, \
+                owner_id text NOT NULL REFERENCES owners.owners (owner_id)\
+            );",
+        )
+        .storage("owners", "CREATE TABLE owners (owner_id text PRIMARY KEY);");
+    let router = trio::build(&TestProfile, app, postgres.store(), signing_in(&provider))
+        .await
+        .unwrap();
+    assert_eq!(
+        schemas(&postgres).await,
+        [
+            "notes",
+            "owners",
+            "trio_audit",
+            "trio_guard",
+            "trio_identity"
+        ]
+    );
+    let ben = provider.sign_in(&router, &ben()).await.unwrap();
+    let catalog = Call::get("/api/v1/modules")
+        .header("cookie", &ben)
+        .send(&router)
+        .await;
+    let ids: Vec<&str> = catalog
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|module| module["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["notes", "owners"]);
+    assert_eq!(catalog.body[0]["requires"], json!(["owners"]));
+    assert_eq!(catalog.body[1]["requires"], json!([]));
 }
 
 #[tokio::test]
@@ -1204,8 +1401,8 @@ impl Profile for OwnCore {
     }
 }
 
-/// The tables of Trio's own components in `store`.
-fn trio_tables(store: &Embedded) -> Vec<String> {
+/// Every table in `store`, in order.
+fn tables(store: &Embedded) -> Vec<String> {
     use trio_embedded::redb::TableHandle;
     let read = store.read().unwrap();
     let mut tables: Vec<String> = read
@@ -1213,10 +1410,17 @@ fn trio_tables(store: &Embedded) -> Vec<String> {
         .list_tables()
         .unwrap()
         .map(|table| table.name().to_owned())
-        .filter(|name| name.starts_with("trio_"))
         .collect();
     tables.sort();
     tables
+}
+
+/// The tables of Trio's own components in `store`.
+fn trio_tables(store: &Embedded) -> Vec<String> {
+    tables(store)
+        .into_iter()
+        .filter(|name| name.starts_with("trio_"))
+        .collect()
 }
 
 /// What a profile assembles, handed a store, no sign-in configuration, and a made-up

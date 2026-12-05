@@ -2,7 +2,8 @@
 //!
 //! A module owns its records and its storage, serves HTTP only under its own API
 //! prefix, and is reached by other modules only through its interfaces. A planned
-//! module reserves its name and prefix before it serves anything.
+//! module reserves its name and prefix before it serves anything. A module names the
+//! modules it requires, and an application without one of them does not start.
 
 use serde::Serialize;
 
@@ -20,6 +21,10 @@ pub struct Module {
     pub status: Status,
     /// IDs of the requirements the module answers to.
     pub requirements: &'static [&'static str],
+    /// IDs of the modules this module requires. Trio refuses to start without each one,
+    /// refuses requirements that form a cycle, and prepares a module's storage after
+    /// that of the modules it requires.
+    pub requires: &'static [&'static str],
     /// The HTTP prefix the module owns or has reserved, if it exposes one.
     pub api_prefix: Option<&'static str>,
 }
@@ -47,7 +52,13 @@ impl Module {
 }
 
 /// Problems with a set of modules: duplicate, malformed, too long, or reserved IDs, an
-/// active module without an API prefix, or two modules reserving overlapping prefixes.
+/// active module without an API prefix, two modules reserving overlapping prefixes, a
+/// module required twice by the same module, a required module the set lacks, an
+/// active module that requires a planned one, and modules that require each other in a
+/// cycle.
+///
+/// Modules are checked in order, and the modules each one requires in the order it
+/// names them.
 pub fn check_modules(modules: &[Module]) -> Vec<String> {
     let mut problems = Vec::new();
     for (index, module) in modules.iter().enumerate() {
@@ -91,6 +102,142 @@ pub fn check_modules(modules: &[Module]) -> Vec<String> {
                 ));
             }
         }
+        for (position, required) in module.requires.iter().enumerate() {
+            let earlier = module.requires[..position]
+                .iter()
+                .filter(|earlier| *earlier == required)
+                .count();
+            if earlier > 0 {
+                // Each repeat is reported once, at its second mention.
+                if earlier == 1 {
+                    problems.push(format!(
+                        "module {} requires module {required} twice",
+                        module.id
+                    ));
+                }
+                continue;
+            }
+            match position_of(modules, required) {
+                None => problems.push(format!(
+                    "module {} requires module {required}, which the application does not have",
+                    module.id
+                )),
+                Some(found)
+                    if module.status == Status::Active
+                        && modules[found].status == Status::Planned =>
+                {
+                    problems.push(format!(
+                        "active module {} requires module {required}, which is planned and \
+                         serves nothing",
+                        module.id
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    problems.extend(cycles(modules));
+    problems
+}
+
+/// The order in which the modules' storage is prepared, as positions in `modules`:
+/// each module after the modules it requires, and otherwise in the given order.
+///
+/// Modules are placed in order; before a module is placed, each module it requires that
+/// is not placed yet is, recursively and in the order the module names them. Call it
+/// only for modules [`check_modules`] finds no problem with.
+pub(crate) fn dependency_order(modules: &[Module]) -> Vec<usize> {
+    fn place(modules: &[Module], index: usize, placed: &mut [bool], order: &mut Vec<usize>) {
+        if placed[index] {
+            return;
+        }
+        // Marked before the modules it requires are placed, so even a cycle ends.
+        placed[index] = true;
+        for required in required_positions(modules, index) {
+            place(modules, required, placed, order);
+        }
+        order.push(index);
+    }
+
+    let mut placed = vec![false; modules.len()];
+    let mut order = Vec::with_capacity(modules.len());
+    for index in 0..modules.len() {
+        place(modules, index, &mut placed, &mut order);
+    }
+    order
+}
+
+/// The position of the first module with this ID.
+fn position_of(modules: &[Module], id: &str) -> Option<usize> {
+    modules.iter().position(|module| module.id == id)
+}
+
+/// The positions of the modules the module at `index` requires, in the order it names
+/// them, without the missing ones and the repeats.
+fn required_positions(modules: &[Module], index: usize) -> impl Iterator<Item = usize> + '_ {
+    let requires = modules[index].requires;
+    requires
+        .iter()
+        .enumerate()
+        .filter(move |(position, required)| !requires[..*position].contains(required))
+        .filter_map(move |(_, required)| position_of(modules, required))
+}
+
+/// Where a depth-first walk over what the modules require stands with a module.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visit {
+    /// Not reached yet.
+    Unvisited,
+    /// Reached, and the modules it requires are being walked.
+    Open,
+    /// Reached, and the modules it requires walked.
+    Done,
+}
+
+/// One problem for each cycle a depth-first walk over what the modules require finds:
+/// the modules are walked in order, and the modules each one requires in the order it
+/// names them. Requiring a module still open closes a cycle, named from that module
+/// round to itself, such as `a -> b -> a`.
+fn cycles(modules: &[Module]) -> Vec<String> {
+    fn walk(
+        modules: &[Module],
+        index: usize,
+        visits: &mut [Visit],
+        path: &mut Vec<usize>,
+        problems: &mut Vec<String>,
+    ) {
+        visits[index] = Visit::Open;
+        path.push(index);
+        for required in required_positions(modules, index) {
+            match visits[required] {
+                Visit::Unvisited => walk(modules, required, visits, path, problems),
+                Visit::Open => {
+                    let start = path
+                        .iter()
+                        .position(|&open| open == required)
+                        .unwrap_or_default();
+                    let mut ids: Vec<&str> =
+                        path[start..].iter().map(|&open| modules[open].id).collect();
+                    ids.push(modules[required].id);
+                    problems.push(format!(
+                        "modules require each other in a cycle: {}",
+                        ids.join(" -> ")
+                    ));
+                }
+                Visit::Done => {}
+            }
+        }
+        path.pop();
+        visits[index] = Visit::Done;
+    }
+
+    let mut visits = vec![Visit::Unvisited; modules.len()];
+    let mut path = Vec::new();
+    let mut problems = Vec::new();
+    for index in 0..modules.len() {
+        if visits[index] == Visit::Unvisited {
+            walk(modules, index, &mut visits, &mut path, &mut problems);
+        }
     }
     problems
 }
@@ -114,7 +261,27 @@ mod tests {
             summary: "A test module.",
             status: Status::Active,
             requirements: &[],
+            requires: &[],
             api_prefix: prefix,
+        }
+    }
+
+    /// An active module with this ID, the API prefix `/api/v1/{id}`, and these required
+    /// modules.
+    fn requiring(id: &'static str, requires: &'static [&'static str]) -> Module {
+        let prefix: &'static str = Box::leak(format!("/api/v1/{id}").into_boxed_str());
+        Module {
+            requires,
+            ..module(id, Some(prefix))
+        }
+    }
+
+    /// A planned module with this ID, the API prefix `/api/v1/{id}`, and these required
+    /// modules.
+    fn planned(id: &'static str, requires: &'static [&'static str]) -> Module {
+        Module {
+            status: Status::Planned,
+            ..requiring(id, requires)
         }
     }
 
@@ -184,6 +351,86 @@ mod tests {
         assert!(check_modules(&modules).is_empty());
     }
 
+    #[test]
+    fn required_modules_must_be_present_and_active_ones_need_active_ones() {
+        let modules = [
+            requiring(
+                "notes",
+                &["owners", "greetings", "owners", "owners", "things"],
+            ),
+            requiring("owners", &[]),
+            planned("things", &["a"]),
+            planned("a", &[]),
+            planned("b", &["notes", "a", "c"]),
+        ];
+        assert_eq!(
+            check_modules(&modules),
+            [
+                "module notes requires module greetings, which the application does not have",
+                "module notes requires module owners twice",
+                "active module notes requires module things, which is planned and serves nothing",
+                "module b requires module c, which the application does not have",
+            ]
+        );
+
+        // A planned module may require a planned or an active module.
+        let modules = [
+            requiring("notes", &["owners"]),
+            requiring("owners", &[]),
+            planned("things", &["a", "notes"]),
+            planned("a", &[]),
+        ];
+        assert_eq!(check_modules(&modules), Vec::<String>::new());
+    }
+
+    #[test]
+    fn modules_may_not_require_each_other_in_a_cycle() {
+        assert_eq!(
+            check_modules(&[requiring("a", &["b"]), requiring("b", &["a"])]),
+            ["modules require each other in a cycle: a -> b -> a"]
+        );
+        assert_eq!(
+            check_modules(&[requiring("a", &["a"])]),
+            ["modules require each other in a cycle: a -> a"]
+        );
+        assert_eq!(
+            check_modules(&[
+                requiring("c", &["a"]),
+                requiring("a", &["b"]),
+                requiring("b", &["c"]),
+            ]),
+            ["modules require each other in a cycle: c -> a -> b -> c"]
+        );
+        assert_eq!(
+            check_modules(&[
+                requiring("a", &["b"]),
+                requiring("b", &["c"]),
+                requiring("c", &["a"]),
+            ]),
+            ["modules require each other in a cycle: a -> b -> c -> a"]
+        );
+    }
+
+    #[test]
+    fn dependency_order_puts_each_module_after_what_it_requires() {
+        let modules = [
+            requiring("b", &["c", "a"]),
+            requiring("a", &[]),
+            requiring("c", &[]),
+        ];
+        assert_eq!(check_modules(&modules), Vec::<String>::new());
+        assert_eq!(dependency_order(&modules), [2, 1, 0]);
+        let modules = [requiring("x", &[]), requiring("y", &[])];
+        assert_eq!(dependency_order(&modules), [0, 1]);
+        // Shared requirements are placed once, before the first module needing them.
+        let modules = [
+            requiring("notes", &["owners", "things"]),
+            requiring("things", &["owners"]),
+            requiring("owners", &[]),
+        ];
+        assert_eq!(dependency_order(&modules), [2, 1, 0]);
+    }
+
     #[cfg(feature = "schemars")]
     #[test]
     fn the_json_schema_lists_every_field() {
@@ -202,6 +449,7 @@ mod tests {
                 "id",
                 "name",
                 "requirements",
+                "requires",
                 "status",
                 "summary"
             ]

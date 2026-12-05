@@ -27,6 +27,7 @@ const GREETINGS: Module = Module {
     summary: "Says hello.",
     status: Status::Active,
     requirements: &[],
+    requires: &[],
     api_prefix: Some("/api/v1/greetings"),
 };
 

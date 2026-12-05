@@ -131,6 +131,7 @@ const NOTES: Module = Module {
     summary: "Keeps notes.",
     status: Status::Active,
     requirements: &[],
+    requires: &[],
     api_prefix: Some("/api/v1/notes"),
 };
 

@@ -25,9 +25,9 @@
 //! itself; either way a component must authenticate every request.
 //!
 //! A module's handlers take their storage adapter as an extractor to reach the
-//! module's records, the [`Actor`](trio_core::Actor) to know who is acting, and the
-//! [`Audit`] to record what they change; a change and its audit record share one
-//! transaction. With the `embedded` feature:
+//! module's records, the [`Actor`] to know who is acting, and the [`Audit`] to record
+//! what they change; a change and its audit record share one transaction. With the
+//! `embedded` feature:
 //!
 //! ```no_run
 //! # #[cfg(feature = "embedded")]
@@ -46,6 +46,7 @@
 //!     summary: "Keeps the greetings it was sent.",
 //!     status: Status::Active,
 //!     requirements: &[],
+//!     requires: &[],
 //!     api_prefix: Some("/api/v1/greetings"),
 //! };
 //!
@@ -549,8 +550,9 @@ impl Built {
 /// policies. Every request also carries the [`Audit`]. An `app` that brings components
 /// of its own is refused. Trio's components keep their records through `store`'s
 /// adapter; with an adapter that keeps SQL schemas, they are applied in the order
-/// `trio_identity`, `trio_audit`, `trio_guard`, then the modules' schemas in catalog
-/// order. Requests meet the layers from the outermost inward: guard limits, identity
+/// `trio_identity`, `trio_audit`, `trio_guard`, then the modules' schemas in dependency
+/// order; a missing or cyclic requirement is refused before anything is applied.
+/// Requests meet the layers from the outermost inward: guard limits, identity
 /// authentication, guard admission, guard switches and lockdown, and audit refusals.
 ///
 /// With [`Components::Application`], Trio adds no component, leaves `sign_in` to the

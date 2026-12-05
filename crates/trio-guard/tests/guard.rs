@@ -57,6 +57,7 @@ const GREETINGS: Module = Module {
     summary: "Says hello and keeps the greetings it was sent.",
     status: Status::Active,
     requirements: &[],
+    requires: &[],
     api_prefix: Some("/api/v1/greetings"),
 };
 
@@ -66,6 +67,7 @@ const NOTES: Module = Module {
     summary: "Keeps notes.",
     status: Status::Active,
     requirements: &[],
+    requires: &[],
     api_prefix: Some("/api/v1/notes"),
 };
 
@@ -75,6 +77,7 @@ const LATER: Module = Module {
     summary: "Not built yet.",
     status: Status::Planned,
     requirements: &[],
+    requires: &[],
     api_prefix: Some("/api/v1/later"),
 };
 
