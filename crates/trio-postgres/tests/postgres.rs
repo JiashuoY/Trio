@@ -1,6 +1,6 @@
-//! The PostgreSQL adapter against a fresh database per test: schemas, the append-only
-//! audit trail, and Trio's engines keeping their records through it, composed with
-//! `App::start`. Needs `TRIO_TEST_DATABASE_URL`.
+//! The PostgreSQL adapter against a fresh database per test: schemas and their reset,
+//! the append-only audit trail, and Trio's engines keeping their records through it,
+//! composed with `App::start`. Needs `TRIO_TEST_DATABASE_URL`.
 
 use std::sync::Arc;
 
@@ -12,7 +12,8 @@ use axum::{
 use serde_json::{Value, json};
 use trio_audit::{Audit, AuditPolicy, Change, Refusal};
 use trio_core::{
-    Actor, Adapter, ApiError, App, ClientAddress, Module, Schema, StartError, Status, StorageError,
+    Actor, Adapter, ApiError, App, ClientAddress, Component, Module, Schema, StartError, Status,
+    StorageError,
     testing::{Call, Reply, TestAuthentication, member},
 };
 use trio_guard::{Guard, GuardPolicy};
@@ -25,7 +26,8 @@ use trio_postgres::{Postgres, sqlx, testing::TestDatabase};
 fn schema(name: &str, sql: &'static str) -> Schema {
     Schema {
         name: name.to_owned(),
-        sql,
+        sql: Some(sql),
+        tables: &[],
     }
 }
 
@@ -112,6 +114,231 @@ async fn refuses_changed_sql_and_invalid_names() {
     }
 }
 
+/// Owners, with one seeded at creation.
+const OWNERS_SQL: &str = "CREATE TABLE owners (owner_id text PRIMARY KEY);
+    INSERT INTO owners VALUES ('seed');";
+
+/// Things, each with its owner, with one seeded at creation.
+const THINGS_SQL: &str = "CREATE TABLE things (
+        thing text NOT NULL,
+        owner_id text NOT NULL REFERENCES owners.owners (owner_id)
+    );
+    INSERT INTO things VALUES ('seeded', 'seed');";
+
+fn owners_and_things() -> [Schema; 2] {
+    [schema("owners", OWNERS_SQL), schema("things", THINGS_SQL)]
+}
+
+/// The mark of each schema named, in order: `None` for a schema without one or that
+/// does not exist.
+async fn marks(postgres: &Postgres, names: &[&str]) -> Vec<Option<String>> {
+    let mut marks = Vec::new();
+    for name in names {
+        let mark: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = $1",
+        )
+        .bind(name)
+        .fetch_optional(postgres.pool())
+        .await
+        .unwrap();
+        marks.push(mark.flatten());
+    }
+    marks
+}
+
+/// The owners and the things kept, each in order.
+async fn rows(postgres: &Postgres) -> (Vec<String>, Vec<String>) {
+    let owners = sqlx::query_scalar("SELECT owner_id FROM owners.owners ORDER BY owner_id")
+        .fetch_all(postgres.pool())
+        .await
+        .unwrap();
+    let things = sqlx::query_scalar("SELECT thing FROM things.things ORDER BY thing")
+        .fetch_all(postgres.pool())
+        .await
+        .unwrap();
+    (owners, things)
+}
+
+#[tokio::test]
+async fn reset_drops_and_reapplies_every_schema_in_one_transaction() {
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    let schemas = owners_and_things();
+    postgres.apply(&schemas).await.unwrap();
+    let marked = marks(&postgres, &["owners", "things"]).await;
+    assert!(
+        marked.iter().all(|mark| mark
+            .as_deref()
+            .is_some_and(|mark| mark.starts_with("trio-schema md5:"))),
+        "{marked:?}"
+    );
+    sqlx::raw_sql(
+        "INSERT INTO owners.owners VALUES ('a'); INSERT INTO things.things VALUES ('b', 'a');",
+    )
+    .execute(postgres.pool())
+    .await
+    .unwrap();
+
+    postgres.reset(&schemas).await.unwrap();
+    // The rows are gone, and the seeded rows and the marks are back.
+    assert_eq!(
+        rows(&postgres).await,
+        (vec!["seed".to_owned()], vec!["seeded".to_owned()])
+    );
+    assert_eq!(marks(&postgres, &["owners", "things"]).await, marked);
+
+    // A reset whose SQL fails changes nothing: the schemas, their marks, and their rows
+    // are as they were.
+    sqlx::query("INSERT INTO owners.owners VALUES ('kept')")
+        .execute(postgres.pool())
+        .await
+        .unwrap();
+    let broken = [
+        schema("owners", OWNERS_SQL),
+        schema("things", "CREATE TABLE things (thing no_such_type);"),
+    ];
+    let error = postgres.reset(&broken).await.unwrap_err();
+    assert!(
+        matches!(&error, StorageError::Apply { schema, .. } if schema == "things"),
+        "{error}"
+    );
+    assert_eq!(
+        rows(&postgres).await,
+        (
+            vec!["kept".to_owned(), "seed".to_owned()],
+            vec!["seeded".to_owned()]
+        )
+    );
+    assert_eq!(marks(&postgres, &["owners", "things"]).await, marked);
+
+    // A schema the reset drops takes along what depends on it outside the list: here,
+    // the foreign key of things to owners. The table of things stays.
+    postgres
+        .reset(&[schema("owners", OWNERS_SQL)])
+        .await
+        .unwrap();
+    let foreign_keys: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_constraint WHERE contype = 'f' \
+         AND conrelid = 'things.things'::regclass",
+    )
+    .fetch_one(postgres.pool())
+    .await
+    .unwrap();
+    assert_eq!(foreign_keys, 0);
+    assert_eq!(rows(&postgres).await.1, ["seeded"]);
+}
+
+#[tokio::test]
+async fn a_schema_without_sql_is_refused() {
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    let tables_only = Schema {
+        name: "notes".to_owned(),
+        sql: None,
+        tables: &["notes"],
+    };
+    for result in [
+        postgres
+            .apply(&[schema("owners", OWNERS_SQL), tables_only.clone()])
+            .await,
+        postgres
+            .reset(&[schema("owners", OWNERS_SQL), tables_only.clone()])
+            .await,
+    ] {
+        match result {
+            Err(StorageError::Unsupported(message)) => assert_eq!(
+                message,
+                "schema notes brings no SQL, which the PostgreSQL adapter needs; a module gives \
+                 its SQL with App::postgres_sql"
+            ),
+            other => panic!("expected the schema to be refused, got {other:?}"),
+        }
+    }
+    // Nothing ran, not even for the schema before it.
+    assert_eq!(marks(&postgres, &["owners", "notes"]).await, [None, None]);
+}
+
+#[tokio::test]
+async fn a_reset_of_trios_own_schemas_is_refused() {
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    let store = postgres.store();
+    let audit = Audit::new(
+        store.clone(),
+        Arc::new(postgres.clone()),
+        AuditPolicy::for_tests(),
+    )
+    .unwrap();
+    let _ = App::new()
+        .component(TestAuthentication)
+        .component(audit.clone())
+        .start(&store)
+        .await
+        .unwrap();
+    audit
+        .record_refusal(
+            &member("ada"),
+            None,
+            Refusal {
+                action: "POST /api/v1/notes",
+                target: None,
+                code: "note_locked",
+                message: "This note is locked.",
+            },
+        )
+        .await;
+    // The audit trail is a component's, so the store remembers nothing to reset.
+    assert!(store.resettable().is_empty());
+    assert!(matches!(store.reset().await, Err(StorageError::Invalid(_))));
+    let audit_schema = audit.schema().unwrap();
+    assert_eq!(audit_schema.name, "trio_audit");
+    for schemas in [
+        vec![audit_schema.clone()],
+        vec![schema("owners", OWNERS_SQL), audit_schema],
+        vec![schema("trio", "SELECT 1;")],
+    ] {
+        match postgres.reset(&schemas).await {
+            Err(StorageError::Invalid(message)) => {
+                assert!(
+                    message.ends_with("holds Trio's own records, which a reset never drops"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected the reset to be refused, got {other:?}"),
+        }
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM trio_audit.events")
+        .fetch_one(postgres.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(marks(&postgres, &["owners"]).await, [None]);
+}
+
+#[tokio::test]
+async fn reset_and_apply_wait_for_each_other() {
+    let database = TestDatabase::new().await;
+    let schemas = owners_and_things();
+    let (one, two) = (database.postgres().await, database.postgres().await);
+    let (reset, applied) = tokio::join!(one.reset(&schemas), two.apply(&schemas));
+    reset.unwrap();
+    applied.unwrap();
+    let (left, right) = tokio::join!(one.reset(&schemas), two.reset(&schemas));
+    left.unwrap();
+    right.unwrap();
+    assert_eq!(
+        rows(&one).await,
+        (vec!["seed".to_owned()], vec!["seeded".to_owned()])
+    );
+    let marked = marks(&one, &["owners", "things"]).await;
+    assert!(
+        marked.iter().all(|mark| mark
+            .as_deref()
+            .is_some_and(|mark| mark.starts_with("trio-schema md5:"))),
+        "{marked:?}"
+    );
+}
+
 #[tokio::test]
 async fn concurrent_starts_both_succeed() {
     let database = TestDatabase::new().await;
@@ -176,7 +403,7 @@ fn notes(sql: &'static str) -> App {
             NOTES,
             Router::new().route("/", get(list_notes).post(write_note)),
         )
-        .storage("notes", sql)
+        .postgres_sql("notes", sql)
 }
 
 #[tokio::test]

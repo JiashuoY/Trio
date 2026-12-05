@@ -234,6 +234,7 @@ async fn compose(
         .module(GREETINGS, routes)
         .module(NOTES, notes)
         .planned(LATER)
+        .embedded_tables("greetings", &["greetings"])
         .component(TestAuthentication)
         .component(guard.clone())
         .trusted_proxies(proxies)

@@ -40,5 +40,5 @@ pub use error::{ApiError, Payload};
 pub use module::{MAX_MODULE_ID_CHARS, Module, Status};
 pub use storage::{
     Adapter, Schema, StorageError, StorageFuture, Store, Transaction, downcast, utc_text,
-    valid_schema_name,
+    valid_schema_name, valid_table_name,
 };

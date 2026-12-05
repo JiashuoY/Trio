@@ -1,10 +1,11 @@
 //! Components: the parts around the modules, such as identity, the audit trail, and the
 //! guard.
 //!
-//! A component may bring a SQL schema, for a storage adapter that keeps them, serve
-//! routes under `/auth` or `/api/v1/trio`, and wrap the whole application in layers at
-//! fixed stages. Trio applies the stages in one order whatever order the components are
-//! added in, so every request meets the layers the same way.
+//! A component may bring a schema for its records, with SQL for PostgreSQL or tables for
+//! the embedded adapter, serve routes under `/auth` or `/api/v1/trio`, and wrap the
+//! whole application in layers at fixed stages. Trio applies the stages in one order
+//! whatever order the components are added in, so every request meets the layers the
+//! same way.
 
 use std::{future::Future, pin::Pin};
 
@@ -47,8 +48,9 @@ pub trait Component: Send + Sync + 'static {
     /// The component's name, such as `identity`; unique in an application.
     fn name(&self) -> &'static str;
 
-    /// The SQL schema the component keeps its records in, if any, for a storage adapter
-    /// that keeps SQL schemas.
+    /// The schema the component keeps its records in, if any, with SQL for PostgreSQL or
+    /// tables for the embedded adapter. [`App::start`](crate::App::start) prepares it
+    /// before the modules' schemas, and [`Store::reset`] never resets it.
     fn schema(&self) -> Option<Schema> {
         None
     }

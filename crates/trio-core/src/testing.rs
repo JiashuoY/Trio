@@ -29,11 +29,12 @@ use crate::{
 };
 
 /// A storage adapter for tests of the application's composition: it remembers the
-/// schemas it was asked to prepare and keeps no records. Clones share what they
+/// schemas it was asked to prepare or reset and keeps no records. Clones share what they
 /// remember.
 #[derive(Clone, Debug, Default)]
 pub struct TestAdapter {
     applied: Arc<Mutex<Vec<String>>>,
+    resets: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 impl TestAdapter {
@@ -50,6 +51,32 @@ impl TestAdapter {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
+    /// The names of the schemas each reset so far was given, one list per reset, in
+    /// order.
+    pub fn resets(&self) -> Vec<Vec<String>> {
+        self.resets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Refuses `schemas`, as every adapter does, when Trio does not accept a name among
+/// them.
+fn invalid_name(schemas: &[Schema]) -> Result<(), StorageError> {
+    match schemas
+        .iter()
+        .find(|schema| !crate::storage::valid_schema_name(&schema.name))
+    {
+        Some(schema) => Err(StorageError::InvalidName(schema.name.clone())),
+        None => Ok(()),
+    }
+}
+
+/// The names of `schemas`, in order.
+fn names(schemas: &[Schema]) -> Vec<String> {
+    schemas.iter().map(|schema| schema.name.clone()).collect()
 }
 
 /// A transaction of the [`TestAdapter`], which keeps nothing.
@@ -69,16 +96,31 @@ impl Adapter for TestAdapter {
 
     fn apply<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()> {
         Box::pin(async move {
-            if let Some(schema) = schemas
-                .iter()
-                .find(|schema| !crate::storage::valid_schema_name(&schema.name))
-            {
-                return Err(StorageError::InvalidName(schema.name.clone()));
-            }
+            invalid_name(schemas)?;
             self.applied
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .extend(schemas.iter().map(|schema| schema.name.clone()));
+                .extend(names(schemas));
+            Ok(())
+        })
+    }
+
+    fn reset<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()> {
+        Box::pin(async move {
+            invalid_name(schemas)?;
+            if let Some(schema) = schemas
+                .iter()
+                .find(|schema| schema.name == "trio" || schema.name.starts_with("trio_"))
+            {
+                return Err(StorageError::Invalid(format!(
+                    "schema {} holds Trio's own records, which a reset never drops",
+                    schema.name
+                )));
+            }
+            self.resets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(names(schemas));
             Ok(())
         })
     }

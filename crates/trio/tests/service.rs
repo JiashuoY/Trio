@@ -1,7 +1,8 @@
 //! The whole service end to end: `trio::build` composing identity, the audit trail, and
-//! the guard around a sample module, on the embedded adapter (and once on a fresh
+//! the guard around a sample module, on the embedded adapter (and a few times on a fresh
 //! PostgreSQL database) and an in-process OpenID Connect provider, with each hardening
-//! option on or off, or keeping the components an application brings itself.
+//! option on or off, or keeping the components an application brings itself, and
+//! resetting the modules' storage.
 //! Other tests run the command a profile's `main` hands over to, with a made-up
 //! environment.
 
@@ -156,12 +157,14 @@ async fn slow() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-/// The greetings module on the embedded adapter.
+/// The greetings module on the embedded adapter, with its table.
 fn application() -> App {
     let routes = Router::new()
         .route("/", get(list).post(send))
         .route("/slow", get(slow));
-    App::new().module(GREETINGS, routes)
+    App::new()
+        .module(GREETINGS, routes)
+        .embedded_tables("greetings", &["greetings"])
 }
 
 async fn list_in_postgres(postgres: Postgres) -> Result<Json<Value>, ApiError> {
@@ -197,7 +200,7 @@ fn postgres_application(sql: &'static str) -> App {
     let routes = Router::new().route("/", get(list_in_postgres).post(send_in_postgres));
     App::new()
         .module(GREETINGS, routes)
-        .storage("greetings", sql)
+        .postgres_sql("greetings", sql)
 }
 
 fn ada() -> Account {
@@ -554,18 +557,20 @@ async fn restarting_keeps_the_records_and_the_sessions() {
         .await;
     assert_eq!(listed.body, json!({"greetings": ["hello"]}));
 
-    // The embedded adapter keeps no SQL, so a module that brings some is refused.
-    let with_sql = trio::build(
+    // The embedded adapter keeps no SQL, so a module that brings only SQL is refused.
+    let sql_only = trio::build(
         &TestProfile,
-        application().storage("greetings", GREETINGS_SQL),
+        postgres_application(GREETINGS_SQL),
         trio.store.store(),
         signing_in(&trio.provider),
     )
     .await;
-    match with_sql {
-        Err(StartError::Storage(StorageError::Unsupported(message))) => {
-            assert!(message.contains("greetings"), "{message}");
-        }
+    match sql_only {
+        Err(StartError::Storage(StorageError::Unsupported(message))) => assert_eq!(
+            message,
+            "schema greetings declares no tables, which the embedded adapter keeps; a module \
+             declares its tables with App::embedded_tables"
+        ),
         other => panic!("expected the SQL to be refused, got {:?}", other.err()),
     }
 }
@@ -615,11 +620,96 @@ async fn on_postgresql_restarting_is_idempotent_and_changed_sql_is_refused() {
     )
     .await;
     match changed {
-        Err(StartError::Storage(StorageError::Mismatch { schema })) => {
-            assert_eq!(schema, "greetings");
-        }
+        Err(StartError::Storage(error @ StorageError::Mismatch { .. })) => assert_eq!(
+            error.to_string(),
+            "schema greetings in the storage was made from a different declaration than the one \
+             the application brings; Trio is pre-alpha and has no migrations, so start again \
+             with new storage"
+        ),
         other => panic!("expected a mismatch, got {:?}", other.err()),
     }
+}
+
+/// Sends a greeting as the person signed in with `cookie`, resets the modules' storage
+/// through `store`, and checks that the greetings are gone while Trio's records stay:
+/// the session, the audit trail, and lockdown. A restart on the same store follows.
+async fn reset_keeps_trios_records(
+    provider: &FakeProvider,
+    store: &trio_core::Store,
+    app: impl Fn() -> App,
+) {
+    let router = trio::build(&TestProfile, app(), store.clone(), signing_in(provider))
+        .await
+        .unwrap();
+    let ada = provider.sign_in(&router, &ada()).await.unwrap();
+    let call = |method: Method, path: &str| Call::new(method, path).header("cookie", &ada);
+    let sent = call(Method::POST, "/api/v1/greetings").send(&router).await;
+    assert_eq!(sent.status, StatusCode::CREATED, "{}", sent.body);
+    let listed = call(Method::GET, "/api/v1/greetings").send(&router).await;
+    assert_eq!(listed.body, json!({"greetings": ["hello"]}));
+    assert_eq!(store.resettable(), ["greetings"]);
+
+    store.reset().await.unwrap();
+
+    // The module's records are gone, and Trio's stay: the same session still signs in,
+    // the greeting's audit event remains, and lockdown reads.
+    let listed = call(Method::GET, "/api/v1/greetings").send(&router).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body, json!({"greetings": []}));
+    let events = call(
+        Method::GET,
+        "/api/v1/trio/audit/events?action=greetings.send",
+    )
+    .send(&router)
+    .await;
+    assert_eq!(events.body.as_array().unwrap().len(), 1, "{}", events.body);
+    let lockdown = call(Method::GET, "/api/v1/trio/guard/lockdown")
+        .send(&router)
+        .await;
+    assert_eq!(lockdown.status, StatusCode::OK, "{}", lockdown.body);
+    // The module keeps working.
+    let sent = call(Method::POST, "/api/v1/greetings").send(&router).await;
+    assert_eq!(sent.status, StatusCode::CREATED, "{}", sent.body);
+
+    // A restart on the same store succeeds and keeps the records and the session.
+    let restarted = trio::build(&TestProfile, app(), store.clone(), signing_in(provider))
+        .await
+        .unwrap();
+    let listed = call(Method::GET, "/api/v1/greetings")
+        .send(&restarted)
+        .await;
+    assert_eq!(listed.body, json!({"greetings": ["hello"]}));
+    assert_eq!(store.resettable(), ["greetings"]);
+}
+
+#[tokio::test]
+async fn resetting_empties_the_modules_and_keeps_trios_records() {
+    let provider = FakeProvider::start().await;
+    let embedded = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    // The store handed to trio::build remembers the modules' schemas; one made anew
+    // from the adapter remembers nothing.
+    let store = embedded.store();
+    reset_keeps_trios_records(&provider, &store, application).await;
+    assert!(embedded.store().resettable().is_empty());
+    assert_eq!(
+        embedded.declared(),
+        std::collections::BTreeMap::from([("greetings".to_owned(), vec!["greetings".to_owned()])])
+    );
+}
+
+#[tokio::test]
+async fn on_postgresql_resetting_keeps_trios_records() {
+    let provider = FakeProvider::start().await;
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    reset_keeps_trios_records(&provider, &postgres.store(), || {
+        postgres_application(GREETINGS_SQL)
+    })
+    .await;
+    assert_eq!(
+        schemas(&postgres).await,
+        ["greetings", "trio_audit", "trio_guard", "trio_identity"]
+    );
 }
 
 const OWNERS: Module = Module {
@@ -686,13 +776,14 @@ async fn trio_starts_with_no_modules() {
     assert_eq!(catalog.status, StatusCode::OK, "{}", catalog.body);
     assert_eq!(catalog.body, json!([]));
 
-    // Trio keeps its own records, and nothing else.
-    let tables = tables(&store);
+    // Trio keeps its own records, and nothing else: no module declared a table.
+    let tables = store.table_names();
     assert!(!tables.is_empty());
     assert!(
         tables.iter().all(|table| table.starts_with("trio_")),
         "{tables:?}"
     );
+    assert!(store.declared().is_empty());
 }
 
 #[tokio::test]
@@ -739,7 +830,7 @@ async fn a_missing_required_module_stops_the_start() {
         other => panic!("expected the modules to be refused, got {:?}", other.err()),
     }
     // Nothing was applied, and no component started.
-    assert!(tables(&store).is_empty(), "{:?}", tables(&store));
+    assert!(store.table_names().is_empty(), "{:?}", store.table_names());
 }
 
 #[tokio::test]
@@ -767,7 +858,7 @@ async fn a_cycle_of_requirements_stops_the_start() {
         other => panic!("expected the modules to be refused, got {:?}", other.err()),
     }
     // Nothing was applied, and no component started.
-    assert!(tables(&store).is_empty(), "{:?}", tables(&store));
+    assert!(store.table_names().is_empty(), "{:?}", store.table_names());
 }
 
 #[tokio::test]
@@ -780,14 +871,14 @@ async fn on_postgresql_schemas_follow_the_modules_dependencies() {
     let app = App::new()
         .module(NOTES, routes_of(NOTES))
         .module(OWNERS, routes_of(OWNERS))
-        .storage(
+        .postgres_sql(
             "notes",
             "CREATE TABLE notes (\
                 text text NOT NULL, \
                 owner_id text NOT NULL REFERENCES owners.owners (owner_id)\
             );",
         )
-        .storage("owners", "CREATE TABLE owners (owner_id text PRIMARY KEY);");
+        .postgres_sql("owners", "CREATE TABLE owners (owner_id text PRIMARY KEY);");
     let router = trio::build(&TestProfile, app, postgres.store(), signing_in(&provider))
         .await
         .unwrap();
@@ -1401,25 +1492,13 @@ impl Profile for OwnCore {
     }
 }
 
-/// Every table in `store`, in order.
-fn tables(store: &Embedded) -> Vec<String> {
-    use trio_embedded::redb::TableHandle;
-    let read = store.read().unwrap();
-    let mut tables: Vec<String> = read
-        .redb()
-        .list_tables()
-        .unwrap()
-        .map(|table| table.name().to_owned())
-        .collect();
-    tables.sort();
-    tables
-}
-
-/// The tables of Trio's own components in `store`.
+/// The tables of Trio's own components in `store`. `trio_storage.schemas`, which
+/// records the modules' declared tables, is not one of them.
 fn trio_tables(store: &Embedded) -> Vec<String> {
-    tables(store)
+    store
+        .table_names()
         .into_iter()
-        .filter(|name| name.starts_with("trio_"))
+        .filter(|name| name.starts_with("trio_") && !name.starts_with("trio_storage."))
         .collect()
 }
 
