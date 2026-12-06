@@ -15,8 +15,9 @@
 //! with your values; the template offers each with its values blank, and `None` leaves
 //! it off.
 //!
-//! Four more choices have no default either: whether the service answers readiness, and
-//! how; who reads the build report, which says what the program was built with; the
+//! Five more choices have no default either: whether the service answers readiness, and
+//! how; which development tools developers may run against it, and their gates; who
+//! reads the build report, which says what the program was built with; the
 //! messages, namely the language people are shown errors in, the packs holding the
 //! texts, their limits, and the key each of Trio's refusal reasons is shown under; and
 //! the application's own policy values, which Trio hashes into the policy digest with
@@ -33,7 +34,7 @@ use std::{process::ExitCode, time::Duration};
 
 use trio::{
     AssembleFuture, Assembly, AuditPolicy, BuildReportAccess, BuildStamp, Components,
-    Configuration, ForwardedFor, LimitPolicy, Listen, LockdownPolicy, Messages, Profile,
+    Configuration, DevToolsPolicy, ForwardedFor, LimitPolicy, Listen, LockdownPolicy, Messages, Profile,
     ReadinessPolicy, ServicePolicy, SessionPolicy, SignIn, Storage, SwitchPolicy,
     TrioComponents,
     trio_i18n::{Owner, PackPolicy, PackSet, PackSource},
@@ -277,6 +278,47 @@ const READINESS: Option<ReadinessPolicy> = Some(ReadinessPolicy {
     show_failed_checks: compile_error!("choose whether a not-ready answer names the failed checks"),
 });
 
+// Development tools. Off unless turned on: `None` offers none. Programs a developer runs
+// against the running service, such as checks that call its API: one runs at a time,
+// its latest output lines are kept in memory and read from a position on, and it can be
+// stopped. With reset on, they also drop the modules' storage and prepare it again;
+// Trio's own records are never reset. `assemble` mounts them under one of the
+// modules' prefixes with `trio::development_tools(self, assembly, after_reset)` and
+// `DevTools::routes`; Trio serves nothing for them on its own. Replace
+// `Some(DevToolsPolicy { .. })` with `None` to offer none.
+
+const DEVELOPMENT_TOOLS: Option<DevToolsPolicy> = Some(DevToolsPolicy {
+    // The programs, each a `trio::DevTool { id, command, address_argument,
+    // session_variable }`: an ID of lowercase letters, digits, and hyphens; the program
+    // and its arguments; the argument the service's address follows, or `None`; and the
+    // variable that holds a session delegated from the person who starts the run, or
+    // `None`. At least one.
+    tools: compile_error!("choose the programs developers may run, or None above"),
+    // Who may use them: `trio::DevToolsAccess::Administrators`, with Trio's components,
+    // or `trio::DevToolsAccess::Check(function)`, a function of the request's parts.
+    access: compile_error!("choose who may use the development tools"),
+    // Which client addresses may use them: `trio::Callers::Loopback` admits only
+    // requests from a loopback address, which protects nothing behind a reverse proxy
+    // on the same host, where every request comes from one; `trio::Callers::Anywhere`
+    // admits every address.
+    callers: compile_error!("choose which client addresses may use them"),
+    // Whether a release build refuses them: `trio::InRelease::Refused` makes
+    // `trio::development_tools` fail in a build with a release seal; `trio::InRelease::Allowed`
+    // serves them there too.
+    in_release: compile_error!("choose whether a release build refuses them"),
+    // Whether they may reset the modules' storage: `trio::DevReset::Schemas` serves
+    // `POST /reset`; `trio::DevReset::Off` serves nothing there.
+    reset: compile_error!("choose whether they may reset the modules' storage"),
+    // Which environment variables a run gets: `trio::ToolEnvironment::Inherit` passes
+    // the service's whole environment, its secrets included, to the program;
+    // `trio::ToolEnvironment::Only(&[..])` passes only the variables named.
+    environment: compile_error!("choose which environment variables a run gets"),
+    // How many of a run's latest output lines are kept. At least one.
+    max_output_lines: compile_error!("choose how many output lines a run keeps"),
+    // How long a run that ended waits for the rest of its output. Above zero.
+    output_drain: compile_error!("choose how long a finished run waits for its last output"),
+});
+
 // The build report: what the program was built with, namely the profile, Trio's version
 // and revision, the Cargo features, the storage and sign-in adapters, the options, the
 // seal, the modules, and the digests of the declarations and of the policy. Choose who
@@ -401,6 +443,10 @@ impl Profile for Application {
 
     fn readiness(&self) -> Option<ReadinessPolicy> {
         READINESS
+    }
+
+    fn development_tools(&self) -> Option<DevToolsPolicy> {
+        DEVELOPMENT_TOOLS
     }
 
     fn build_report(&self) -> BuildReportAccess {

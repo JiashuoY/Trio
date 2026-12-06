@@ -8,6 +8,7 @@ members = [
     "crates/trio-embedded",
     "crates/trio-settings",
     "crates/trio-i18n",
+    "crates/trio-devtools",
     "crates/trio",
 ]
 # Profiles are applications built on Trio, each its own workspace.
@@ -50,6 +51,7 @@ trio-postgres = { path = "crates/trio-postgres", version = "0.1.0" }
 trio-embedded = { path = "crates/trio-embedded", version = "0.1.0" }
 trio-settings = { path = "crates/trio-settings", version = "0.1.0" }
 trio-i18n = { path = "crates/trio-i18n", version = "0.1.0" }
+trio-devtools = { path = "crates/trio-devtools", version = "0.1.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

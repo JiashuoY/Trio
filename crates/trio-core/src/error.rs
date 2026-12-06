@@ -447,9 +447,10 @@ mod tests {
                 );
             }
         }
-        // It keeps to the format of a shipped pack, too.
+        // It keeps to the format of a shipped pack, too, under made-up caps with room for
+        // the texts it holds.
         let policy = trio_i18n::PackPolicy {
-            max_pack_bytes: 4096,
+            max_pack_bytes: 6144,
             max_text_chars: 120,
             max_name_chars: 30,
             max_language_chars: 20,

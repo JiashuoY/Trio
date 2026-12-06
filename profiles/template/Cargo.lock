@@ -2524,6 +2524,7 @@ dependencies = [
  "tracing-subscriber",
  "trio-audit",
  "trio-core",
+ "trio-devtools",
  "trio-embedded",
  "trio-guard",
  "trio-i18n",
@@ -2556,6 +2557,18 @@ dependencies = [
  "tower",
  "tracing",
  "trio-i18n",
+]
+
+[[package]]
+name = "trio-devtools"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "trio-core",
 ]
 
 [[package]]

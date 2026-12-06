@@ -155,6 +155,21 @@ reasons! {
     ServiceAccountNameInvalid => (BAD_REQUEST, "service_account_name_invalid", "trio.service_account_name_invalid", []),
     /// No service account has the client ID.
     ServiceAccountNotFound => (NOT_FOUND, "service_account_not_found", "trio.service_account_not_found", ["client_id"]),
+    /// Only the people the application allows may use the development tools.
+    DevToolsRefused => (FORBIDDEN, "forbidden", "trio.dev_tools_refused", []),
+    /// The development tools answer only requests from this computer.
+    DevToolsLoopbackOnly => (FORBIDDEN, "forbidden", "trio.dev_tools_loopback_only", []),
+    /// A development tool runs as a signed-in person, and the request carries no session
+    /// of one.
+    DevToolsNeedSession => (FORBIDDEN, "forbidden", "trio.dev_tools_need_session", []),
+    /// No development tool has the ID.
+    DevToolUnknown => (BAD_REQUEST, "invalid_body", "trio.dev_tool_unknown", ["tool"]),
+    /// A development tool is running already.
+    DevToolRunning => (CONFLICT, "conflict", "trio.dev_tool_running", []),
+    /// No development tool is running.
+    DevToolNotRunning => (CONFLICT, "conflict", "trio.dev_tool_not_running", []),
+    /// The development tool's program could not start; the failure is logged.
+    DevToolNotStarted => (CONFLICT, "conflict", "trio.dev_tool_not_started", []),
 }
 
 impl Reason {
@@ -219,12 +234,19 @@ mod tests {
             Reason::ClientIdReserved => 41,
             Reason::ServiceAccountNameInvalid => 42,
             Reason::ServiceAccountNotFound => 43,
+            Reason::DevToolsRefused => 44,
+            Reason::DevToolsLoopbackOnly => 45,
+            Reason::DevToolsNeedSession => 46,
+            Reason::DevToolUnknown => 47,
+            Reason::DevToolRunning => 48,
+            Reason::DevToolNotRunning => 49,
+            Reason::DevToolNotStarted => 50,
         }
     }
 
     #[test]
     fn all_is_complete() {
-        assert_eq!(Reason::ALL.len(), 44);
+        assert_eq!(Reason::ALL.len(), 51);
         for (index, reason) in Reason::ALL.iter().enumerate() {
             assert_eq!(position(*reason), index, "{reason:?}");
         }
