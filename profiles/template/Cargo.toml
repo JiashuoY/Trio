@@ -1,5 +1,5 @@
-# Trio's template profile. Copy this directory, choose every value in src/main.rs,
-# then build. See "Quick start" in the README.
+# Trio's template profile. Copy this directory, choose every value in
+# src/configuration.rs and src/main.rs, then build. See "Quick start" in the README.
 [package]
 name = "trio-profile-template"
 description = "A blank Trio profile: every policy value is left for the application to choose."
@@ -23,6 +23,12 @@ trio = { path = "../../crates/trio" }
 trio-core = { path = "../../crates/trio-core" }
 trio-embedded = { path = "../../crates/trio-embedded", optional = true }
 trio-postgres = { path = "../../crates/trio-postgres", optional = true }
+trio-settings = { path = "../../crates/trio-settings" }
+
+# The build script checks the declared settings and the seal file, and stamps the
+# program with them.
+[build-dependencies]
+trio-settings = { path = "../../crates/trio-settings", features = ["build"] }
 
 # A profile is its own workspace, so a copy builds wherever it sits in the checkout.
 [workspace]

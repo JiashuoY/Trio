@@ -3,7 +3,9 @@
 //! An application is Trio plus a profile like this one, linked at compile time. Trio
 //! holds no policy values and no defaults: every value below is blank, and each blank
 //! stops the build with a message saying what to choose. Copy this directory, replace
-//! every `compile_error!` with your own value, and build.
+//! every `compile_error!` here and in `src/configuration.rs` with your own value, and
+//! build. `src/configuration.rs` declares the environment prefix and the application's
+//! own settings, which `build.rs` compiles too.
 //!
 //! Trio's core cannot be off: sign-in, which you choose explicitly, sessions that end,
 //! the largest request body, and, with PostgreSQL, how long a request waits for a
@@ -18,12 +20,14 @@
 //! leaving room for the events Trio records itself; a value that does not stops the
 //! start with a message naming it.
 
+mod configuration;
+
 use std::{process::ExitCode, time::Duration};
 
 use trio::{
-    AssembleFuture, Assembly, AuditPolicy, Components, ForwardedFor, LimitPolicy, Listen,
-    LockdownPolicy, Profile, ServicePolicy, SessionPolicy, SignIn, Storage, SwitchPolicy,
-    TrioComponents,
+    AssembleFuture, Assembly, AuditPolicy, BuildStamp, Components, Configuration, ForwardedFor,
+    LimitPolicy, Listen, LockdownPolicy, Profile, ServicePolicy, SessionPolicy, SignIn, Storage,
+    SwitchPolicy, TrioComponents,
 };
 use trio_core::App;
 
@@ -32,10 +36,10 @@ use trio_core::App;
 /// The application's name, shown in the banner, the help, and the log.
 const NAME: &str = compile_error!("choose the application's name");
 
-/// The prefix of the application's environment variables: an uppercase ASCII letter,
-/// then uppercase ASCII letters, digits, and underscores. With the prefix `ACME`, the
-/// address to listen on is read from `ACME_BIND_ADDR`.
-const ENV_PREFIX: &str = compile_error!("choose the prefix of the environment variables");
+/// What the build script stamped into the program: the declarations of
+/// `src/configuration.rs`, the seal when the configuration is sealed, Trio's revision,
+/// and the Cargo features.
+static STAMP: trio_settings::BuildStamp = trio_settings::build_stamp!();
 
 // Storage. Where the records are kept: choose one adapter, and turn on the matching
 // feature of `trio` in Cargo.toml.
@@ -244,8 +248,12 @@ impl Profile for Application {
         NAME
     }
 
-    fn env_prefix(&self) -> &str {
-        ENV_PREFIX
+    fn configuration(&self) -> &Configuration {
+        &configuration::CONFIGURATION
+    }
+
+    fn build_stamp(&self) -> Option<&'static BuildStamp> {
+        Some(&STAMP)
     }
 
     fn assemble<'a>(&'a self, assembly: &'a Assembly) -> AssembleFuture<'a> {
@@ -253,10 +261,11 @@ impl Profile for Application {
         // it requires in `Module::requires`, their storage with `App::postgres_sql` or
         // `App::embedded_tables`, and a fallback for the paths no module claims with
         // `App::fallback_service`. This runs once the service listens: `assembly` holds
-        // the storage, the sign-in configuration, and the address listened on. Storage
-        // is prepared after this returns, each module's after the modules it requires;
-        // read records before the first request in a component's `start`. An `Err`
-        // stops the start with its message.
+        // the storage, the sign-in configuration, the address listened on, and the
+        // values of the settings `src/configuration.rs` declares. Storage is prepared
+        // after this returns, each module's after the modules it requires; read records
+        // before the first request in a component's `start`. An `Err` stops the start
+        // with its message.
         let _ = assembly;
         Box::pin(async { Ok(App::new()) })
     }

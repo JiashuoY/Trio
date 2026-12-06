@@ -1,0 +1,23 @@
+[package]
+name = "trio-settings"
+description = "Declared settings and sealed configuration for Trio applications: the variables a profile reads, how they resolve, and the build step that seals and stamps them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[features]
+# The build step a profile's build script calls: it reads the seal file and Cargo.lock.
+build = ["dep:toml"]
+# Build stamps for tests, made without the build step.
+testing = []
+
+# Light enough for a build script: std and sha2, with toml only for the build step.
+[dependencies]
+sha2.workspace = true
+toml = { workspace = true, optional = true }
+
+[lints]
+workspace = true

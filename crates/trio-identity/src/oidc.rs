@@ -24,20 +24,20 @@ use crate::OidcPolicy;
 /// The variable naming the provider's issuer, such as
 /// `https://sso.example.com/realms/acme`, after the profile's prefix and `_`. Required:
 /// Trio does not start without it.
-pub const ISSUER_VARIABLE: &str = "OIDC_ISSUER";
+pub const ISSUER_VARIABLE: &str = trio_settings::variables::OIDC_ISSUER.name;
 /// The variable naming the application's client ID at the provider, after the
 /// profile's prefix and `_`. Required.
-pub const CLIENT_ID_VARIABLE: &str = "OIDC_CLIENT_ID";
+pub const CLIENT_ID_VARIABLE: &str = trio_settings::variables::OIDC_CLIENT_ID.name;
 /// The variable holding the application's client secret at the provider, after the
 /// profile's prefix and `_`. Required.
-pub const CLIENT_SECRET_VARIABLE: &str = "OIDC_CLIENT_SECRET";
+pub const CLIENT_SECRET_VARIABLE: &str = trio_settings::variables::OIDC_CLIENT_SECRET.name;
 /// The variable naming the address people open the application at, such as
 /// `https://app.example.com`, after the profile's prefix and `_`. Sign-in returns
 /// there. Required.
-pub const PUBLIC_URL_VARIABLE: &str = "PUBLIC_URL";
+pub const PUBLIC_URL_VARIABLE: &str = trio_settings::variables::PUBLIC_URL.name;
 /// The variable naming the provider group whose members are administrators, after the
 /// profile's prefix and `_`. Required.
-pub const ADMIN_GROUP_VARIABLE: &str = "ADMIN_GROUP";
+pub const ADMIN_GROUP_VARIABLE: &str = trio_settings::variables::ADMIN_GROUP.name;
 
 /// The full name of a variable: the profile's prefix, `_`, and the variable.
 pub fn variable_name(prefix: &str, variable: &str) -> String {
@@ -85,17 +85,6 @@ fn invalid(message: String) -> io::Error {
 }
 
 impl OidcConfig {
-    /// Reads the configuration from the environment variables that start with
-    /// `prefix` and `_`. Without an issuer Trio refuses to start: it serves nobody who
-    /// has not signed in, in development too.
-    pub fn from_env(prefix: &str) -> io::Result<OidcConfig> {
-        Self::from_variables(prefix, |name| match std::env::var(name) {
-            Ok(value) => Ok(Some(value)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(error) => Err(invalid(format!("{name} is not valid: {error}"))),
-        })
-    }
-
     /// Reads the configuration through `read`, which returns a variable's value, by
     /// its full name, or `None` when it is not set.
     pub fn from_variables(

@@ -6,6 +6,7 @@ members = [
     "crates/trio-guard",
     "crates/trio-postgres",
     "crates/trio-embedded",
+    "crates/trio-settings",
     "crates/trio",
 ]
 # Profiles are applications built on Trio, each its own workspace.
@@ -35,6 +36,7 @@ serde_json = "1"
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["json", "macros", "postgres", "runtime-tokio"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["trace"] }
 tracing = "0.1"
@@ -45,6 +47,7 @@ trio-identity = { path = "crates/trio-identity", version = "0.1.0" }
 trio-guard = { path = "crates/trio-guard", version = "0.1.0" }
 trio-postgres = { path = "crates/trio-postgres", version = "0.1.0" }
 trio-embedded = { path = "crates/trio-embedded", version = "0.1.0" }
+trio-settings = { path = "crates/trio-settings", version = "0.1.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

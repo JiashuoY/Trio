@@ -16,20 +16,22 @@ Pre-alpha. The interfaces change in any commit until 1.0.
 
 ## Quick start
 
-An application is Trio plus a profile. Start from the template profile in [`profiles/template`](profiles/template), where every value is blank:
+An application is Trio plus a profile. A profile is three files: `src/main.rs` with its policies and modules, `src/configuration.rs` with the prefix of its environment variables and the settings it reads, and `build.rs`, which compiles `src/configuration.rs` too and stamps the program with it. Start from the template profile in [`profiles/template`](profiles/template), where every value is blank:
 
 ```sh
 cp -R profiles/template profiles/acme
 ```
 
 1. In `profiles/acme/Cargo.toml`, rename the package, such as `name = "acme"`, and turn on the storage adapter the profile chooses as its default feature, such as `default = ["embedded"]`: `embedded` keeps every record in one file, with no database server; `postgres` keeps them in PostgreSQL.
-2. In `profiles/acme/src/main.rs`, replace every `compile_error!(…)` with your own value, `STORAGE` with the adapter you turned on and `SIGN_IN` with how people sign in. Each one says what to choose, and the comments above it say what the value means, its unit, and, for a hardening option, what leaving it off means.
-3. Add your modules in `assemble()`.
+2. In `profiles/acme/src/configuration.rs` and `profiles/acme/src/main.rs`, replace every `compile_error!(…)` with your own value: in `src/configuration.rs` the prefix of the environment variables, the application's own settings, and whether unknown variables are refused and the configuration sealed; in `src/main.rs` `STORAGE` with the adapter you turned on and `SIGN_IN` with how people sign in. Each one says what to choose, and the comments above it say what the value means, its unit, and, for a hardening option, what leaving it off means.
+3. Add your modules in `assemble()`, which reads the application's own settings from `Assembly::settings`.
 4. Build. Until every value is chosen, the build fails and lists each blank left, such as `error: choose how long a session lasts`.
 
 ```sh
 cargo build --locked --manifest-path profiles/acme/Cargo.toml
 ```
+
+With sealed configuration on, every build embeds a seal file and needs `ACME_SEAL_FILE`, the absolute path of that file, such as `ACME_SEAL_FILE="$PWD/profiles/acme/seals/development.toml"`; [Sealed configuration](#sealed-configuration) describes the file.
 
 A profile is its own Cargo workspace, so a copy builds wherever it sits in the checkout. The template's `Cargo.lock` pins the dependency versions Trio is tested with. When the application starts, Trio checks that the values hold together, such as an idle timeout no longer than the session lifetime, or audit caps with room for the events Trio records itself, and refuses to start with a message naming the value when they do not.
 
@@ -44,7 +46,7 @@ docker run -d --name trio-keycloak -p 127.0.0.1:8180:8080 \
   quay.io/keycloak/keycloak:26.0 start-dev --import-realm
 ```
 
-Then serve your application, with the environment prefix your profile chose (`ACME` here):
+Then serve your application, with the environment prefix your profile chose (`ACME` here), and leave out any variable the seal holds:
 
 ```sh
 export ACME_OIDC_ISSUER=http://127.0.0.1:8180/realms/trio
@@ -120,6 +122,8 @@ Trio refuses modules that do not fit together: duplicate or malformed IDs, IDs l
 - **Request limits.** A token bucket per client: the signed-in person, or the client address for anonymous requests (an IPv6 address counts as its network of the profile's prefix length). Forged credentials, and passwords refused at sign-in, are throttled per client address before they reach the storage, while credentials that authenticated recently still pass; a password is throttled whoever sends it. Floods get 429 with `Retry-After`; requests past the timeout get 408. Administrators change the limits live, within the profile's bounds. `/health/live` is never limited and never reads a credential. Off, there are no rate limits, no request timeout, no refusal wait, and no limit endpoints.
 - **Module switches.** An administrator switches a module off by its ID, with a reason: its API answers members 403 with that reason. Administrators always pass, and Trio's own routes (sign-in, session, health, catalog, switches) are never switched off. Off, no module can be switched off and there are no switch endpoints.
 - **Lockdown.** An administrator switches every module off at once, with a reason, as a switch would. Off, there is no lockdown and no lockdown endpoint.
+- **Unknown-variable refusal.** The program refuses to start while a variable under the profile's prefix is set that nothing reads, naming it, so a misspelt name cannot leave a setting unset without notice; variables under the ignored prefixes the profile names are left alone. Off, such a variable is ignored.
+- **Sealed configuration.** Every build embeds a seal file, checked against the profile's declarations, with its digest, which `--version` shows. The environment cannot change a sealed variable, no secret is ever sealed, and a release seal must hold every setting a release must seal and pass the profile's own release check. Off, every value comes from the environment. [Sealed configuration](#sealed-configuration) describes the file.
 
 Limits, switches, and lockdown are stored in Trio's guard tables and reread by every process at each one's refresh interval; with all three off, Trio adds no guard at all. A stored row that falls outside the profile's bounds, or is otherwise unusable, is ignored with a warning, and the last valid settings stay in force. A stored switch or lockdown reason longer than the profile allows stays in force, cut to the longest allowed.
 
@@ -134,8 +138,9 @@ A profile implements [`trio::Profile`](crates/trio/src/lib.rs). Every method is 
 | Method | Gives |
 |---|---|
 | `name` | The application's name, shown in the banner, the help, and the log |
-| `env_prefix` | The prefix of its environment variables: an uppercase ASCII letter, then uppercase ASCII letters, digits, and underscores |
-| `assemble` | Its application: modules and their storage, and a fallback or its own components if it brings any. Runs on the started service, with the store, the sign-in configuration, and the bound address in a `trio::Assembly`, before any storage is prepared |
+| `configuration` | Its declarations, a `trio::Configuration`: the prefix of its environment variables, the settings it reads beside Trio's own, and the two configuration options. The program and the build script compile the same value from `src/configuration.rs` |
+| `build_stamp` | What the build script stamped the program with: `Some(&STAMP)`, with `static STAMP: trio_settings::BuildStamp = trio_settings::build_stamp!();`, once `build.rs` calls `trio_settings::build::stamp`; or `None` without a stamp, which leaves `--version` without Trio's revision and cannot seal the configuration |
+| `assemble` | Its application: modules and their storage, and a fallback or its own components if it brings any. Runs on the started service, with the store, the sign-in configuration, the bound address, and the application's own settings in a `trio::Assembly`, before any storage is prepared |
 | `storage` | Where the records are kept: `Storage::Embedded` with an `EmbeddedPolicy`, with the `embedded` feature, or `Storage::Postgres` with a `PoolPolicy`, with the `postgres` feature |
 | `components` | Where the components around the modules come from: `Components::Trio` with `TrioComponents`, or `Components::Application { sign_in }` |
 | `service_policy` | A `ServicePolicy` |
@@ -248,9 +253,44 @@ The lengths in whole seconds, and the precision of a service account's last use,
 | `connection_max_lifetime` | How long a connection is used before it is replaced: `Some` above zero, or `None` to keep it while it works |
 | `refused_roles` | `RefusedRoles { superuser, bypass_row_level_security }`: whether the pool refuses to connect as a superuser, and as a role with BYPASSRLS, checked when the pool is connected. Row-level security, if the modules' SQL uses it, holds for neither, and a superuser can switch triggers off. `true` refuses; `false` leaves that protection off |
 
+### `Configuration`: always required, every value required
+
+The template keeps it in `src/configuration.rs`, which names only `trio_settings` and `std`, so the program and `build.rs` compile the same value. The program refuses to start with a build stamp made from other declarations.
+
+| Field | Meaning |
+|---|---|
+| `env_prefix` | The prefix of the environment variables: an uppercase ASCII letter, then uppercase ASCII letters, digits, and underscores |
+| `settings` | The application's own settings, each a `Setting`, in the order the help lists them; `&[]` for none. Trio declares its own variables itself: a setting may not repeat one, be named `SEAL_FILE`, or start with an ignored prefix |
+| `unknown_variables` | `Some(UnknownVariablePolicy)` refuses to start while a variable under the prefix is set that nothing reads; `None` leaves the refusal off, and such a variable is ignored |
+| `sealing` | `Some(SealPolicy)` seals configuration into the program at build time; `None` leaves sealing off, every value comes from the environment, and a build with `PREFIX_SEAL_FILE` set is refused |
+
+### `Setting`: each of the application's own settings, every value required
+
+| Field | Meaning |
+|---|---|
+| `name` | The variable's name after the prefix and `_`, such as `GREETING` for `ACME_GREETING`: an uppercase ASCII letter, then uppercase ASCII letters, digits, and underscores |
+| `description` | A phrase for the help, such as `Greeting shown on the first page`. Not empty |
+| `kind` | The values it takes: `Kind::Text`, any value that is not empty and holds no control character; `Kind::OneOf(&[…])`, one of the listed values exactly, each without spaces, commas, or control characters; `Kind::WholeNumber { min, max }`, decimal digits from `min` to `max`; or `Kind::SocketAddress`, such as `127.0.0.1:8000` |
+| `presence` | `Presence::Required` refuses to start without a value; `Presence::Optional` leaves the setting without one |
+| `sealing` | `Sealing::Secret` is never sealed, since anyone with the program could read it, and comes from the environment; with `Sealing::Allowed` a seal may hold it; with `Sealing::Release` a release seal must hold it, which needs sealing on |
+
+`Assembly::settings` hands the resolved values to `assemble`: `settings.value(&GREETING)` is the value of the setting `GREETING` declares, or `None` when it has none. The `Debug` output of `SettingValues` hides every secret's value.
+
+### `UnknownVariablePolicy`: with unknown-variable refusal on, every value required
+
+| Field | Meaning |
+|---|---|
+| `ignored_prefixes` | The prefixes, after the prefix and `_`, of the variables the refusal leaves alone, each an uppercase ASCII letter, then uppercase ASCII letters, digits, and underscores, ending with `_`, each listed once: with `SCRATCH_`, `ACME_SCRATCH_ANYTHING` is ignored. `&[]` for none |
+
+### `SealPolicy`: with sealed configuration on, every value required
+
+| Field | Meaning |
+|---|---|
+| `release_check` | The profile's own check of a release seal, a `fn(&Seal) -> Result<(), String>`, run at build time and at start once the seal holds every `Sealing::Release` setting and every other check passed. It reads a value with `seal.value("ACME_GREETING")`; `Err` with a message refuses the seal, naming the message. `\|_\| Ok(())` accepts every release seal |
+
 ## Configuration
 
-Where and how the application runs is read from environment variables named after the profile's prefix: with the prefix `ACME`, `PREFIX_BIND_ADDR` below is `ACME_BIND_ADDR`. The help lists only the variables the profile's choices read.
+Where and how the application runs is read from environment variables named after the profile's prefix: with the prefix `ACME`, `PREFIX_BIND_ADDR` below is `ACME_BIND_ADDR`. Trio declares its own variables below; the profile's `Configuration` declares only the application's own settings. The help lists only the variables the profile's choices read, then the application's settings, and marks each variable the seal holds as sealed into the build.
 
 | Variable | Meaning | Without it |
 |---|---|---|
@@ -265,6 +305,12 @@ Where and how the application runs is read from environment variables named afte
 | `PREFIX_BIND_ADDR` | The socket address to listen on; a loopback one with `Listen::Loopback` | refuses to start |
 | `PREFIX_TRUSTED_PROXIES` | With `ForwardedFor::TrustedProxies`: reverse proxies whose `X-Forwarded-For` header is believed, comma-separated addresses or CIDR networks. With `ForwardedFor::Refused`, setting it stops the start | no proxy is believed |
 | `PREFIX_LOG` | A tracing filter for the log on stderr, such as `info`. Colours are written only to a terminal | refuses to start |
+| `PREFIX_SEAL_FILE` | Build time only: absolute path of the seal file the build embeds; required when the profile seals its configuration, refused otherwise; ignored at run time | |
+
+Each variable, Trio's and the application's alike, resolves as sealed, then from the environment, then nothing: Trio adds no default, so a required variable with no value refuses the start, naming it. Values from the environment are trimmed; sealed values are taken exactly as the seal file writes them. Before reading any value, the program refuses to start, naming the variable, while one is set that:
+
+- the seal holds, since the environment cannot change a sealed variable; or
+- nothing reads, with unknown-variable refusal on: a variable under the prefix that is neither a Trio variable the profile's choices read, `PREFIX_TRUSTED_PROXIES`, `PREFIX_SEAL_FILE`, nor one of the application's settings, unless it starts with an ignored prefix. Variables outside the prefix are never looked at.
 
 The client address used for limits and the audit trail is the TCP peer. Behind a reverse proxy, list the proxy in `PREFIX_TRUSTED_PROXIES`: for a request from a trusted proxy, the client address is the rightmost `X-Forwarded-For` entry that is not a trusted proxy. Without it every client shares the proxy's address.
 
@@ -277,6 +323,40 @@ Any OpenID Connect provider works. Register the application as a confidential cl
 - puts a `groups` claim with the person's groups in the ID token.
 
 For each program that calls the application, register a client with client credentials whose access tokens name the application's client ID in their audience, then register its client ID through `PUT /api/v1/trio/identity/service-accounts/{client_id}`.
+
+### Sealed configuration
+
+With `sealing` on, every build embeds a seal file: values the program takes as they are written, which the environment cannot change. `build.rs` reads the file `PREFIX_SEAL_FILE` names, checks it against the declarations, and stamps the program with it and its digest. The file holds its mode in a `[seal]` table and the sealed values as strings in a `[settings]` table, by full variable name, Trio's own included. A development seal, with a made-up application whose release check requires `ACME_GREETING` to be `Welcome`:
+
+```toml
+[seal]
+mode = "development"
+
+[settings]
+ACME_LOG = "debug"
+```
+
+and its release seal, which must hold every setting declared `Sealing::Release`, here `ACME_GREETING`:
+
+```toml
+[seal]
+mode = "release"
+
+[settings]
+ACME_GREETING = "Welcome"
+ACME_LOG = "warn"
+```
+
+The digest is `sha256:` and the lowercase hex SHA-256 of the seal's canonical text: `trio seal 1`, `mode release` or `mode development`, then one `NAME=value` line for each value, sorted by name, each line ending with a newline. `--version` prints it, as `Acme on Trio 0.1.0 at 0123456789ab, sealed for release as sha256:…`, with Trio's revision when `Cargo.lock` pins Trio from git.
+
+The build refuses, without repeating the file's content, a seal file that is not this format, a variable the application does not read, a secret, a value that does not fit its kind or has spaces around it, and, for a release, a missing `Sealing::Release` setting or a refusal of the profile's release check. A secret is never sealed, since anyone with the program could read it: `PREFIX_DATABASE_URL`, `PREFIX_OIDC_CLIENT_SECRET`, and every setting declared `Sealing::Secret` come from the environment. Whether a build is a release is the seal's mode, not `cargo build --release`. The build cannot know which of Trio's variables the profile's choices read, so the program checks the seal again when it starts; an application's tests check their release seal file the same way with `trio::check_seal`, on the `Seal` that `trio_settings::build::parse_seal` (feature `build`) reads.
+
+Cargo reruns the build step when the seal file, `PREFIX_SEAL_FILE`, `src/configuration.rs`, `Cargo.lock`, or the profile crate's features change. It notices a changed file by its modification time: a seal file restored with an older time, as `cp -p`, `rsync -t`, or a cache restore do, does not rerun it, and the program keeps the seal it was built with. Build a release in a fresh target directory, or after `cargo clean -p <profile package>`. For development, `.cargo/config.toml` in the profile's repository can set the variable for every build, where `relative = true` makes the path absolute:
+
+```toml
+[env]
+ACME_SEAL_FILE = { value = "seals/development.toml", relative = true }
+```
 
 ## Endpoints
 
@@ -324,7 +404,9 @@ tools/check_template.sh
 
 Most tests keep their records in an in-memory database of the embedded adapter. The PostgreSQL adapter's own tests, and the one end-to-end test on it, read `TRIO_TEST_DATABASE_URL`, such as `postgres://trio:trio@127.0.0.1:5432/postgres`, and fail without it; each creates a fresh database and drops it afterwards. Tests sign people in against an in-process OpenID Connect provider, so no Keycloak is needed. The `testing` feature of `trio-postgres` also offers schema checks an application's tests can run on any pool: the schemas and tables a database holds, the tables a scope column does not keep apart under row-level security, the tables a trigger is missing from, and the schemas a schema refers to. The tests use made-up policy values, defined only in test code, behind `cfg(test)` or the engines' `testing` feature; they are not a recommendation, and no profile assembled from them ships.
 
-`tools/check_template.sh` checks that the template profile's lockfile matches the workspace's, that the template stops the build at every blank, and that two copies with every blank filled build and hold together: one on PostgreSQL with OpenID Connect and every hardening option on, and one on the embedded adapter with local accounts and every hardening option off. After changing `Cargo.lock`, refresh the template's with `tools/check_template.sh --update-lock`.
+`tools/check_template.sh` checks that the template profile's lockfile matches the workspace's, that the template stops the build at every blank, first in `src/configuration.rs`, which `build.rs` compiles before the program, then in `src/main.rs`, and that two copies with every blank filled build and hold together: one on PostgreSQL with OpenID Connect and every hardening option on, its configuration sealed for a release, and one on the embedded adapter with local accounts and every hardening option off, which refuses a seal file. On the sealed copy it checks that the build refuses to go without a seal file, with a relative path to one, or with one it cannot read, and refuses a sealed secret without repeating its value, a release seal without a setting a release must seal, and a release seal the profile's check refuses; that `--version` and the help show the seal; that the program refuses to start while a sealed variable or an unknown one is set; and that rebuilding notices a rewritten seal file and another seal file. After changing `Cargo.lock`, refresh the template's with `tools/check_template.sh --update-lock`.
+
+Tests never configure the application through the process environment: they build a `trio::Variables` with `Variables::from_iter`. Only `trio::main` reads the process environment, and a test checks that no other source does, beside the build step and the PostgreSQL tests' `TRIO_TEST_DATABASE_URL`.
 
 ## Contributing
 
