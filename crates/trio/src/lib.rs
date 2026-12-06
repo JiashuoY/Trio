@@ -824,8 +824,8 @@ pub fn development_tools<P: Profile + ?Sized>(
         .transpose()
 }
 
-/// [`development_tools`] with `policy` in place of the profile's, such as a test's own tools;
-/// the release still comes from the profile's seal.
+/// [`development_tools`] with `policy` in place of the profile's, such as a test's own
+/// tools; the release still comes from the profile's seal.
 pub fn development_tools_with<P: Profile + ?Sized>(
     profile: &P,
     policy: DevToolsPolicy,

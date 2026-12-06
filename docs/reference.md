@@ -577,7 +577,7 @@ Every request first passes the gates the policy chooses: the client address (`Ca
 | Route | Answers |
 |---|---|
 | `GET /?from=<position>` | The tools' IDs in the policy's order, and the current or last run, `{"tools", "run"}`, with `run` left out before the first run and after a reset |
-| `POST /runs` with `{"tool": "<id>"}` | Starts the tool: `202` and the run. `400 trio.dev_tool_unknown` for a tool the policy does not list, with the parameter `tool`; `409 trio.dev_tool_running` while another runs; `409 trio.dev_tool_not_started` when the program cannot start, which is logged; `403 trio.dev_tools_need_session` when the tool needs a person's session and the request carries none |
+| `POST /runs` with `{"tool": "<id>"}` | Starts the tool: `202` and the run. `400 trio.dev_tool_unknown` for a tool the policy does not list, with the parameter `tool`; `409 trio.dev_tool_running` while another runs, including the later of two starts at once, whose program never starts; `409 trio.dev_tool_not_started` when the program cannot start, which is logged; `403 trio.dev_tools_need_session` when the tool needs a person's session and the request carries none |
 | `POST /runs/stop` | Kills the running program: `202` and the run, or `409 trio.dev_tool_not_running` |
 | `POST /reset` | With `DevReset::Schemas` only: `Store::reset`, then the application's after-reset hook, then the last run is forgotten, and `204`. `409 trio.dev_tool_running` while a tool runs; `500 trio.storage_unavailable` when the reset fails and `500 trio.internal` when the hook fails, each logged. Each reset is logged at warn with the acting person's ID |
 

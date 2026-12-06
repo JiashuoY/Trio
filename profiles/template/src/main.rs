@@ -34,8 +34,8 @@ use std::{process::ExitCode, time::Duration};
 
 use trio::{
     AssembleFuture, Assembly, AuditPolicy, BuildReportAccess, BuildStamp, Components,
-    Configuration, DevToolsPolicy, ForwardedFor, LimitPolicy, Listen, LockdownPolicy, Messages, Profile,
-    ReadinessPolicy, ServicePolicy, SessionPolicy, SignIn, Storage, SwitchPolicy,
+    Configuration, DevToolsPolicy, ForwardedFor, LimitPolicy, Listen, LockdownPolicy, Messages,
+    Profile, ReadinessPolicy, ServicePolicy, SessionPolicy, SignIn, Storage, SwitchPolicy,
     TrioComponents,
     trio_i18n::{Owner, PackPolicy, PackSet, PackSource},
 };
@@ -303,8 +303,8 @@ const DEVELOPMENT_TOOLS: Option<DevToolsPolicy> = Some(DevToolsPolicy {
     // admits every address.
     callers: compile_error!("choose which client addresses may use them"),
     // Whether a release build refuses them: `trio::InRelease::Refused` makes
-    // `trio::development_tools` fail in a build with a release seal; `trio::InRelease::Allowed`
-    // serves them there too.
+    // `trio::development_tools` fail in a build with a release seal;
+    // `trio::InRelease::Allowed` serves them there too.
     in_release: compile_error!("choose whether a release build refuses them"),
     // Whether they may reset the modules' storage: `trio::DevReset::Schemas` serves
     // `POST /reset`; `trio::DevReset::Off` serves nothing there.

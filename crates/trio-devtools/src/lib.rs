@@ -17,8 +17,8 @@
 //!
 //! The routes are relative: the application mounts [`DevTools::routes`] under the
 //! prefix of one of its modules, and Trio reserves no path for them. Applications built
-//! on the `trio` crate make the engine with `trio::development_tools`, which knows whether the
-//! build is a release.
+//! on the `trio` crate make the engine with `trio::development_tools`, which knows
+//! whether the build is a release.
 
 mod policy;
 
@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, BufReader},
     process::{Child, Command},
-    sync::{RwLock, oneshot},
+    sync::{Mutex as AsyncMutex, oneshot},
     task::JoinHandle,
 };
 use trio_core::{Actor, ApiError, Delegator, Payload, Reason, Store, client_address};
@@ -185,9 +185,10 @@ struct Engine {
     run: Mutex<Option<Run>>,
     /// The number the next run gets.
     next_number: Mutex<u64>,
-    /// Held to write by a reset, and to read by a run from before its program starts
-    /// until it holds the slot, so no run starts while the storage is reset.
-    resetting: RwLock<()>,
+    /// Held by a reset, and by a start from before it checks that no run is going on
+    /// until its run holds the slot, so two starts never both spawn a program and no
+    /// run starts while the storage is reset.
+    changing: AsyncMutex<()>,
 }
 
 impl Engine {
@@ -238,8 +239,8 @@ impl DevTools {
     /// policy that does not hold together, a release build when the policy refuses the
     /// tools in one, and an after-reset hook while reset is off.
     ///
-    /// Applications built on the `trio` crate make it with `trio::development_tools`, which
-    /// tells from the program's seal whether the build is a release.
+    /// Applications built on the `trio` crate make it with `trio::development_tools`,
+    /// which tells from the program's seal whether the build is a release.
     pub fn new(policy: DevToolsPolicy, wiring: Wiring) -> Result<DevTools, String> {
         policy.validate()?;
         if wiring.release && policy.in_release == InRelease::Refused {
@@ -254,7 +255,7 @@ impl DevTools {
                 wiring,
                 run: Mutex::new(None),
                 next_number: Mutex::new(0),
-                resetting: RwLock::new(()),
+                changing: AsyncMutex::new(()),
             }),
         })
     }
@@ -279,6 +280,10 @@ impl DevTools {
 
     /// `router` behind the same gates as the tools' routes, for an application's own
     /// routes that belong with them, such as a page that shows the tools.
+    ///
+    /// # Panics
+    ///
+    /// When `router` has no routes, as [`Router::route_layer`] does.
     pub fn guard(&self, router: Router) -> Router {
         router.route_layer(middleware::from_fn_with_state(
             Arc::clone(&self.engine),
@@ -392,7 +397,7 @@ async fn start(
     else {
         return Err(ApiError::refused(Reason::DevToolUnknown).with("tool", input.tool));
     };
-    let not_resetting = engine.resetting.read().await;
+    let changing = engine.changing.lock().await;
     if engine.running() {
         return Err(ApiError::refused(Reason::DevToolRunning));
     }
@@ -411,44 +416,26 @@ async fn start(
         }
     };
     let (stop_sender, stop_receiver) = oneshot::channel();
-    let claimed = {
-        let mut runs = engine.runs();
-        if runs
-            .as_ref()
-            .is_some_and(|run| run.status == RunStatus::Running)
-        {
-            None
-        } else {
-            let number = {
-                let mut next = engine
-                    .next_number
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                *next += 1;
-                *next
-            };
-            let run = Run {
-                number,
-                tool: tool.id,
-                status: RunStatus::Running,
-                exit_code: None,
-                lines: VecDeque::new(),
-                first: 0,
-                stop: Some(stop_sender),
-            };
-            let view = run.view(None);
-            *runs = Some(run);
-            Some((number, view))
-        }
+    let number = {
+        let mut next = engine
+            .next_number
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *next += 1;
+        *next
     };
-    drop(not_resetting);
-    let Some((number, view)) = claimed else {
-        let _ = child.start_kill();
-        if let Some(session) = session {
-            session.end().await;
-        }
-        return Err(ApiError::refused(Reason::DevToolRunning));
+    let run = Run {
+        number,
+        tool: tool.id,
+        status: RunStatus::Running,
+        exit_code: None,
+        lines: VecDeque::new(),
+        first: 0,
+        stop: Some(stop_sender),
     };
+    let view = run.view(None);
+    *engine.runs() = Some(run);
+    drop(changing);
     tracing::info!(tool = tool.id, "a development tool started");
     let readers = [
         child
@@ -567,7 +554,7 @@ async fn stop(State(engine): State<Arc<Engine>>) -> Result<(StatusCode, Json<Run
 /// Resets the modules' storage and runs the application's hook: 204, or 409 while a
 /// tool runs. The last run is forgotten.
 async fn reset(State(engine): State<Arc<Engine>>, parts: Parts) -> Result<StatusCode, ApiError> {
-    let _resetting = engine.resetting.write().await;
+    let _changing = engine.changing.lock().await;
     if engine.running() {
         return Err(ApiError::refused(Reason::DevToolRunning));
     }

@@ -16,7 +16,8 @@ use axum::{
 };
 use serde_json::{Value, json};
 use trio_core::{
-    ApiError, App, DelegationFuture, Delegator, Module, Reason, SessionDelegation, Status, Store,
+    Adapter, ApiError, App, DelegationFuture, Delegator, Module, Reason, Schema, SessionDelegation,
+    Status, StorageError, StorageFuture, Store, Transaction,
     testing::{Call, Reply, TestAdapter, TestAuthentication},
 };
 use trio_devtools::{
@@ -49,6 +50,8 @@ struct FakeDelegation {
     refuse: bool,
     /// Whether `open` fails.
     fail: bool,
+    /// Whether `open` takes a while, so that two requests overlap.
+    slow: bool,
     opened: Mutex<Vec<String>>,
     ended: Mutex<Vec<String>>,
 }
@@ -75,6 +78,9 @@ impl SessionDelegation for FakeDelegation {
         _request: &'a Parts,
     ) -> DelegationFuture<'a, Result<Option<String>, ApiError>> {
         Box::pin(async move {
+            if self.slow {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             if self.fail {
                 return Err(ApiError::refused(Reason::StorageUnavailable));
             }
@@ -299,6 +305,63 @@ async fn one_tool_runs_at_a_time_and_may_be_stopped() {
     let again = service.run("count").await;
     assert_eq!(again.status, StatusCode::ACCEPTED, "{}", again.body);
     assert_eq!(service.ended().await["status"], "passed");
+}
+
+#[tokio::test]
+async fn of_two_starts_at_once_only_one_program_runs() {
+    let marks = std::env::temp_dir().join(format!(
+        "trio-devtools-starts-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    // The tool needs a session, and opening one takes a while, so both starts are
+    // under way at once.
+    let [tool] = checking(
+        "echo started >> 'NAME'; exec sleep 60",
+        marks.to_str().unwrap(),
+    ) else {
+        unreachable!()
+    };
+    let tools: &'static [DevTool] = Box::leak(Box::new([DevTool {
+        session_variable: Some("TOOL_SESSION"),
+        ..*tool
+    }]));
+    let delegation = Arc::new(FakeDelegation {
+        slow: true,
+        ..FakeDelegation::default()
+    });
+    let service = service(with_tools(tools), None, Some(Arc::clone(&delegation))).await;
+
+    let (first, second) = tokio::join!(service.run("check"), service.run("check"));
+    let mut statuses = [first.status, second.status];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::ACCEPTED, StatusCode::CONFLICT]);
+    let refused = if first.status == StatusCode::CONFLICT {
+        first
+    } else {
+        second
+    };
+    assert_eq!(refused.body["error"]["key"], "trio.dev_tool_running");
+
+    for _ in 0..400 {
+        if std::fs::read_to_string(&marks).is_ok_and(|marks| !marks.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    service.post("/runs/stop", None).await;
+    assert_eq!(service.ended().await["status"], "stopped");
+    let started = std::fs::read_to_string(&marks).unwrap();
+    let _ = std::fs::remove_file(&marks);
+    assert_eq!(
+        started, "started\n",
+        "the refused start ran its program too"
+    );
+    assert_eq!(delegation.opened(), ["token-1"]);
+    assert_eq!(delegation.ended(), ["token-1"]);
 }
 
 #[tokio::test]
@@ -598,6 +661,72 @@ async fn a_failing_hook_answers_500() {
     assert_eq!(reset.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(reset.body["error"]["key"], "trio.internal");
     assert_eq!(service.adapter.resets(), [["tools"]]);
+}
+
+/// A test adapter whose resets fail, as storage that cannot be reset.
+#[derive(Clone, Debug, Default)]
+struct UnresettableAdapter(TestAdapter);
+
+impl Adapter for UnresettableAdapter {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn apply<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()> {
+        self.0.apply(schemas)
+    }
+
+    fn check(&self, schemas: &[Schema]) -> Result<(), StorageError> {
+        self.0.check(schemas)
+    }
+
+    fn reset<'a>(&'a self, _schemas: &'a [Schema]) -> StorageFuture<'a, ()> {
+        Box::pin(async { Err(StorageError::failed("made-up reset failure")) })
+    }
+
+    fn begin(&self) -> StorageFuture<'_, Box<dyn Transaction>> {
+        self.0.begin()
+    }
+}
+
+#[tokio::test]
+async fn a_failing_reset_answers_500_and_skips_the_hook() {
+    let called = Arc::new(Mutex::new(false));
+    let hook: AfterReset = {
+        let called = Arc::clone(&called);
+        Arc::new(move || {
+            let called = Arc::clone(&called);
+            Box::pin(async move {
+                *called.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                Ok(())
+            })
+        })
+    };
+    let adapter = UnresettableAdapter::default();
+    let service = service_on(
+        (Store::new(adapter.clone()), adapter.0.clone()),
+        DevToolsPolicy::for_tests(),
+        Some(hook),
+        None,
+    )
+    .await;
+    service.run("count").await;
+    service.ended().await;
+
+    let reset = service.post("/reset", None).await;
+    assert_eq!(
+        reset.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        reset.body
+    );
+    assert_eq!(reset.body["error"]["key"], "trio.storage_unavailable");
+    assert!(!*called.lock().unwrap());
+    assert_eq!(
+        service.get("").await.body["run"]["tool"],
+        "count",
+        "a failed reset keeps the last run"
+    );
 }
 
 #[tokio::test]
