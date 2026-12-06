@@ -41,8 +41,8 @@
 //!
 //! use axum::{Router, http::StatusCode, routing::post};
 //! use trio::{
-//!     AssembleFuture, Assembly, BuildStamp, Components, Configuration, Profile, ServicePolicy,
-//!     Storage,
+//!     AssembleFuture, Assembly, BuildReportAccess, BuildStamp, Components, Configuration,
+//!     Profile, ServicePolicy, Storage,
 //! };
 //! use trio_audit::Audit;
 //! use trio_core::{Actor, ApiError, App, ClientAddress, Module, Status};
@@ -126,6 +126,16 @@
 //!     fn service_policy(&self) -> ServicePolicy {
 //!         todo!("choose the largest request body, where to listen, and the proxies")
 //!     }
+//!
+//!     // Nobody reads the build report.
+//!     fn build_report(&self) -> BuildReportAccess {
+//!         BuildReportAccess::Off
+//!     }
+//!
+//!     // The application keeps to no policy of its own beyond what it hands Trio.
+//!     fn own_policy(&self) -> String {
+//!         String::new()
+//!     }
 //! }
 //!
 //! fn main() -> ExitCode {
@@ -142,6 +152,10 @@
 //! a setting resolves as sealed, then from the environment, then absent. With local
 //! accounts, `add-administrator` creates the first administrator, who creates the other
 //! accounts through the identity API.
+//!
+//! The [`BuildReport`] names what the program was built with, for whom
+//! [`Profile::build_report`] chooses, and [`policy_digest`] is one digest of everything
+//! the profile decides.
 
 // Built without a storage adapter, as for its own documentation, the crate has no
 // `Storage` to choose, so whatever follows that choice cannot be reached.
@@ -160,7 +174,7 @@ use std::{
     sync::Arc,
 };
 
-use axum::{Router, extract::DefaultBodyLimit};
+use axum::{Extension, Router, extract::DefaultBodyLimit};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 use trio_audit::{Audit, AuditStore};
@@ -169,8 +183,13 @@ use trio_guard::{Guard, GuardStore};
 use trio_identity::{Identity, IdentityStore};
 use trio_settings::{check_variables, seal_problems, variables as own};
 
+mod report;
 mod variables;
 
+pub use report::{
+    BUILD_REPORT_PATH, BuildReport, BuildReportAccess, ReportedModule, ReportedOption,
+    ReportedSeal, ReportedSetting, ReportedTrio, policy_digest, policy_text,
+};
 pub use variables::Variables;
 
 #[cfg(feature = "embedded")]
@@ -366,8 +385,9 @@ impl Storage {
 }
 
 /// An application built on Trio: its name, the configuration it reads, its modules,
-/// where it keeps its records, how people sign in, and every policy value Trio's core
-/// and hardening options keep to.
+/// where it keeps its records, how people sign in, every policy value Trio's core and
+/// hardening options keep to, who reads the build report, and the policy it keeps to
+/// itself.
 ///
 /// The methods have no default bodies: Trio holds no policy values, so an application
 /// states each of its own.
@@ -403,6 +423,16 @@ pub trait Profile {
     /// The largest request body, which addresses the service may listen on, and
     /// whether reverse proxies are believed.
     fn service_policy(&self) -> ServicePolicy;
+
+    /// Who reads the build report.
+    fn build_report(&self) -> BuildReportAccess;
+
+    /// The application's own policy values as text, for the policy digest: whatever its
+    /// own components and modules keep to beyond the policies it hands Trio. The digest
+    /// leaves out the release check, a function, so an application that wants its release
+    /// rule covered writes it here too. Trio hashes it and never shows it. An application
+    /// with none returns an empty text.
+    fn own_policy(&self) -> String;
 }
 
 /// How the service takes requests. None of it can be off, so every value is required;
@@ -609,9 +639,9 @@ pub fn check_seal<P: Profile + ?Sized>(profile: &P, seal: &Seal) -> Result<(), S
 /// together, the build stamp was made from them and carries a seal exactly when the
 /// profile seals its configuration, the seal holds only variables the application reads
 /// and, for a release, passes the profile's release check, each of its policies holds
-/// together, and, with Trio's components and the audit trail on, the trail's caps leave
-/// room for the events sign-in and the guard record. [`build`] runs it before anything
-/// starts.
+/// together, with Trio's components and the audit trail on, the trail's caps leave room
+/// for the events sign-in and the guard record, and Trio serves the build report itself
+/// only with its own components. [`build`] runs it before anything starts.
 pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
     let mut problems = Vec::new();
     if profile.name().trim().is_empty() {
@@ -623,8 +653,18 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
         profile.service_policy().validate(),
         profile.storage().validate(),
     ];
-    if let Components::Trio(components) = profile.components() {
-        checks.extend(components.validate());
+    match profile.components() {
+        Components::Trio(components) => checks.extend(components.validate()),
+        Components::Application { .. } => {
+            if profile.build_report() == BuildReportAccess::Administrators {
+                checks.push(Err(
+                    "the build report is served to administrators only with Trio's \
+                     components; choose BuildReportAccess::Application and serve it from a \
+                     module"
+                        .to_owned(),
+                ));
+            }
+        }
     }
     for checked in checks {
         if let Err(problem) = checked {
@@ -719,10 +759,18 @@ impl Built {
 /// Requests meet the layers from the outermost inward: guard limits, identity
 /// authentication, guard admission, guard switches and lockdown, and audit refusals.
 ///
-/// With [`Components::Application`], Trio adds no component, leaves `sign_in` to the
-/// application, which had it in [`Assembly::sign_in`], and creates none of its own
-/// schemas; `app`'s components are started as they are, and one
-/// of them must authenticate requests.
+/// With [`Components::Application`], Trio adds none of its engines, leaves `sign_in` to
+/// the application, which had it in [`Assembly::sign_in`], and creates none of its own
+/// schemas; `app`'s components are started as they are, and one of them must
+/// authenticate requests. Trio adds only the build report extension, when the profile
+/// chooses it.
+///
+/// The [`BuildReport`] is made from the profile and `app`'s modules before anything
+/// starts. With [`BuildReportAccess::Administrators`], Trio adds a component after its
+/// own that serves it at [`BUILD_REPORT_PATH`], behind sign-in like every route, and
+/// answers anyone but an administrator 403. With [`BuildReportAccess::Application`],
+/// every request carries it as an `Extension<Arc<BuildReport>>`, for the application's
+/// own endpoint.
 ///
 /// A handler reads at most the profile's largest request body.
 pub async fn build<P: Profile + ?Sized>(
@@ -735,6 +783,9 @@ pub async fn build<P: Profile + ?Sized>(
         move |message: String| StartError::Component { component, message }
     };
     validate(profile).map_err(refused("profile"))?;
+    let access = profile.build_report();
+    let report =
+        (access != BuildReportAccess::Off).then(|| Arc::new(BuildReport::of(profile, &app)));
     let app = match profile.components() {
         Components::Trio(components) => {
             if app.has_components() {
@@ -747,11 +798,20 @@ pub async fn build<P: Profile + ?Sized>(
             let sign_in = sign_in.ok_or_else(|| {
                 refused("identity")("the sign-in configuration is missing".to_owned())
             })?;
-            Built::new(components, &store, sign_in)?.around(app)
+            let app = Built::new(components, &store, sign_in)?.around(app);
+            match (access, &report) {
+                (BuildReportAccess::Administrators, Some(report)) => {
+                    app.component(report::BuildReportComponent(Arc::clone(report)))
+                }
+                _ => app,
+            }
         }
         Components::Application { .. } => app,
     };
-    let router = app.start(&store).await?;
+    let mut router = app.start(&store).await?;
+    if let (BuildReportAccess::Application, Some(report)) = (access, report) {
+        router = router.layer(Extension(report));
+    }
     Ok(router.layer(DefaultBodyLimit::max(
         profile.service_policy().max_request_body_bytes,
     )))
