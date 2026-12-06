@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 
-SIGN_OFF = re.compile(r"^Signed-off-by:\s*.*<([^<>\s]+)>\s*$", re.MULTILINE)
+SIGN_OFF = re.compile(r"^Signed-off-by:[ \t]*[^\n]*<([^<>\s]+)>[ \t]*$", re.MULTILINE)
 
 
 def git(*arguments):

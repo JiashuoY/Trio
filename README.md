@@ -616,7 +616,7 @@ Tests never configure the application through the process environment: they buil
 
 ## Contributing
 
-Read [the decisions](docs/decisions.md) first. Sign off every commit with the [Developer Certificate of Origin](https://developercertificate.org) (`git commit -s`); [CONTRIBUTING.md](CONTRIBUTING.md) explains how.
+Read [the decisions](docs/decisions.md) first. Sign off every commit with the [Developer Certificate of Origin](DCO) (`git commit -s`); [CONTRIBUTING.md](CONTRIBUTING.md) explains how.
 
 ## License
 

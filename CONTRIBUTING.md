@@ -8,7 +8,7 @@ Trio is licensed under either of the [Apache License, Version 2.0](LICENSE-APACH
 
 ## Sign off every commit
 
-Every commit carries a [Developer Certificate of Origin](https://developercertificate.org) sign-off: a `Signed-off-by:` line with your name and the email the commit is authored with. By adding it you certify that you wrote the change, or otherwise have the right to submit it under the project's license, as the certificate states.
+Every commit carries a sign-off under the [Developer Certificate of Origin 1.1](DCO) (also at https://developercertificate.org): a `Signed-off-by:` line with your name and the email the commit is authored with. By adding it you certify each of the certificate's points (a) to (d): in short, that you have the right to submit the change under the project's license, and that the contribution and your sign-off are public and kept indefinitely.
 
 Git adds the line for you when you commit with `-s`:
 
