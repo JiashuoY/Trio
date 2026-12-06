@@ -5,9 +5,10 @@
 //! server-side session held by an `HttpOnly` cookie. With local accounts, the sign-in
 //! form opens the same session (see the `local` module). `POST /auth/sign-out` ends it,
 //! and at the provider too with OpenID Connect. The authentication layer turns the
-//! session cookie, or a service account's bearer token, into the request's [`Actor`].
+//! session cookie, or a service account's bearer token, into the request's [`Actor`],
+//! and leaves a [`Delegator`] on a request a person's session signed in.
 
-use std::net::IpAddr;
+use std::{net::IpAddr, sync::Arc};
 
 use axum::{
     Json,
@@ -20,12 +21,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use trio_audit::Change;
 use trio_core::{
-    Actor, ActorKind, ApiError, ClientAddress, LIVENESS_PATH, READINESS_PATH, Reason, Role,
-    SESSION_COOKIE, StorageError, Transaction, cookie, is_public,
+    Actor, ActorKind, ApiError, ClientAddress, Delegator, LIVENESS_PATH, READINESS_PATH, Reason,
+    Role, SESSION_COOKIE, StorageError, Transaction, cookie, is_public,
 };
 
 use crate::{
     Identity,
+    delegation::Delegation,
     oidc::{Attempt, Claims, OidcError, digest, random_token},
     store::{self, NewSession, Person},
 };
@@ -522,6 +524,9 @@ pub(crate) async fn authenticate(
             Ok(Some((actor, session))) => {
                 request.extensions_mut().insert(actor);
                 request.extensions_mut().insert(session);
+                request
+                    .extensions_mut()
+                    .insert(Delegator(Arc::new(Delegation(identity.clone()))));
             }
             Ok(None) => {}
             Err(error) => return ApiError::storage(error).into_response(),

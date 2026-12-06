@@ -1,18 +1,24 @@
 //! Sign-in, sessions, and service accounts through the real flow, against an in-process
 //! OpenID Connect provider and the embedded adapter, composed with App::start.
 
-use std::{collections::HashMap, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::Ipv4Addr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
-    Router,
-    http::{Method, StatusCode},
+    Json, Router,
+    extract::State,
+    http::{Method, StatusCode, request::Parts},
     routing::get,
 };
 use reqwest::Url;
 use serde_json::{Value, json};
 use trio_audit::{Audit, AuditPolicy};
 use trio_core::{
-    App, Module, READINESS_PATH, ReadinessPolicy, Status,
+    App, Delegator, Module, READINESS_PATH, ReadinessPolicy, SESSION_COOKIE, Status,
     testing::{Call, Reply},
 };
 use trio_embedded::{Embedded, EmbeddedPolicy, testing::now};
@@ -59,16 +65,45 @@ struct Trio {
     app: Router,
     provider: FakeProvider,
     store: Embedded,
+    /// The delegator the last request to `/api/v1/greetings/delegate` carried.
+    delegator: Arc<Mutex<Option<Delegator>>>,
+}
+
+/// Starts a program on behalf of whoever asks, as a module would: keeps the request's
+/// delegator and opens a delegated session through it.
+async fn delegate(
+    State(kept): State<Arc<Mutex<Option<Delegator>>>>,
+    request: Parts,
+) -> Json<Value> {
+    let Some(delegator) = request.extensions.get::<Delegator>().cloned() else {
+        return Json(json!({"delegator": false}));
+    };
+    *kept.lock().unwrap() = Some(delegator.clone());
+    let token = delegator.0.open(&request).await.unwrap();
+    Json(json!({"delegator": true, "token": token}))
+}
+
+/// The parts of a request carrying these headers.
+fn parts(headers: &[(&str, &str)]) -> Parts {
+    let mut request = axum::http::Request::builder();
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.body(()).unwrap().into_parts().0
 }
 
 async fn trio() -> Trio {
     let provider = FakeProvider::start().await;
     let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     let identity = identity(&store, provider.config(PUBLIC_URL));
+    let delegator = Arc::default();
     let app = App::new()
         .module(
             GREETINGS,
-            Router::new().route("/", get(|| async { "hello" }).post(|| async { "posted" })),
+            Router::new()
+                .route("/", get(|| async { "hello" }).post(|| async { "posted" }))
+                .route("/delegate", get(delegate))
+                .with_state(Arc::clone(&delegator)),
         )
         .component(identity)
         .serve_readiness(ReadinessPolicy {
@@ -82,6 +117,7 @@ async fn trio() -> Trio {
         app,
         provider,
         store,
+        delegator,
     }
 }
 
@@ -602,6 +638,135 @@ async fn administrators_revoke_sessions_at_once() {
     .await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
     assert_eq!(unknown.code(), "person_not_found");
+}
+
+#[tokio::test]
+async fn a_person_s_session_is_delegated_to_a_program_they_start() {
+    let trio = trio().await;
+    let admin = trio.sign_in(&ada()).await;
+    let opened = trio.get("/api/v1/greetings/delegate", &admin).await;
+    assert_eq!(opened.status, StatusCode::OK, "{}", opened.body);
+    assert_eq!(opened.body["delegator"], true);
+    let token = opened.body["token"].as_str().unwrap().to_owned();
+    let delegated = format!("{SESSION_COOKIE}={token}");
+    assert_ne!(delegated, admin);
+
+    // The delegated session is the same person, with the groups and role of the session
+    // it came from.
+    let me = trio.get("/api/v1/trio/identity/me", &delegated).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+    assert_eq!(me.body["id"], "ada");
+    assert_eq!(me.body["role"], "administrator");
+    assert_eq!(me.body["groups"], json!(["staff", "trio-administrators"]));
+    assert_eq!(trio.store.records("trio_identity.sessions").len(), 2);
+    assert_eq!(
+        trio.events("identity.session_delegated").await,
+        vec![(
+            "ada".into(),
+            Some("ada".into()),
+            "changed".into(),
+            json!({})
+        )]
+    );
+
+    // Ending it leaves the person's own session open; ending it again does nothing.
+    let delegator = trio.delegator.lock().unwrap().clone().unwrap();
+    delegator.0.end(&token).await;
+    assert_eq!(
+        trio.get("/api/v1/trio/identity/me", &delegated)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        trio.get("/api/v1/trio/identity/me", &admin).await.status,
+        StatusCode::OK
+    );
+    delegator.0.end(&token).await;
+    assert_eq!(trio.store.records("trio_identity.sessions").len(), 1);
+}
+
+#[tokio::test]
+async fn only_a_live_session_of_a_person_is_delegated() {
+    let trio = trio().await;
+    let admin = trio.sign_in(&ada()).await;
+    let member = trio.sign_in(&ben()).await;
+    assert_eq!(
+        trio.get("/api/v1/greetings/delegate", &member).await.body["delegator"],
+        true
+    );
+    let delegator = trio.delegator.lock().unwrap().take().unwrap();
+
+    // Nobody signed in reaches no module, so no delegator either.
+    let anonymous = Call::get("/api/v1/greetings/delegate")
+        .send(&trio.app)
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    // A service account's request carries no delegator, even beside a person's cookie.
+    let robot = Call::new(Method::PUT, "/api/v1/trio/identity/service-accounts/robot")
+        .header("cookie", &admin)
+        .json(json!({"name": "Robot"}))
+        .send(&trio.app)
+        .await;
+    assert_eq!(robot.status, StatusCode::OK, "{}", robot.body);
+    let access = trio.provider.access_token("robot", json!({}));
+    let program = Call::get("/api/v1/greetings/delegate")
+        .header("authorization", &format!("Bearer {access}"))
+        .header("cookie", &member)
+        .send(&trio.app)
+        .await;
+    assert_eq!(program.status, StatusCode::OK, "{}", program.body);
+    assert_eq!(program.body, json!({"delegator": false}));
+    assert!(trio.delegator.lock().unwrap().is_none());
+
+    // Asked directly, the delegation opens nothing without a person's live session.
+    let bearer = format!("Bearer {access}");
+    for headers in [
+        vec![],
+        vec![("cookie", format!("{SESSION_COOKIE}=forged"))],
+        vec![("cookie", member.clone()), ("authorization", bearer)],
+    ] {
+        let headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        assert_eq!(delegator.0.open(&parts(&headers)).await.unwrap(), None);
+    }
+    assert!(
+        delegator
+            .0
+            .open(&parts(&[("cookie", &member)]))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    trio.store
+        .set_time(
+            "trio_identity.sessions",
+            "expires_at",
+            Duration::from_secs(1),
+        )
+        .await;
+    assert_eq!(
+        delegator
+            .0
+            .open(&parts(&[("cookie", &member)]))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(trio.events("identity.session_delegated").await.len(), 2);
+
+    // A storage failure is refused as such.
+    trio.store.break_storage();
+    let refused = delegator
+        .0
+        .open(&parts(&[("cookie", &member)]))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.envelope()["error"]["code"], "storage_error");
+    trio.store.mend_storage();
 }
 
 #[tokio::test]

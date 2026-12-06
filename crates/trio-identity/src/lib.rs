@@ -22,6 +22,9 @@
 //! of the application's storage adapter, serves `/auth/*` and
 //! `/api/v1/trio/identity/*`, and authenticates every request at
 //! [`Stage::Authentication`], inserting the [`Actor`](trio_core::Actor) handlers read.
+//! For a request signed in by a person's session it also inserts a
+//! [`Delegator`](trio_core::Delegator), through which a program the person starts gets a
+//! second session of theirs.
 
 use std::sync::Arc;
 
@@ -33,6 +36,7 @@ use trio_audit::Audit;
 use trio_core::{Catalog, Component, Schema, Stage, Store};
 
 mod config;
+mod delegation;
 mod endpoints;
 mod local;
 mod oidc;
