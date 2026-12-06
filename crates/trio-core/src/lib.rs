@@ -41,7 +41,7 @@ pub use app::{
     StartError, TRIO_API_PREFIX, is_public,
 };
 pub use component::{Component, Stage, StartFuture};
-pub use error::{ApiError, Payload};
+pub use error::{ApiError, KeyReference, Payload};
 pub use localize::Localizer;
 pub use module::{MAX_MODULE_ID_CHARS, Module, Status};
 pub use owner::{OwnerStore, Ownership, claim_problem, owner_refusal};

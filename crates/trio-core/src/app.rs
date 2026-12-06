@@ -12,6 +12,7 @@ use axum::{
 };
 use serde_json::json;
 use tower::{Service, ServiceExt};
+use trio_i18n::{Owner, PackSet, PackSource};
 
 use crate::{
     actor::{ClientAddress, TrustedProxies},
@@ -104,6 +105,7 @@ pub struct App {
     modules: Vec<(Module, Option<Router>)>,
     postgres_sql: Vec<(&'static str, &'static str)>,
     embedded_tables: Vec<(&'static str, &'static [&'static str])>,
+    messages: Vec<PackSet>,
     components: Vec<Box<dyn Component>>,
     trusted_proxies: TrustedProxies,
     fallback: Option<Router>,
@@ -151,6 +153,27 @@ impl App {
     ) -> Self {
         self.embedded_tables.push((module_id, tables));
         self
+    }
+
+    /// Declares an active module's message packs, one per language, as
+    /// [`trio_i18n`] reads them. Its keys start with its
+    /// [namespace](trio_i18n::namespace) and a `.`, such as `weather_notes.` for the
+    /// module `weather-notes`. A service built from a profile merges them with the
+    /// profile's core packs and the packs of the other modules present, and refuses a
+    /// key outside the module's namespace, a key two owners ship, and a module without
+    /// a language the others ship. [`App::build`], which serves no texts, leaves them
+    /// unused.
+    pub fn messages(mut self, module_id: &'static str, packs: &'static [PackSource]) -> Self {
+        self.messages.push(PackSet {
+            owner: Owner::Module(module_id),
+            packs,
+        });
+        self
+    }
+
+    /// The message packs the modules declared with [`App::messages`], in order.
+    pub fn message_sets(&self) -> Vec<PackSet> {
+        self.messages.clone()
     }
 
     /// Names the reverse proxies whose `X-Forwarded-For` header [`App::start`] believes
@@ -390,6 +413,7 @@ impl App {
             }
         }
         problems.extend(self.storage_problems(&descriptors));
+        problems.extend(self.message_problems(&descriptors));
         let mut paths: Vec<(&'static str, &'static str)> = Vec::new();
         for (index, component) in self.components.iter().enumerate() {
             let name = component.name();
@@ -486,6 +510,30 @@ impl App {
                 }
             }
             component_schemas.push((name, schema.name));
+        }
+        problems
+    }
+
+    /// Every reason the modules' message packs are declared for no active module, or
+    /// twice.
+    fn message_problems(&self, descriptors: &[Module]) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut declared = Vec::new();
+        for set in &self.messages {
+            let Owner::Module(module_id) = set.owner else {
+                continue;
+            };
+            match descriptors.iter().find(|module| module.id == module_id) {
+                None => problems.push(format!("messages for unknown module {module_id}")),
+                Some(module) if module.status == Status::Planned => {
+                    problems.push(format!("messages for planned module {module_id}"))
+                }
+                Some(_) => {}
+            }
+            if declared.contains(&module_id) {
+                problems.push(format!("messages declared twice for module {module_id}"));
+            }
+            declared.push(module_id);
         }
         problems
     }
@@ -1018,6 +1066,35 @@ mod tests {
                 .build()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn build_refuses_messages_for_modules_that_are_not_active_or_declared_twice() {
+        // Made-up packs; the checks here look only at the owner.
+        static PACKS: &[PackSource] = &[];
+        let error = App::new()
+            .module(SALES, sales_routes())
+            .planned(BILLING)
+            .messages("sales", PACKS)
+            .messages("billing", PACKS)
+            .messages("nobody", PACKS)
+            .messages("sales", PACKS)
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            error.problems,
+            [
+                "messages for planned module billing",
+                "messages for unknown module nobody",
+                "messages declared twice for module sales",
+            ]
+        );
+        let app = App::new()
+            .module(SALES, sales_routes())
+            .messages("sales", PACKS);
+        assert_eq!(app.message_sets().len(), 1);
+        assert_eq!(app.message_sets()[0].owner, Owner::Module("sales"));
+        assert!(app.build().is_ok());
     }
 
     #[test]

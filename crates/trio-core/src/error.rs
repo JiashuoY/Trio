@@ -9,8 +9,13 @@
 //! `parameters` is left out when it is empty. Trio's own refusals are typed
 //! [reasons](Reason) with `trio.*` keys and English texts from Trio's own pack; an
 //! application's errors carry the application's own keys.
+//!
+//! A parameter may name message keys instead of holding words, such as the kind of
+//! record that keeps another from deletion. [`ApiError::with_key_reference`] and
+//! [`ApiError::with_key_references`] mark it, so the [`Localizer`](crate::Localizer)
+//! shows the text of the key it names, while `parameters` keeps the value itself.
 
-use std::{borrow::Cow, sync::LazyLock};
+use std::{borrow::Cow, collections::BTreeMap, sync::LazyLock};
 
 use axum::{
     Json,
@@ -39,6 +44,32 @@ fn english(reason: Reason) -> &'static str {
         .map_or(reason.key(), String::as_str)
 }
 
+/// How the [`Localizer`](crate::Localizer) shows a parameter whose value names message
+/// keys rather than holding words: a value `v` names the key `<prefix>.v`.
+///
+/// A string value is shown as the text of the key it names. A list of strings is shown
+/// as the text of each key, joined by the text of the `separator` key, so the packs
+/// choose how a list reads in each language; Trio has no separator of its own. A value
+/// whose key the catalog lacks is shown as it is, and so is an empty list, a list
+/// without a separator, or a list with a separator key the catalog lacks. A list has one
+/// separator, so its last two texts cannot be joined by other words than the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyReference {
+    /// What the value is appended to, after a `.`, to make the key, such as
+    /// `weather_notes.kind` for keys like `weather_notes.kind.rain`.
+    pub prefix: &'static str,
+    /// The key whose text joins the texts of a list; `None` for a single value.
+    pub separator: Option<&'static str>,
+}
+
+impl KeyReference {
+    /// The key a value names.
+    #[must_use]
+    pub fn key(&self, value: &str) -> String {
+        format!("{}.{value}", self.prefix)
+    }
+}
+
 /// An error answer: an HTTP status, a stable snake_case code, a message key, a message,
 /// and the parameters the message was rendered with.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +86,9 @@ pub struct ApiError {
     /// The values the message was rendered with, which a program can act on too; left
     /// out of the body when empty.
     pub parameters: Map<String, Value>,
+    /// The parameters whose values name message keys, by parameter name; see
+    /// [`KeyReference`]. They are not part of the body.
+    pub key_references: BTreeMap<String, KeyReference>,
     /// The reason for one of Trio's own refusals; `None` for an application's error.
     pub reason: Option<Reason>,
 }
@@ -70,6 +104,7 @@ impl ApiError {
             key: Cow::Borrowed(reason.key()),
             message: english(reason).to_owned(),
             parameters: Map::new(),
+            key_references: BTreeMap::new(),
             reason: Some(reason),
         }
     }
@@ -90,19 +125,21 @@ impl ApiError {
             message: key.clone().into_owned(),
             key,
             parameters: Map::new(),
+            key_references: BTreeMap::new(),
             reason: None,
         }
     }
 
-    /// Adds one parameter. A value that cannot be serialized is recorded as `null`. A
-    /// refusal for a [`Reason`] renders its message again with the new parameter; an
-    /// application's error keeps its message.
+    /// Adds one parameter, replacing one of the same name. A value that cannot be
+    /// serialized is recorded as `null`. A refusal for a [`Reason`] renders its message
+    /// again with the new parameter; an application's error keeps its message.
     #[must_use]
     pub fn with(mut self, name: &'static str, value: impl Serialize) -> Self {
         self.parameters.insert(
             name.to_owned(),
             serde_json::to_value(value).unwrap_or(Value::Null),
         );
+        self.key_references.remove(name);
         if let Some(reason) = self.reason {
             debug_assert!(
                 reason.parameters().contains(&name),
@@ -110,6 +147,53 @@ impl ApiError {
             );
             self.message = render_map(english(reason), &self.parameters);
         }
+        self
+    }
+
+    /// Adds one parameter whose value names the message key `<prefix>.<value>`. The
+    /// parameters keep `value`; the [`Localizer`](crate::Localizer) shows the text of
+    /// that key in the message, or `value` itself when its catalog lacks the key.
+    #[must_use]
+    pub fn with_key_reference(
+        self,
+        name: &'static str,
+        prefix: &'static str,
+        value: impl Into<String>,
+    ) -> Self {
+        self.with(name, value.into()).referring(
+            name,
+            KeyReference {
+                prefix,
+                separator: None,
+            },
+        )
+    }
+
+    /// Adds one parameter whose values each name the message key `<prefix>.<value>`.
+    /// The parameters keep the list of values; the [`Localizer`](crate::Localizer)
+    /// shows the text of each key, joined by the text of the `separator` key. A value
+    /// whose key its catalog lacks is shown as it is; an empty list, or one without a
+    /// text for `separator`, is shown as the parameters hold it.
+    #[must_use]
+    pub fn with_key_references<V: Into<String>>(
+        self,
+        name: &'static str,
+        prefix: &'static str,
+        values: impl IntoIterator<Item = V>,
+        separator: &'static str,
+    ) -> Self {
+        let values: Vec<String> = values.into_iter().map(Into::into).collect();
+        self.with(name, values).referring(
+            name,
+            KeyReference {
+                prefix,
+                separator: Some(separator),
+            },
+        )
+    }
+
+    fn referring(mut self, name: &'static str, reference: KeyReference) -> Self {
+        self.key_references.insert(name.to_owned(), reference);
         self
     }
 
