@@ -210,11 +210,16 @@ impl BuildReport {
 /// components <Profile::components, as Debug writes it>
 /// service <Profile::service_policy, as Debug writes it>
 /// build-report <Profile::build_report, as Debug writes it>
+/// messages <Profile::messages without its texts, as Debug writes it>
 /// own <the digest of Profile::own_policy>
 /// ```
 ///
 /// Every line ends with a newline. The policies hold no function or hash map, so their
-/// `Debug` text is the same at every start. The declarations enter through their digest,
+/// `Debug` text is the same at every start. The messages line names the base language,
+/// the languages of the core packs, sorted, the pack policy, and each reason's key with
+/// the profile's key it maps to, sorted by the reason's key: the map is a function, so it
+/// enters as the keys it gives, and the packs' texts are left out, so no catalog is
+/// merged for the digest. The declarations enter through their digest,
 /// which says whether sealing is on but not what the profile's release check, a function,
 /// accepts: two profiles that differ only in their release check have the same digest, and
 /// an application that wants its release rule in the digest writes it into
@@ -231,13 +236,14 @@ pub fn policy_text<P: Profile + ?Sized>(profile: &P) -> String {
     let seal = seal_of(profile).map_or("none", |seal| seal.digest);
     format!(
         "trio policy 1\nprofile {}\ndeclarations {}\nfeatures {features}\nseal {seal}\n\
-         storage {:?}\ncomponents {:?}\nservice {:?}\nbuild-report {:?}\nown {}\n",
+         storage {:?}\ncomponents {:?}\nservice {:?}\nbuild-report {:?}\nmessages {:?}\nown {}\n",
         profile.name(),
         profile.configuration().digest(),
         profile.storage(),
         profile.components(),
         profile.service_policy(),
         profile.build_report(),
+        profile.messages().digest_policy(),
         sha256_text(&profile.own_policy()),
     )
 }

@@ -128,6 +128,19 @@ impl ApiError {
     }
 }
 
+impl ApiError {
+    /// The JSON body of the answer: `{"error": {"code", "key", "message", "parameters"}}`,
+    /// with `parameters` left out when it is empty.
+    #[must_use]
+    pub fn envelope(&self) -> Value {
+        let mut error = json!({"code": self.code, "key": self.key, "message": self.message});
+        if !self.parameters.is_empty() {
+            error["parameters"] = Value::Object(self.parameters.clone());
+        }
+        json!({ "error": error })
+    }
+}
+
 impl std::fmt::Display for ApiError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{} {}: {}", self.status, self.code, self.message)
@@ -140,11 +153,7 @@ impl std::error::Error for ApiError {}
 /// outer layers can read its reason, key, and parameters.
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut error = json!({"code": self.code, "key": self.key, "message": self.message});
-        if !self.parameters.is_empty() {
-            error["parameters"] = Value::Object(self.parameters.clone());
-        }
-        let mut response = (self.status, Json(json!({ "error": error }))).into_response();
+        let mut response = (self.status, Json(self.envelope())).into_response();
         response.extensions_mut().insert(self);
         response
     }

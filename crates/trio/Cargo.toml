@@ -20,6 +20,7 @@ trio-audit.workspace = true
 trio-identity.workspace = true
 trio-guard.workspace = true
 trio-settings.workspace = true
+trio-i18n.workspace = true
 trio-postgres = { workspace = true, optional = true }
 trio-embedded = { workspace = true, optional = true }
 axum.workspace = true

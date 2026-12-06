@@ -981,7 +981,7 @@ async fn a_switched_off_module_refuses_everyone_but_administrators() {
     assert_eq!(events[1].3, "service:robot");
     assert_eq!(
         events[1].4,
-        json!({"code": "module_switched_off",
+        json!({"code": "module_switched_off", "key": "trio.module_switched_off",
                "message": "The Greetings module is switched off: Moving to a new server."})
     );
     let events = harness.store.events();

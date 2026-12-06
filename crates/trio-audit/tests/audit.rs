@@ -368,7 +368,7 @@ async fn the_layer_records_refused_changes() {
     assert_eq!(first["target"], Value::Null);
     assert_eq!(
         first["detail"],
-        json!({"code": "note_locked", "message": "This note is locked."})
+        json!({"code": "note_locked", "key": "test.note_locked", "message": "This note is locked."})
     );
     assert_eq!(count(&store).await, 3);
 }
@@ -475,6 +475,7 @@ async fn long_paths_are_cut_to_the_action_limit() {
                 action: &action,
                 target: Some("long"),
                 code: "c",
+                key: None,
                 message: &"m".repeat(10_000),
             },
         )
@@ -543,6 +544,7 @@ async fn the_trail_is_for_administrators_and_filters() {
                 action: "POST /api/v1/notes/locked",
                 target: None,
                 code: "note_locked",
+                key: None,
                 message: "This note is locked.",
             },
         )

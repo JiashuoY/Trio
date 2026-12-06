@@ -38,7 +38,7 @@ use http_body::{Frame, SizeHint};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use trio_core::{
-    Actor, ActorKind, ApiError, Catalog, Component, Reason, Schema, Stage, StorageError,
+    Actor, ActorKind, ApiError, Catalog, Component, Localizer, Reason, Schema, Stage, StorageError,
     StorageFuture, Store, Transaction, client_address,
 };
 
@@ -199,6 +199,8 @@ pub struct Refusal<'a> {
     pub target: Option<&'a str>,
     /// The error code the caller received.
     pub code: &'a str,
+    /// The message key the caller received, if the answer named one.
+    pub key: Option<&'a str>,
     /// The error message the caller received.
     pub message: &'a str,
 }
@@ -305,23 +307,34 @@ fn event(
 const FALLBACK_CODE: &str = "forbidden";
 const FALLBACK_MESSAGE: &str = "Refused.";
 
-/// The detail of a refusal: its code and message, the message cut to the longest
-/// that fits the policy's largest detail, and the code too when even an empty message
-/// leaves no room for it. [`AuditPolicy::validate`] makes sure an empty code and
-/// message always fit.
-fn refusal_detail(policy: &AuditPolicy, code: &str, message: &str) -> Value {
-    let detail = |code: &str, message: &str| json!({"code": code, "message": message});
-    let fits =
-        |code: &str, message: &str| detail_bytes(&detail(code, message)) <= policy.max_detail_bytes;
-    if fits(code, message) {
-        return detail(code, message);
+/// The detail of a refusal: its code, its key when the answer named one, and its
+/// message. When they do not fit the policy's largest detail, they are cut in this
+/// order: the message to the longest that fits; then, when even an empty message leaves
+/// no room, the key; then, when even an empty key leaves none, the code.
+/// [`AuditPolicy::validate`] makes sure an empty code, key, and message always fit.
+fn refusal_detail(policy: &AuditPolicy, code: &str, key: Option<&str>, message: &str) -> Value {
+    let detail = |code: &str, shown_key: &str, message: &str| match key {
+        Some(_) => json!({"code": code, "key": shown_key, "message": message}),
+        None => json!({"code": code, "message": message}),
+    };
+    // Without a key, the key is empty and left out.
+    let key_text = key.unwrap_or_default();
+    let fits = |code: &str, key: &str, message: &str| {
+        detail_bytes(&detail(code, key, message)) <= policy.max_detail_bytes
+    };
+    if fits(code, key_text, message) {
+        return detail(code, key_text, message);
     }
-    if fits(code, "") {
-        let chars = longest_fitting(message, |cut| fits(code, cut));
-        return detail(code, truncate(message, chars));
+    if fits(code, key_text, "") {
+        let chars = longest_fitting(message, |cut| fits(code, key_text, cut));
+        return detail(code, key_text, truncate(message, chars));
     }
-    let chars = longest_fitting(code, |cut| fits(cut, ""));
-    detail(truncate(code, chars), "")
+    if fits(code, "", "") {
+        let chars = longest_fitting(key_text, |cut| fits(code, cut, ""));
+        return detail(code, truncate(key_text, chars), "");
+    }
+    let chars = longest_fitting(code, |cut| fits(cut, "", ""));
+    detail(truncate(code, chars), "", "")
 }
 
 /// The most characters of `text` whose prefix `fits`, by bisection; `fits` holds for
@@ -417,8 +430,8 @@ impl Audit {
         inner.events.append(transaction, &event).await
     }
 
-    /// Records a refused request on its own, with the error code and message as
-    /// detail. A failure is logged and otherwise ignored: the caller has already been
+    /// Records a refused request on its own, with the error code, the key when it has
+    /// one, and the message as detail. A failure is logged and otherwise ignored: the caller has already been
     /// refused.
     pub async fn record_refusal(
         &self,
@@ -437,7 +450,7 @@ impl Audit {
             target: refusal
                 .target
                 .map(|target| truncate(target, policy.max_target_chars)),
-            detail: refusal_detail(policy, refusal.code, refusal.message),
+            detail: refusal_detail(policy, refusal.code, refusal.key, refusal.message),
         };
         let recorded = async {
             let event = event(policy, actor, client_address, Outcome::Refused, change)?;
@@ -516,6 +529,14 @@ impl Component for Audit {
 /// layer the refusal came from. Reads, anonymous requests and every other status pass
 /// through untouched; failing to record, or to read the body, leaves the response as it
 /// was.
+///
+/// The error is read from the response's extensions first, where [`ApiError`] keeps
+/// itself, and recorded in the profile's words when the request carries a
+/// [`Localizer`], as a service built from a profile does: this layer sits inside the one
+/// that localizes the answer, so it records what the caller is shown. A response
+/// without the error, such as a 403 an application writes by hand, has its body read,
+/// up to [`AuditPolicy::max_refusal_body_bytes`], for the code, the key, and the
+/// message of its envelope.
 async fn record_refusals(State(audit): State<Audit>, request: Request, next: Next) -> Response {
     let Some(max_refusal_body_bytes) = audit.policy().map(|policy| policy.max_refusal_body_bytes)
     else {
@@ -532,13 +553,35 @@ async fn record_refusals(State(audit): State<Audit>, request: Request, next: Nex
     };
     let action = format!("{} {}", request.method(), request.uri().path());
     let address = client_address(request.extensions());
+    let localizer = request.extensions().get::<Arc<Localizer>>().cloned();
     let response = next.run(request).await;
     if response.status() != StatusCode::FORBIDDEN {
+        return response;
+    }
+    if let Some(error) = response.extensions().get::<ApiError>() {
+        let error = match &localizer {
+            Some(localizer) => localizer.localize(error),
+            None => error.clone(),
+        };
+        audit
+            .record_refusal(
+                &actor,
+                address,
+                Refusal {
+                    action: &action,
+                    target: None,
+                    code: error.code,
+                    key: Some(&error.key),
+                    message: &error.message,
+                },
+            )
+            .await;
         return response;
     }
     let (parts, body) = response.into_parts();
     let (envelope, body) = read_refusal(body, max_refusal_body_bytes).await;
     let code = envelope["error"]["code"].as_str().unwrap_or(FALLBACK_CODE);
+    let key = envelope["error"]["key"].as_str();
     let message = envelope["error"]["message"]
         .as_str()
         .unwrap_or(FALLBACK_MESSAGE);
@@ -550,6 +593,7 @@ async fn record_refusals(State(audit): State<Audit>, request: Request, next: Nex
                 action: &action,
                 target: None,
                 code,
+                key,
                 message,
             },
         )
@@ -740,7 +784,7 @@ mod tests {
             max_detail_bytes: 64,
             ..AuditPolicy::for_tests()
         };
-        let detail = refusal_detail(&policy, "too_long", &"é".repeat(500));
+        let detail = refusal_detail(&policy, "too_long", None, &"é".repeat(500));
         assert!(detail_bytes(&detail) <= 64, "{detail}");
         assert_eq!(detail["code"], "too_long");
         // The message is cut to the longest that fits: one more character would not.
@@ -749,21 +793,57 @@ mod tests {
         assert_eq!(detail["message"], json!("é".repeat(kept)));
         let one_more = json!({"code": "too_long", "message": "é".repeat(kept + 1)});
         assert!(detail_bytes(&one_more) > 64);
-        let small = refusal_detail(&policy, "off", "Off.");
+        let small = refusal_detail(&policy, "off", None, "Off.");
         assert_eq!(small, json!({"code": "off", "message": "Off."}));
+        let keyed = refusal_detail(&policy, "off", Some("greetings.off"), "Off.");
+        assert_eq!(
+            keyed,
+            json!({"code": "off", "key": "greetings.off", "message": "Off."})
+        );
         // A code too long for even an empty message is cut too.
-        let code = refusal_detail(&policy, &"c".repeat(500), "message");
+        let code = refusal_detail(&policy, &"c".repeat(500), None, "message");
         assert_eq!(code["message"], "");
         assert!(detail_bytes(&code) == 64, "{code}");
         // The smallest detail a policy may have still records an empty refusal.
+        let empty = json!({"code": "", "key": "", "message": ""});
         let smallest = AuditPolicy {
-            max_detail_bytes: detail_bytes(&json!({"code": "", "message": ""})),
+            max_detail_bytes: detail_bytes(&empty),
             ..AuditPolicy::for_tests()
         };
         assert_eq!(
-            refusal_detail(&smallest, "forbidden", "Refused."),
-            json!({"code": "", "message": ""})
+            refusal_detail(&smallest, "forbidden", Some("test.refused"), "Refused."),
+            empty
         );
+    }
+
+    #[test]
+    fn refusal_details_cut_the_message_then_the_key_then_the_code() {
+        let policy = AuditPolicy {
+            max_detail_bytes: 64,
+            ..AuditPolicy::for_tests()
+        };
+        let base = detail_bytes(&json!({"code": "", "key": "", "message": ""}));
+        let room = 64 - base;
+        // Code and key fit with room to spare: only the message is cut.
+        let detail = refusal_detail(&policy, "code", Some("made.up"), &"m".repeat(100));
+        assert_eq!(detail["code"], "code");
+        assert_eq!(detail["key"], "made.up");
+        assert_eq!(
+            detail["message"],
+            "m".repeat(room - "code".len() - "made.up".len())
+        );
+        // A key too long for even an empty message is cut next, keeping the code.
+        let detail = refusal_detail(&policy, "code", Some(&"k".repeat(100)), "message");
+        assert_eq!(detail["code"], "code");
+        assert_eq!(detail["key"], "k".repeat(room - "code".len()));
+        assert_eq!(detail["message"], "");
+        // A code too long for even an empty key and message is cut last.
+        let detail = refusal_detail(&policy, &"c".repeat(100), Some("made.up"), "message");
+        assert_eq!(
+            detail,
+            json!({"code": "c".repeat(room), "key": "", "message": ""})
+        );
+        assert_eq!(detail_bytes(&detail), 64);
     }
 
     /// A body answering these frames, or errors, with this size hint.

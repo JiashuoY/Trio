@@ -24,6 +24,7 @@ pub mod actor;
 pub mod app;
 pub mod component;
 pub mod error;
+pub mod localize;
 pub mod module;
 pub mod owner;
 pub mod reason;
@@ -41,6 +42,7 @@ pub use app::{
 };
 pub use component::{Component, Stage, StartFuture};
 pub use error::{ApiError, Payload};
+pub use localize::Localizer;
 pub use module::{MAX_MODULE_ID_CHARS, Module, Status};
 pub use owner::{OwnerStore, Ownership, claim_problem, owner_refusal};
 pub use reason::Reason;

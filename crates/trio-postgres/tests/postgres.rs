@@ -293,6 +293,7 @@ async fn a_reset_of_trios_own_schemas_is_refused() {
                 action: "POST /api/v1/notes",
                 target: None,
                 code: "note_locked",
+                key: None,
                 message: "This note is locked.",
             },
         )
@@ -728,6 +729,7 @@ async fn audit_events_are_append_only() {
                 action: "POST /api/v1/notes",
                 target: None,
                 code: "note_locked",
+                key: None,
                 message: "This note is locked.",
             },
         )

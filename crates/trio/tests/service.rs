@@ -25,10 +25,11 @@ use axum::{
 use serde_json::{Value, json};
 use trio::{
     AssembleFuture, Assembly, BuildReport, BuildReportAccess, BuildStamp, Components, Config,
-    Configuration, ForwardedFor, Kind, Listen, PoolPolicy, Presence, Profile, RefusedRoles,
-    ReportedOption, ReportedSeal, ReportedSetting, ReportedTrio, Seal, SealMode, SealPolicy,
-    Sealing, ServicePolicy, Setting, SettingValues, SignIn, SignInConfig, SignInKind, Storage,
-    StorageConfig, TrioComponents, UnknownVariablePolicy, Variables,
+    Configuration, ForwardedFor, Kind, Listen, Messages, PoolPolicy, Presence, Profile,
+    RefusedRoles, ReportedOption, ReportedSeal, ReportedSetting, ReportedTrio, Seal, SealMode,
+    SealPolicy, Sealing, ServicePolicy, Setting, SettingValues, SignIn, SignInConfig, SignInKind,
+    Storage, StorageConfig, TrioComponents, UnknownVariablePolicy, Variables,
+    trio_i18n::{Owner, PackPolicy, PackSet, PackSource},
 };
 use trio_audit::{Audit, AuditPolicy, Change};
 use trio_core::{
@@ -77,6 +78,91 @@ const fn plain(env_prefix: &'static str) -> Configuration {
 
 static TEST_CONFIGURATION: Configuration = plain("TRIO_TEST");
 
+/// The test profiles' core packs: made-up texts under `test.*`, in English, the base
+/// language, and French.
+static TEST_PACKS: &[PackSet] = &[PackSet {
+    owner: Owner::Core,
+    packs: &[
+        PackSource {
+            language: "en",
+            json: include_str!("packs/en.json"),
+        },
+        PackSource {
+            language: "fr",
+            json: include_str!("packs/fr.json"),
+        },
+    ],
+}];
+
+/// Made-up pack limits for these tests alone; not a recommendation.
+const TEST_PACK_POLICY: PackPolicy = PackPolicy {
+    max_pack_bytes: 4096,
+    max_text_chars: 120,
+    max_name_chars: 30,
+    max_language_chars: 20,
+    refuse_bidi_controls: true,
+};
+
+/// Each reason's key in the test packs: `test.` and the reason's name in snake case.
+fn test_refusal_key(reason: Reason) -> &'static str {
+    match reason {
+        Reason::Unauthenticated => "test.unauthenticated",
+        Reason::AdministratorsOnly => "test.administrators_only",
+        Reason::NothingServed => "test.nothing_served",
+        Reason::ModuleNotFound => "test.module_not_found",
+        Reason::Internal => "test.internal",
+        Reason::StorageUnavailable => "test.storage_unavailable",
+        Reason::UnsupportedMediaType => "test.unsupported_media_type",
+        Reason::BodyTooLarge => "test.body_too_large",
+        Reason::InvalidBody => "test.invalid_body",
+        Reason::InvalidQuery => "test.invalid_query",
+        Reason::InvalidForm => "test.invalid_form",
+        Reason::TooManyRequests => "test.too_many_requests",
+        Reason::RequestTimedOut => "test.request_timed_out",
+        Reason::Lockdown => "test.lockdown",
+        Reason::ModuleSwitchedOff => "test.module_switched_off",
+        Reason::ModulePlanned => "test.module_planned",
+        Reason::ReasonRequired => "test.reason_required",
+        Reason::ReasonTooLong => "test.reason_too_long",
+        Reason::RequestsPerMinuteOutOfRange => "test.requests_per_minute_out_of_range",
+        Reason::RequestTimeoutOutOfRange => "test.request_timeout_out_of_range",
+        Reason::RefusalWaitOutOfRange => "test.refusal_wait_out_of_range",
+        Reason::QueryBeforeTooSmall => "test.query_before_too_small",
+        Reason::QueryLimitOutOfRange => "test.query_limit_out_of_range",
+        Reason::InvalidReturnTo => "test.invalid_return_to",
+        Reason::SignInUnavailable => "test.sign_in_unavailable",
+        Reason::SignInFailed => "test.sign_in_failed",
+        Reason::SignInExpired => "test.sign_in_expired",
+        Reason::SignInCancelled => "test.sign_in_cancelled",
+        Reason::AccountConflict => "test.account_conflict",
+        Reason::CrossOriginRequest => "test.cross_origin_request",
+        Reason::AccessTokenInvalid => "test.access_token_invalid",
+        Reason::ServiceAccountUnknown => "test.service_account_unknown",
+        Reason::PasswordLength => "test.password_length",
+        Reason::AccountNotFound => "test.account_not_found",
+        Reason::PersonIdInvalid => "test.person_id_invalid",
+        Reason::AccountNameInvalid => "test.account_name_invalid",
+        Reason::EmailInvalid => "test.email_invalid",
+        Reason::AccountExists => "test.account_exists",
+        Reason::SignInRefused => "test.sign_in_refused",
+        Reason::PersonNotFound => "test.person_not_found",
+        Reason::ClientIdInvalid => "test.client_id_invalid",
+        Reason::ClientIdReserved => "test.client_id_reserved",
+        Reason::ServiceAccountNameInvalid => "test.service_account_name_invalid",
+        Reason::ServiceAccountNotFound => "test.service_account_not_found",
+    }
+}
+
+/// The messages every test profile chooses, unless a test replaces them.
+fn messages_for_tests() -> Messages {
+    Messages {
+        base_language: "en",
+        packs: TEST_PACKS,
+        policy: TEST_PACK_POLICY,
+        refusal_key: test_refusal_key,
+    }
+}
+
 /// A profile for these tests alone, with every hardening option on and made-up values
 /// from each component's test policy. The values are not a recommendation; an application
 /// chooses its own.
@@ -122,6 +208,10 @@ impl Profile for TestProfile {
 
     fn own_policy(&self) -> String {
         String::new()
+    }
+
+    fn messages(&self) -> Messages {
+        messages_for_tests()
     }
 }
 
@@ -384,8 +474,9 @@ async fn administrators_switch_modules_off_and_lock_down() {
     assert_eq!(refused.code(), "module_switched_off");
     assert_eq!(
         refused.body["error"]["message"],
-        "The Greetings module is switched off: Counting the greetings"
+        "Test: module switched off (greetings, Greetings, Counting the greetings)."
     );
+    assert_eq!(refused.body["error"]["key"], "test.module_switched_off");
     assert_eq!(
         refused.body["error"]["parameters"],
         json!({
@@ -429,7 +520,15 @@ async fn administrators_switch_modules_off_and_lock_down() {
     assert_eq!(refusals.len(), 1, "{refusals:?}");
     assert_eq!(refusals[0]["actor_id"], "ben");
     assert_eq!(refusals[0]["action"], "POST /api/v1/greetings");
-    assert_eq!(refusals[0]["detail"]["code"], "module_switched_off");
+    // The refusal is recorded in the profile's words, as the member was shown it.
+    assert_eq!(
+        refusals[0]["detail"],
+        json!({
+            "code": "module_switched_off",
+            "key": "test.module_switched_off",
+            "message": "Test: module switched off (greetings, Greetings, Counting the greetings).",
+        })
+    );
     assert_eq!(refusals[0]["client_address"], "127.0.0.1");
 
     // Switched back on, then lockdown refuses every module while Trio's own routes stay.
@@ -458,7 +557,7 @@ async fn administrators_switch_modules_off_and_lock_down() {
     assert_eq!(refused.code(), "lockdown");
     assert_eq!(
         refused.body["error"]["message"],
-        "Lockdown is in force: Investigating an incident"
+        "Test: lockdown (Investigating an incident)."
     );
     assert_eq!(
         trio.get("/api/v1/greetings", &ada).await.status,
@@ -1516,6 +1615,7 @@ struct Custom {
     service: ServicePolicy,
     build_report: BuildReportAccess,
     own_policy: String,
+    messages: Messages,
 }
 
 impl Custom {
@@ -1532,6 +1632,7 @@ impl Custom {
             service: TestProfile.service_policy(),
             build_report: BuildReportAccess::Off,
             own_policy: String::new(),
+            messages: messages_for_tests(),
         }
     }
 }
@@ -1578,6 +1679,10 @@ impl Profile for Custom {
 
     fn own_policy(&self) -> String {
         self.own_policy.clone()
+    }
+
+    fn messages(&self) -> Messages {
+        self.messages
     }
 }
 
@@ -2102,6 +2207,10 @@ impl Profile for OwnCore {
     fn own_policy(&self) -> String {
         String::new()
     }
+
+    fn messages(&self) -> Messages {
+        messages_for_tests()
+    }
 }
 
 /// The tables of Trio's own components in `store`. `trio_storage.schemas`, which
@@ -2390,6 +2499,10 @@ impl Profile for Refusing {
     fn own_policy(&self) -> String {
         String::new()
     }
+
+    fn messages(&self) -> Messages {
+        messages_for_tests()
+    }
 }
 
 /// The variables of a service with this prefix, the storage variables `storage` (named
@@ -2660,6 +2773,13 @@ fn the_first_administrator_comes_from_the_command_line() {
         let router = trio::build(&local, application(), store.store(), config.sign_in)
             .await
             .unwrap();
+        // The command line and the service compute the same digest of the policy, the
+        // messages included: every start in the history holds it.
+        let digest = trio::policy_digest(&local);
+        let (owner, starts) = owner_and_starts(&store.store()).await;
+        assert_eq!(owner.as_deref(), Some(local.name()));
+        assert!(starts.len() >= 2, "{starts:?}");
+        assert!(starts.iter().all(|start| *start == digest), "{starts:?}");
         let signed_in = Call::new(Method::POST, "/auth/sign-in")
             .form(&[("person_id", "ada"), ("password", "a long password")])
             .send(&router)
@@ -3359,6 +3479,10 @@ impl Profile for Settled {
     fn own_policy(&self) -> String {
         String::new()
     }
+
+    fn messages(&self) -> Messages {
+        messages_for_tests()
+    }
 }
 
 #[test]
@@ -3551,6 +3675,10 @@ impl Profile for OwnReport {
 
     fn own_policy(&self) -> String {
         self.own_policy.to_owned()
+    }
+
+    fn messages(&self) -> Messages {
+        messages_for_tests()
     }
 }
 
@@ -3842,6 +3970,42 @@ fn the_policy_digest_follows_the_policy() {
                 ..Custom::new()
             },
         ),
+        (
+            "the base language",
+            Custom {
+                messages: Messages {
+                    base_language: "fr",
+                    ..messages_for_tests()
+                },
+                ..Custom::new()
+            },
+        ),
+        (
+            "the pack policy",
+            Custom {
+                messages: Messages {
+                    policy: PackPolicy {
+                        refuse_bidi_controls: false,
+                        ..TEST_PACK_POLICY
+                    },
+                    ..messages_for_tests()
+                },
+                ..Custom::new()
+            },
+        ),
+        (
+            "the refusal map",
+            Custom {
+                messages: Messages {
+                    refusal_key: |reason| match reason {
+                        Reason::Internal => "test.storage_unavailable",
+                        other => test_refusal_key(other),
+                    },
+                    ..messages_for_tests()
+                },
+                ..Custom::new()
+            },
+        ),
     ];
     for (what, profile) in &differing {
         assert_ne!(digest(&base), digest(profile), "{what}");
@@ -3883,7 +4047,15 @@ fn the_policy_digest_follows_the_policy() {
     assert_ne!(digest(&welcome), digest(&other));
     assert_ne!(digest(&welcome), digest(&release));
 
-    // The canonical text, pinned for a made-up profile.
+    // The canonical text, pinned for a made-up profile. The test map gives each reason
+    // its own name under `test.`, sorted by Trio's key.
+    let mut keys: Vec<&str> = Reason::ALL.iter().map(|reason| reason.key()).collect();
+    keys.sort_unstable();
+    let test_refusals = keys
+        .iter()
+        .map(|key| format!("({key:?}, {:?})", key.replace("trio.", "test.")))
+        .collect::<Vec<_>>()
+        .join(", ");
     let pinned = OwnReport {
         access: BuildReportAccess::Application,
         configuration: SEALED,
@@ -3910,11 +4082,15 @@ fn the_policy_digest_follows_the_policy() {
          service ServicePolicy { max_request_body_bytes: 3210, listen: AnyAddress, \
          forwarded_for: TrustedProxies }\n\
          build-report Application\n\
+         messages MessagesPolicy { base_language: \"en\", languages: [\"en\", \"fr\"], \
+         policy: PackPolicy { max_pack_bytes: 4096, max_text_chars: 120, max_name_chars: 30, \
+         max_language_chars: 20, refuse_bidi_controls: true }, refusals: [REFUSALS] }\n\
          own sha256:7e671e330d92a5d1ee71b8cbed51d26551d1aa7822308ad25e517661caee43d2\n"
+            .replace("REFUSALS", &test_refusals)
     );
     assert_eq!(
         trio::policy_digest(&pinned),
-        "sha256:f3bf73796903ce03acfc3a8992e408b151d80539d15ea8d805a022c7190964a7"
+        "sha256:f05b780163b9b07e454bf4b1ffb186e8780391ac37f03afc5fa8cc643e8eefd2"
     );
 }
 
@@ -4050,4 +4226,468 @@ async fn on_postgresql_the_build_report_names_the_adapter() {
         trio::policy_digest(&profile),
         trio::policy_digest(&on_embedded)
     );
+}
+
+// Messages: the profile's packs, its refusal map, and the layer that shows errors in its
+// words.
+
+/// A route of the greetings module that refuses with an application error of the test
+/// packs.
+async fn refused_greeting() -> ApiError {
+    ApiError::keyed(
+        StatusCode::CONFLICT,
+        "greeting_refused",
+        "test.greeting_refused",
+    )
+    .with("name", "Ada")
+}
+
+/// A route that sets its own message, under a key the test packs lack.
+async fn fixed_greeting() -> ApiError {
+    ApiError::keyed(StatusCode::CONFLICT, "greeting_fixed", "greetings.fixed")
+        .with_message("Fixed.")
+}
+
+/// A change only administrators may make, refused with one of Trio's reasons.
+async fn administrators_greeting(actor: Actor) -> Result<StatusCode, ApiError> {
+    actor.require_administrator()?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A 403 written by hand, without an `ApiError` in its extensions.
+async fn hand_made_refusal() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error": {
+            "code": "hand_made",
+            "key": "greetings.hand_made",
+            "message": "Made up by hand.",
+        }})),
+    )
+        .into_response()
+}
+
+/// The profile's text of a key, rendered through the localizer every request carries.
+async fn rendered(Extension(localizer): Extension<Arc<trio::Localizer>>) -> String {
+    let parameters = json!({"name": "Bea"});
+    localizer.catalog().render(
+        localizer.catalog().base_language(),
+        "test.greeting_refused",
+        parameters.as_object().unwrap(),
+    )
+}
+
+/// The greetings module with routes that answer errors of each kind.
+fn messages_application() -> App {
+    let routes = Router::new()
+        .route("/", get(list).post(send))
+        .route("/refused", get(refused_greeting))
+        .route("/fixed", get(fixed_greeting))
+        .route(
+            "/administrators",
+            axum::routing::post(administrators_greeting),
+        )
+        .route("/hand-made", axum::routing::post(hand_made_refusal))
+        .route("/rendered", get(rendered));
+    App::new()
+        .module(GREETINGS, routes)
+        .embedded_tables("greetings", &["greetings"])
+}
+
+/// Sends a GET with `cookie` and gives back the raw response.
+async fn raw_get(router: &Router, path: &str, cookie: &str) -> Response {
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::get(path)
+        .header("cookie", cookie)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    request.extensions_mut().insert(axum::extract::ConnectInfo(
+        "127.0.0.1:40000".parse::<SocketAddr>().unwrap(),
+    ));
+    router.clone().oneshot(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn errors_are_shown_in_the_profiles_words() {
+    let provider = FakeProvider::start().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let router = trio::build(
+        &TestProfile,
+        messages_application(),
+        store.store(),
+        signing_in(&provider),
+    )
+    .await
+    .unwrap();
+
+    // One of Trio's refusals takes the profile's key and text; the code stays Trio's.
+    let anonymous = Call::get("/api/v1/greetings").send(&router).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        anonymous.body,
+        json!({"error": {
+            "code": "unauthenticated",
+            "key": "test.unauthenticated",
+            "message": "Test: unauthenticated.",
+        }})
+    );
+
+    let ben = provider.sign_in(&router, &ben()).await.unwrap();
+    // An application error whose key the packs hold is rendered from them.
+    let refused = Call::get("/api/v1/greetings/refused")
+        .header("cookie", &ben)
+        .send(&router)
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    assert_eq!(
+        refused.body,
+        json!({"error": {
+            "code": "greeting_refused",
+            "key": "test.greeting_refused",
+            "message": "Test: Ada may not be greeted.",
+            "parameters": {"name": "Ada"},
+        }})
+    );
+    // One that sets its own message under a key the packs lack passes unchanged.
+    let fixed = Call::get("/api/v1/greetings/fixed")
+        .header("cookie", &ben)
+        .send(&router)
+        .await;
+    assert_eq!(fixed.status, StatusCode::CONFLICT);
+    assert_eq!(
+        fixed.body,
+        json!({"error": {
+            "code": "greeting_fixed",
+            "key": "greetings.fixed",
+            "message": "Fixed.",
+        }})
+    );
+    // axum's own 405 carries no ApiError and passes untouched.
+    let unrouted = Call::new(Method::PUT, "/api/v1/greetings")
+        .header("cookie", &ben)
+        .send(&router)
+        .await;
+    assert_eq!(unrouted.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(unrouted.body, json!(""));
+    // A handler renders the profile's texts through the localizer every request carries.
+    let text = Call::get("/api/v1/greetings/rendered")
+        .header("cookie", &ben)
+        .send(&router)
+        .await;
+    assert_eq!(text.body, json!("Test: Bea may not be greeted."));
+    // A parameter the profile's text leaves out is still carried.
+    let missing = Call::get("/api/v1/modules/nowhere")
+        .header("cookie", &ben)
+        .send(&router)
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.body["error"]["key"], "test.module_not_found");
+    assert_eq!(
+        missing.body["error"]["message"],
+        "Test: module not found (nowhere)."
+    );
+    assert_eq!(missing.body["error"]["parameters"]["module_id"], "nowhere");
+}
+
+#[tokio::test]
+async fn refusals_are_audited_in_the_profiles_words() {
+    let provider = FakeProvider::start().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let router = trio::build(
+        &TestProfile,
+        messages_application(),
+        store.store(),
+        signing_in(&provider),
+    )
+    .await
+    .unwrap();
+    let ben = provider.sign_in(&router, &ben()).await.unwrap();
+    for path in [
+        "/api/v1/greetings/administrators",
+        "/api/v1/greetings/hand-made",
+    ] {
+        let refused = Call::new(Method::POST, path)
+            .header("cookie", &ben)
+            .send(&router)
+            .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let refusals: Vec<Value> = store
+        .events()
+        .into_iter()
+        .map(|(_, event)| event)
+        .filter(|event| event["outcome"] == "refused")
+        .map(|event| json!([event["action"], event["detail"]]))
+        .collect();
+    assert_eq!(
+        refusals,
+        [
+            // The profile's key and text, as the member was shown them.
+            json!([
+                "POST /api/v1/greetings/administrators",
+                {
+                    "code": "administrators_only",
+                    "key": "test.administrators_only",
+                    "message": "Test: administrators only.",
+                }
+            ]),
+            // A refusal written by hand is read from its body, with its own code.
+            json!([
+                "POST /api/v1/greetings/hand-made",
+                {
+                    "code": "hand_made",
+                    "key": "greetings.hand_made",
+                    "message": "Made up by hand.",
+                }
+            ]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_localized_429_keeps_its_headers_and_parameters() {
+    let trio = trio().await;
+    let ada = trio.sign_in(&ada()).await;
+    let ben = trio.sign_in(&ben()).await;
+    trio.limits(&ada, 4, 1).await;
+    let first = trio.get("/api/v1/greetings", &ben).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let flooded = raw_get(&trio.router, "/api/v1/greetings", &ben).await;
+    assert_eq!(flooded.status(), StatusCode::TOO_MANY_REQUESTS);
+    let wait: u64 = flooded.headers()[RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let length = flooded
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .map(|value| value.to_str().unwrap().parse::<u64>().unwrap());
+    let hint = axum::body::HttpBody::size_hint(flooded.body()).exact();
+    let bytes = axum::body::to_bytes(flooded.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    // The body's length is the new body's, whether or not a header states it.
+    assert_eq!(hint, Some(bytes.len() as u64));
+    assert!(length.is_none_or(|length| length == bytes.len() as u64));
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body,
+        json!({"error": {
+            "code": "too_many_requests",
+            "key": "test.too_many_requests",
+            "message": format!("Test: too many requests ({wait})."),
+            "parameters": {"retry_after_seconds": wait},
+        }})
+    );
+}
+
+/// `json` as a pack source that lives as long as the test program.
+fn leaked(language: &'static str, json: String) -> PackSource {
+    PackSource {
+        language,
+        json: Box::leak(json.into_boxed_str()),
+    }
+}
+
+/// The test packs of `language`, as JSON, with `change` made to their texts.
+fn test_pack(language: &str, change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> String {
+    let json = match language {
+        "en" => include_str!("packs/en.json"),
+        _ => include_str!("packs/fr.json"),
+    };
+    let mut pack: Value = serde_json::from_str(json).unwrap();
+    change(pack["strings"].as_object_mut().unwrap());
+    serde_json::to_string(&pack).unwrap()
+}
+
+/// Core packs of English and French, each changed as given.
+fn core_packs(
+    english: impl FnOnce(&mut serde_json::Map<String, Value>),
+    french: impl FnOnce(&mut serde_json::Map<String, Value>),
+) -> &'static [PackSet] {
+    let packs = vec![
+        leaked("en", test_pack("en", english)),
+        leaked("fr", test_pack("fr", french)),
+    ];
+    Box::leak(Box::new([PackSet {
+        owner: Owner::Core,
+        packs: Box::leak(packs.into_boxed_slice()),
+    }]))
+}
+
+static GREETINGS_PACKS: &[PackSource] = &[
+    PackSource {
+        language: "en",
+        json: r#"{"language": "en", "name": "English", "direction": "ltr",
+                 "strings": {"greetings.hello": "Hello, {name}."}}"#,
+    },
+    PackSource {
+        language: "fr",
+        json: r#"{"language": "fr", "name": "Français", "direction": "ltr",
+                 "strings": {"greetings.hello": "Bonjour, {name}."}}"#,
+    },
+];
+
+#[test]
+fn messages_that_do_not_hold_together_are_refused() {
+    let keep = |_: &mut serde_json::Map<String, Value>| {};
+    let with = |messages: Messages| Custom {
+        messages,
+        ..Custom::new()
+    };
+    let cases = [
+        (
+            Messages {
+                refusal_key: |reason| match reason {
+                    Reason::Unauthenticated => "test.nowhere",
+                    other => test_refusal_key(other),
+                },
+                ..messages_for_tests()
+            },
+            "messages: Unauthenticated maps to test.nowhere, which the en pack lacks".to_owned(),
+        ),
+        (
+            Messages {
+                refusal_key: |reason| match reason {
+                    Reason::Unauthenticated => "test.too_many_requests",
+                    other => test_refusal_key(other),
+                },
+                ..messages_for_tests()
+            },
+            "messages: test.too_many_requests uses {retry_after_seconds}, which \
+             Unauthenticated does not give"
+                .to_owned(),
+        ),
+        (
+            Messages {
+                refusal_key: |reason| match reason {
+                    Reason::Unauthenticated => "trio.unauthenticated",
+                    other => test_refusal_key(other),
+                },
+                ..messages_for_tests()
+            },
+            "messages: Unauthenticated maps to trio.unauthenticated, in the trio namespace \
+             Trio keeps for itself"
+                .to_owned(),
+        ),
+        (
+            Messages {
+                packs: core_packs(
+                    |strings| {
+                        for index in 0..40 {
+                            strings.insert(
+                                format!("test.padding_{index}"),
+                                json!("Made-up padding to grow the pack."),
+                            );
+                        }
+                    },
+                    keep,
+                ),
+                ..messages_for_tests()
+            },
+            "messages: The pack is 4906 bytes, more than the 4096 allowed".to_owned(),
+        ),
+        (
+            Messages {
+                packs: core_packs(keep, |strings| {
+                    strings.remove("test.lockdown");
+                }),
+                ..messages_for_tests()
+            },
+            "messages: The pack for fr of the core is incomplete; missing: test.lockdown"
+                .to_owned(),
+        ),
+        (
+            Messages {
+                packs: Box::leak(Box::new([
+                    TEST_PACKS[0],
+                    PackSet {
+                        owner: Owner::Module("greetings"),
+                        packs: GREETINGS_PACKS,
+                    },
+                ])),
+                ..messages_for_tests()
+            },
+            "messages: module packs are declared by the modules".to_owned(),
+        ),
+        (
+            Messages {
+                base_language: "de",
+                ..messages_for_tests()
+            },
+            "messages: The languages of the core lack the base language".to_owned(),
+        ),
+        (
+            Messages {
+                packs: &[],
+                ..messages_for_tests()
+            },
+            "messages: the base language en has no pack".to_owned(),
+        ),
+    ];
+    for (messages, expected) in cases {
+        let profile = with(messages);
+        let error = trio::validate(&profile).unwrap_err();
+        assert!(error.contains(&expected), "{expected}: {error}");
+        // A start is refused with the same problem, before anything is written.
+        let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let started = runtime.block_on(trio::build(&profile, application(), store.store(), None));
+        let error = started.unwrap_err().to_string();
+        assert!(error.contains(&expected), "{expected}: {error}");
+    }
+    // The module set alone is fine to merge: only its place in the profile is refused.
+    let error = trio::validate(&with(Messages {
+        packs: Box::leak(Box::new([
+            TEST_PACKS[0],
+            PackSet {
+                owner: Owner::Module("greetings"),
+                packs: GREETINGS_PACKS,
+            },
+        ])),
+        ..messages_for_tests()
+    }))
+    .unwrap_err();
+    assert_eq!(error.matches("messages: ").count(), 1, "{error}");
+    // Two reasons may share a key, and a text may leave a parameter out.
+    let shared = with(Messages {
+        refusal_key: |reason| match reason {
+            Reason::QueryLimitOutOfRange => "test.query_before_too_small",
+            Reason::TooManyRequests => "test.unauthenticated",
+            other => test_refusal_key(other),
+        },
+        ..messages_for_tests()
+    });
+    assert_eq!(trio::validate(&shared), Ok(()));
+}
+
+#[test]
+fn the_test_packs_name_every_reason() {
+    let pack: Value = serde_json::from_str(include_str!("packs/en.json")).unwrap();
+    for reason in Reason::ALL {
+        let key = test_refusal_key(*reason);
+        assert_eq!(key, reason.key().replace("trio.", "test."));
+        assert!(pack["strings"].get(key).is_some(), "{key}");
+    }
+}
+
+#[test]
+fn the_templates_pack_names_every_reason() {
+    let pack =
+        trio::trio_i18n::parse_trusted(include_str!("../../../profiles/template/locales/en.json"))
+            .unwrap();
+    assert_eq!(pack.language, "en");
+    let expected: std::collections::BTreeSet<String> = Reason::ALL
+        .iter()
+        .map(|reason| reason.key().replace("trio.", "template."))
+        .collect();
+    let keys: std::collections::BTreeSet<String> = pack.strings.keys().cloned().collect();
+    assert_eq!(keys, expected);
+    for reason in Reason::ALL {
+        let text = &pack.strings[&reason.key().replace("trio.", "template.")];
+        for name in trio::trio_i18n::placeholders(text) {
+            assert!(reason.parameters().contains(&name), "{reason:?}: {name}");
+        }
+    }
 }

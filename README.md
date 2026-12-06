@@ -179,11 +179,23 @@ A profile implements [`trio::Profile`](crates/trio/src/lib.rs). Every method is 
 | `components` | Where the components around the modules come from: `Components::Trio` with `TrioComponents`, or `Components::Application { sign_in }` |
 | `service_policy` | A `ServicePolicy` |
 | `build_report` | Who reads the [build report](#build-report-and-policy-digest): `BuildReportAccess::Off`, `Administrators`, or `Application` |
+| `messages` | Its [messages](#messages-always-required-every-value-required): the base language, the core packs, the pack policy, and the refusal map, a `trio::Messages` |
 | `own_policy` | The application's own policy values as text, for the [policy digest](#build-report-and-policy-digest): whatever its own components and modules keep to beyond the policies it hands Trio, and the rule of its release check if it wants that in the digest, which leaves the check itself out. Trio hashes it and never shows it; `String::new()` for none |
 
 Its `main` is one line: `fn main() -> ExitCode { trio::main(MyProfile) }`.
 
 With `Components::Trio`, Trio builds sign-in and each hardening option turned on from the policies below, and refuses an application that adds components of its own. With `Components::Application`, the application adds its own components with `App::component`, and Trio adds none of its engines and creates none of their schemas, only the owner record and the start history; it adds only the build report extension, when the profile chooses `BuildReportAccess::Application`. Its `sign_in` names a way, `SignInKind::OpenIdConnect` or `SignInKind::LocalAccounts`, whose variables Trio reads and checks before it listens, lists in the help, and hands to `assemble` in `Assembly::sign_in`, for the application's own components; `None` reads no sign-in variable. Either way one component must authenticate requests, or the application refuses to start: nobody is served without signing in.
+
+### `Messages`: always required, every value required
+
+| Field | Meaning |
+|---|---|
+| `base_language` | The base language: every key has a text in it, and errors are shown in it, such as `"en"`. One of the packs must be in it |
+| `packs` | The application's core packs, `&'static [trio_i18n::PackSet]`, each set owned by `Owner::Core`, with a `PackSource` per language filled with `include_str!`. Modules declare their own packs; a module's set here is refused |
+| `policy` | The `PackPolicy` every pack is checked against when the service starts, as [message packs](#message-packs) describe |
+| `refusal_key` | `fn(trio_core::Reason) -> &'static str`: the key in the packs each of Trio's refusal reasons is shown under, outside the `trio` namespace. Its base text may show the reason's parameters and no other, and may leave any out; two reasons may share a key. A `match` naming every reason, with no wildcard arm, makes a reason a later Trio adds stop the build until it is mapped |
+
+`trio` re-exports `trio_i18n`, so a profile names the pack types as `trio::trio_i18n::PackSet` without a dependency of its own. The template ships `locales/en.json`, a pack with one `template.*` key per reason; `tools/check_template.sh` fills the base language with `"en"`, the pack policy with 54321 bytes, 400 and 60 characters, a tag of 20, and bidirectional controls allowed, and maps each reason to that pack's key. Those values are the check's own, not a recommendation.
 
 ### `TrioComponents`
 
@@ -234,8 +246,8 @@ The lengths in whole seconds, and the precision of a service account's last use,
 |---|---|
 | `events_per_read` | The most events one read of the audit trail returns, and what a read that asks for no number returns at most. At least one |
 | `max_target_chars` | The longest target an event keeps, in characters. A change with a longer target is refused; a refusal's target is cut to fit. Long enough for Trio's own targets: a person ID, with OpenID Connect a service account's client ID (255 characters), the profile's name, which each start's event names, and, with switches on, a module ID |
-| `max_detail_bytes` | The largest detail an event keeps, in bytes of JSON. A change with a larger detail is refused; a refusal's message is cut to the longest that fits. Large enough for Trio's own details: a refusal's code and message even when empty, a service account's name or a local account's name and email address, each start's two policy digests (`trio::START_DETAIL_BYTES`, 193 bytes), and, with switches or lockdown on, the longest reason |
-| `max_refusal_body_bytes` | The largest body of a 403 answer the audit trail reads for a refusal's code, key and message, in bytes. A larger body passes through unread. At least one |
+| `max_detail_bytes` | The largest detail an event keeps, in bytes of JSON. A change with a larger detail is refused; a refusal's message is cut to the longest that fits, then its key, then its code. Large enough for Trio's own details: a refusal's code, key and message even when empty, a service account's name or a local account's name and email address, each start's two policy digests (`trio::START_DETAIL_BYTES`, 193 bytes), and, with switches or lockdown on, the longest reason |
+| `max_refusal_body_bytes` | The largest body of a 403 answer the audit trail reads for a refusal's code, key and message, in bytes, when the answer does not carry its `ApiError`, as a 403 an application writes by hand. A larger body passes through unread. An answer carrying its `ApiError` is recorded from it, in the profile's words. At least one |
 
 ### `LimitPolicy`: with request limits on, every value required
 
@@ -432,10 +444,11 @@ storage <Profile::storage>
 components <Profile::components>
 service <Profile::service_policy>
 build-report <Profile::build_report>
+messages <Profile::messages without its texts>
 own <the digest of Profile::own_policy>
 ```
 
-Every start appends the policy digest to the storage's start history and logs it, and, with the audit trail on, records it in the `trio.start` event beside the previous start's, so a changed policy shows from one start to the next. Each policy is written as its `Debug` text, every line ends with a newline, and the application's own policy enters through its digest, so it is never shown. The profile's release check is a function, not a value, and is not covered: the declarations' digest says only whether sealing is on, so two profiles that differ only in their release check have the same policy digest. An application that wants its release rule in the digest writes it into `own_policy`. Trio's revision is code, not policy, and stays out. So do the modules: the text depends on the profile alone, so every command of a program, `add-administrator` too, computes the same digest, and the Cargo features, which choose the code built in, are in it.
+Every start appends the policy digest to the storage's start history and logs it, and, with the audit trail on, records it in the `trio.start` event beside the previous start's, so a changed policy shows from one start to the next. Each policy is written as its `Debug` text, every line ends with a newline, and the application's own policy enters through its digest, so it is never shown. The profile's release check is a function, not a value, and is not covered: the declarations' digest says only whether sealing is on, so two profiles that differ only in their release check have the same policy digest. An application that wants its release rule in the digest writes it into `own_policy`. The messages enter as the base language, the languages of the core packs, sorted, the pack policy, and each reason's key beside the profile's key it maps to, sorted by the reason's key; the packs' texts stay out, so no catalog is merged to compute the digest. Trio's revision is code, not policy, and stays out. So do the modules: the text depends on the profile alone, so every command of a program, `add-administrator` too, computes the same digest, and the Cargo features, which choose the code built in, are in it.
 
 ## Endpoints
 
@@ -483,6 +496,10 @@ use trio_core::ApiError;
 let refused = ApiError::keyed(StatusCode::CONFLICT, "greeting_taken", "greetings.taken")
     .with("name", "Ada");
 ```
+
+### Localized errors
+
+A service built from a profile answers in the profile's words. Its packs are merged into one catalog when the profile is checked at build, the service keeps that catalog for its life, and an outermost layer, outside every component's and inside only the body limit, does two things. Every request carries the profile's `trio::Localizer` as `axum::Extension<Arc<trio::Localizer>>`, so a handler can render the profile's texts. Every answer that carries its `ApiError` in its extensions, as `ApiError`'s `IntoResponse` leaves it, is written again: a refusal with a reason under the key the profile's `refusal_key` maps it to, and an error built with `ApiError::keyed` under its own key when the packs hold it, each rendered in the base language with the error's parameters. The status, the code, the parameters, and every header, `Retry-After` included, are kept; `Content-Length` is dropped for the new body. An error whose key the packs do not hold, such as one whose message the application set with `ApiError::with_message`, passes unchanged, and so does every answer without an `ApiError`: axum's own rejections, such as a 405, and JSON an application writes by hand. With the audit trail on, a refused change is recorded with the key and the text the caller was shown. The new body is plain JSON and the layer keeps every other header, so an application layer that encodes the bodies of errors, such as compression, must sit outside the built router.
 
 ### Refusal reasons
 
@@ -552,7 +569,7 @@ tools/check_template.sh
 
 Most tests keep their records in an in-memory database of the embedded adapter. The PostgreSQL adapter's own tests, and the one end-to-end test on it, read `TRIO_TEST_DATABASE_URL`, such as `postgres://trio:trio@127.0.0.1:5432/postgres`, and fail without it; each creates a fresh database and drops it afterwards. Tests sign people in against an in-process OpenID Connect provider, so no Keycloak is needed. The `testing` feature of `trio-postgres` also offers schema checks an application's tests can run on any pool: the schemas and tables a database holds, the tables a scope column does not keep apart under row-level security, the tables a trigger is missing from, and the schemas a schema refers to. The tests use made-up policy values, defined only in test code, behind `cfg(test)` or the engines' `testing` feature; they are not a recommendation, and no profile assembled from them ships.
 
-`tools/check_template.sh` checks that the template profile's lockfile matches the workspace's, that the template stops the build at every blank, first in `src/configuration.rs`, which `build.rs` compiles before the program, then in `src/main.rs`, and that two copies with every blank filled build and hold together: one on PostgreSQL with OpenID Connect and every hardening option on, its configuration sealed for a release, the build report served to administrators, and a policy of its own, and one on the embedded adapter with local accounts and every hardening option off, which refuses a seal file, with the build report off and no policy of its own. On the sealed copy it checks that the build refuses to go without a seal file, with a relative path to one, or with one it cannot read, and refuses a sealed secret without repeating its value, a release seal without a setting a release must seal, and a release seal the profile's check refuses; that `--version` and the help show the seal; that the program refuses to start while a sealed variable or an unknown one is set; and that rebuilding notices a rewritten seal file and another seal file. After changing `Cargo.lock`, refresh the template's with `tools/check_template.sh --update-lock`.
+`tools/check_template.sh` checks that the template profile's lockfile matches the workspace's, that the template stops the build at every blank, first in `src/configuration.rs`, which `build.rs` compiles before the program, then in `src/main.rs`, and that two copies with every blank filled build and hold together: one on PostgreSQL with OpenID Connect and every hardening option on, its configuration sealed for a release, the build report served to administrators, and a policy of its own, and one on the embedded adapter with local accounts and every hardening option off, which refuses a seal file, with the build report off and no policy of its own. Both take their messages from the template's pack, with every refusal reason mapped. On the sealed copy it checks that the build refuses to go without a seal file, with a relative path to one, or with one it cannot read, and refuses a sealed secret without repeating its value, a release seal without a setting a release must seal, and a release seal the profile's check refuses; that `--version` and the help show the seal; that the program refuses to start while a sealed variable or an unknown one is set; and that rebuilding notices a rewritten seal file and another seal file. After changing `Cargo.lock`, refresh the template's with `tools/check_template.sh --update-lock`.
 
 Tests never configure the application through the process environment: they build a `trio::Variables` with `Variables::from_iter`. Only `trio::main` reads the process environment, and a test checks that no other source does, beside the build step and the PostgreSQL tests' `TRIO_TEST_DATABASE_URL`.
 

@@ -3,6 +3,7 @@
 
 use std::{
     net::{IpAddr, Ipv6Addr},
+    sync::Arc,
     time::Duration,
 };
 
@@ -14,8 +15,8 @@ use axum::{
 };
 use trio_audit::Refusal;
 use trio_core::{
-    Actor, ApiError, Catalog, LIVENESS_PATH, Module, Reason, carries_credential, client_address,
-    tries_password,
+    Actor, ApiError, Catalog, LIVENESS_PATH, Localizer, Module, Reason, carries_credential,
+    client_address, tries_password,
 };
 
 use crate::{Guard, InForce, buckets::retry_after};
@@ -213,6 +214,11 @@ pub(crate) async fn switch(
         "refused a request to a switched-off module"
     );
     if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        // Recorded in the profile's words, as the caller is shown it.
+        let shown = match request.extensions().get::<Arc<Localizer>>() {
+            Some(localizer) => localizer.localize(&error),
+            None => error.clone(),
+        };
         guard
             .audit()
             .record_refusal(
@@ -221,8 +227,9 @@ pub(crate) async fn switch(
                 Refusal {
                     action: &action(method, path),
                     target: None,
-                    code: error.code,
-                    message: &error.message,
+                    code: shown.code,
+                    key: Some(&shown.key),
+                    message: &shown.message,
                 },
             )
             .await;

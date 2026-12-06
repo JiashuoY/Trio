@@ -2526,6 +2526,7 @@ dependencies = [
  "trio-core",
  "trio-embedded",
  "trio-guard",
+ "trio-i18n",
  "trio-identity",
  "trio-postgres",
  "trio-settings",
