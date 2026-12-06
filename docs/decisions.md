@@ -7,7 +7,8 @@ The rules Trio is built by. Change this page in the same pull request that chang
 - **What Trio is.** Trio is a business management software written in Rust.
 - **Rules are modules.** Trio itself holds what every business needs to run its modules: the module boundary, running modules together in one service, the module catalog, and the checks that modules fit. A business's own rules, their data, and how it tracks them are written as modules on top of Trio.
 - **The core and its hardening options.** Trio also holds the generic core every deployment runs behind, sign-in, roles, sessions, and storage, and hardening options around it, each of which a profile turns on or leaves off: the audit trail, request limits, module switches, lockdown, unknown-variable refusal, and sealed configuration. It holds no business functions. Application-specific identifiers, per-application authorization, and anything else specific to one application stay with that application.
-- **Trio names no application.** Nothing in Trio names, describes, or carries the rules of any one application built on it.
+- **Trio names no application.** Nothing in Trio names, describes, or carries the rules of any one application built on it. Its issues, pull requests, and commits name none either.
+- **A plain description.** The README holds only the line "Trio is a business management software written in Rust.", Usage, Build, Contributing, and License. Reference material lives in `docs/reference.md`. Nothing describes Trio with taglines or selling words: crate descriptions, crate docs, these pages, and the repository description state plain facts.
 - **Pre-alpha.** No backward compatibility before 1.0: interfaces may change in any commit.
 
 ## Profiles and policy
@@ -130,3 +131,9 @@ One Cargo workspace with a committed lockfile, the toolchain pinned in `rust-too
 - **A light settings crate.** `trio-settings` depends only on `std` and `sha2`, so a profile's build script compiles it quickly; `toml` comes only with its `build` feature, which only build scripts turn on, and its `testing` feature makes build stamps for tests. It depends on no other Trio crate.
 - **A light message-packs crate.** `trio-i18n` depends only on `serde` and `serde_json`, with no async runtime and no storage, so it also builds for `wasm32-unknown-unknown`, which CI checks. It depends on no other Trio crate.
 - **Dependency rule.** `trio-audit` depends only on `trio-core`. `trio-identity` and `trio-guard` may depend on `trio-audit`, to record events in their own transactions, and never on each other; the guard learns who is acting only through `trio_core::Actor`. The storage adapters depend on the engines whose storage traits they implement, and no engine depends on an adapter. Any crate may depend on `trio-settings`, for the names of Trio's own variables, as `trio-identity` and `trio` do. Only `trio` composes them.
+
+## Delivery
+
+- **Merge when green.** A pull request is merged with `tools/merge_when_green.sh`, which waits for every check run on the head commit, including the Rust workspace checks and the DCO check, refuses when one fails or the head has moved, and squash-merges with the expected head.
+- **Tests are not cut to pass.** A bug fix comes with a test seen failing without the fix. A feature pull request never deletes, weakens, ignores, or skips a test; removing tests is a pull request of its own that lists each one.
+- **Agent settings.** `.claude/settings.json` denies reading secret files, force-pushing, and merging around the script, and runs `tools/stop_check.sh`, the format check, before an agent stops. Other agents run the same script.
