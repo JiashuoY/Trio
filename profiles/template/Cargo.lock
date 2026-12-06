@@ -2554,6 +2554,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "trio-i18n",
 ]
 
 [[package]]
@@ -2583,6 +2584,14 @@ dependencies = [
  "tracing",
  "trio-audit",
  "trio-core",
+]
+
+[[package]]
+name = "trio-i18n"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

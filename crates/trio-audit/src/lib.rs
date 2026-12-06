@@ -38,8 +38,8 @@ use http_body::{Frame, SizeHint};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use trio_core::{
-    Actor, ActorKind, ApiError, Catalog, Component, Schema, Stage, StorageError, StorageFuture,
-    Store, Transaction, client_address,
+    Actor, ActorKind, ApiError, Catalog, Component, Reason, Schema, Stage, StorageError,
+    StorageFuture, Store, Transaction, client_address,
 };
 
 mod policy;
@@ -459,7 +459,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Audit {
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         parts.extensions.get::<Audit>().cloned().ok_or_else(|| {
             tracing::error!("a handler asked for the audit trail, but the service has none");
-            ApiError::internal()
+            ApiError::refused(Reason::Internal)
         })
     }
 }
@@ -680,10 +680,6 @@ struct EventFilter {
     limit: Option<i64>,
 }
 
-fn invalid_query(message: impl Into<String>) -> ApiError {
-    ApiError::bad_request("invalid_query", message)
-}
-
 /// Lists events newest first, for administrators.
 async fn list_events(
     actor: Actor,
@@ -691,28 +687,26 @@ async fn list_events(
     query: Result<Query<EventFilter>, QueryRejection>,
 ) -> Result<Json<Vec<StoredEvent>>, ApiError> {
     actor.require_administrator()?;
-    let Query(filter) =
-        query.map_err(|rejection| invalid_query(format!("{}.", rejection.body_text())))?;
+    let Query(filter) = query.map_err(|rejection| {
+        ApiError::refused(Reason::InvalidQuery).with("detail", rejection.body_text())
+    })?;
     if filter.before.is_some_and(|before| before < 1) {
-        return Err(invalid_query("before must be a position of at least 1."));
+        return Err(ApiError::refused(Reason::QueryBeforeTooSmall));
     }
     let events_per_read = audit
         .policy()
-        .ok_or_else(ApiError::internal)?
+        .ok_or_else(|| ApiError::refused(Reason::Internal))?
         .events_per_read;
     let limit = filter.limit.unwrap_or(i64::from(events_per_read));
     let Some(limit) = u32::try_from(limit)
         .ok()
         .filter(|limit| (1..=events_per_read).contains(limit))
     else {
-        return Err(
-            invalid_query(format!("limit must be between 1 and {events_per_read}."))
-                .with_detail("max", events_per_read),
-        );
+        return Err(ApiError::refused(Reason::QueryLimitOutOfRange).with("max", events_per_read));
     };
     let events = audit
         .store()
-        .ok_or_else(ApiError::internal)?
+        .ok_or_else(|| ApiError::refused(Reason::Internal))?
         .events(&EventQuery {
             actor_id: filter.actor_id,
             target: filter.target,

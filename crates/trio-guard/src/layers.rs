@@ -14,7 +14,7 @@ use axum::{
 };
 use trio_audit::Refusal;
 use trio_core::{
-    Actor, ApiError, Catalog, LIVENESS_PATH, Module, carries_credential, client_address,
+    Actor, ApiError, Catalog, LIVENESS_PATH, Module, Reason, carries_credential, client_address,
     tries_password,
 };
 
@@ -43,13 +43,9 @@ fn address_text(address: Option<IpAddr>, prefix_bits: u8) -> String {
 fn too_many_requests(client: &str, wait: Duration) -> Response {
     let seconds = retry_after(wait);
     tracing::warn!(client, seconds, "refused a request over the rate limit");
-    let mut response = ApiError::new(
-        StatusCode::TOO_MANY_REQUESTS,
-        "too_many_requests",
-        format!("Too many requests; try again in {seconds} seconds."),
-    )
-    .with_detail("retry_after_seconds", seconds)
-    .into_response();
+    let mut response = ApiError::refused(Reason::TooManyRequests)
+        .with("retry_after_seconds", seconds)
+        .into_response();
     response
         .headers_mut()
         .insert(RETRY_AFTER, HeaderValue::from(seconds));
@@ -122,13 +118,9 @@ pub(crate) async fn limit(State(guard): State<Guard>, request: Request, next: Ne
         Err(_) => {
             let seconds = timeout.as_secs();
             tracing::warn!(path, seconds, "a request ran past the timeout");
-            ApiError::new(
-                StatusCode::REQUEST_TIMEOUT,
-                "request_timed_out",
-                format!("The request took longer than {seconds} seconds and was stopped."),
-            )
-            .with_detail("timeout_seconds", seconds)
-            .into_response()
+            ApiError::refused(Reason::RequestTimedOut)
+                .with("timeout_seconds", seconds)
+                .into_response()
         }
     }
 }
@@ -169,18 +161,13 @@ impl InForce {
     /// Why a request to `module` is refused to everyone but administrators, if it is.
     pub(crate) fn refusal(&self, module: &Module) -> Option<ApiError> {
         if let Some(reason) = &self.lockdown {
-            return Some(
-                ApiError::forbidden("lockdown", format!("Lockdown is in force: {reason}"))
-                    .with_detail("reason", reason),
-            );
+            return Some(ApiError::refused(Reason::Lockdown).with("reason", reason));
         }
         self.off.get(module.id).map(|reason| {
-            ApiError::forbidden(
-                "module_switched_off",
-                format!("The {} module is switched off: {reason}", module.name),
-            )
-            .with_detail("module_id", module.id)
-            .with_detail("reason", reason)
+            ApiError::refused(Reason::ModuleSwitchedOff)
+                .with("module_id", module.id)
+                .with("module_name", module.name)
+                .with("reason", reason)
         })
     }
 }

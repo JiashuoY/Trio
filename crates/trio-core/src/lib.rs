@@ -26,6 +26,7 @@ pub mod component;
 pub mod error;
 pub mod module;
 pub mod owner;
+pub mod reason;
 pub mod storage;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -42,6 +43,7 @@ pub use component::{Component, Stage, StartFuture};
 pub use error::{ApiError, Payload};
 pub use module::{MAX_MODULE_ID_CHARS, Module, Status};
 pub use owner::{OwnerStore, Ownership, claim_problem, owner_refusal};
+pub use reason::Reason;
 pub use storage::{
     Adapter, Schema, StorageError, StorageFuture, Store, Transaction, downcast, utc_text,
     valid_schema_name, valid_table_name,

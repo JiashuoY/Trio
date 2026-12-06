@@ -11,7 +11,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use trio_audit::Change;
-use trio_core::{Actor, ActorKind, ApiError, ClientAddress, Payload, Role};
+use trio_core::{Actor, ActorKind, ApiError, ClientAddress, Payload, Reason, Role};
 
 use crate::{
     Identity,
@@ -84,11 +84,7 @@ pub(crate) async fn revoke(
     .await
     .map_err(stored)?
     else {
-        return Err(ApiError::not_found(
-            "person_not_found",
-            "Nobody with this person ID has signed in.",
-        )
-        .with_detail("person_id", &person_id));
+        return Err(ApiError::refused(Reason::PersonNotFound).with("person_id", &person_id));
     };
     transaction.commit().await.map_err(stored)?;
     tracing::info!(%person_id, revoked, by = %actor.id, "revoked sessions");
@@ -146,19 +142,13 @@ pub(crate) struct ServiceAccountInput {
 
 fn check_client_id(identity: &Identity, client_id: &str) -> Result<(), ApiError> {
     if !valid_client_id(client_id) {
-        return Err(ApiError::bad_request(
-            "client_id_invalid",
-            "A client ID is 1 to 255 printable ASCII characters.",
-        ));
+        return Err(ApiError::refused(Reason::ClientIdInvalid));
     }
     let own = identity
         .oidc()
         .is_some_and(|oidc| oidc.provider.config.client_id == client_id);
     if own {
-        return Err(ApiError::bad_request(
-            "client_id_reserved",
-            "Trio's own client cannot be a service account.",
-        ));
+        return Err(ApiError::refused(Reason::ClientIdReserved));
     }
     Ok(())
 }
@@ -175,10 +165,7 @@ pub(crate) async fn put_service_account(
     check_client_id(&identity, &client_id)?;
     let name = input.name.trim();
     if !plain_text(name, MAX_NAME_CHARS) {
-        return Err(ApiError::bad_request(
-            "service_account_name_invalid",
-            "A service account's name is 1 to 200 characters without control characters.",
-        ));
+        return Err(ApiError::refused(Reason::ServiceAccountNameInvalid));
     }
     let mut transaction = identity.store().begin().await.map_err(stored)?;
     let account = identity
@@ -221,11 +208,7 @@ pub(crate) async fn delete_service_account(
         .await
         .map_err(stored)?;
     let Some(name) = removed else {
-        return Err(ApiError::not_found(
-            "service_account_not_found",
-            "No service account has this client ID.",
-        )
-        .with_detail("client_id", &client_id));
+        return Err(ApiError::refused(Reason::ServiceAccountNotFound).with("client_id", &client_id));
     };
     identity
         .audit()

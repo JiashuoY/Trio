@@ -235,7 +235,7 @@ The lengths in whole seconds, and the precision of a service account's last use,
 | `events_per_read` | The most events one read of the audit trail returns, and what a read that asks for no number returns at most. At least one |
 | `max_target_chars` | The longest target an event keeps, in characters. A change with a longer target is refused; a refusal's target is cut to fit. Long enough for Trio's own targets: a person ID, with OpenID Connect a service account's client ID (255 characters), the profile's name, which each start's event names, and, with switches on, a module ID |
 | `max_detail_bytes` | The largest detail an event keeps, in bytes of JSON. A change with a larger detail is refused; a refusal's message is cut to the longest that fits. Large enough for Trio's own details: a refusal's code and message even when empty, a service account's name or a local account's name and email address, each start's two policy digests (`trio::START_DETAIL_BYTES`, 193 bytes), and, with switches or lockdown on, the longest reason |
-| `max_refusal_body_bytes` | The largest body of a 403 answer the audit trail reads for its code and message, in bytes. A larger body passes through unread. At least one |
+| `max_refusal_body_bytes` | The largest body of a 403 answer the audit trail reads for a refusal's code, key and message, in bytes. A larger body passes through unread. At least one |
 
 ### `LimitPolicy`: with request limits on, every value required
 
@@ -462,11 +462,76 @@ Every start appends the policy digest to the storage's start history and logs it
 | `GET /api/v1/trio/build` | administrators | The [build report](#build-report-and-policy-digest); served when the profile chooses `BuildReportAccess::Administrators` |
 | each module's prefix | signed in | That module's routes |
 
-Errors share one JSON envelope with a stable machine code and an English message:
+Errors share one JSON envelope with a stable machine code, a message key, a message, and the parameters the message was rendered with; `parameters` is left out when empty:
 
 ```json
-{"error": {"code": "module_switched_off", "message": "The Greetings module is switched off: Counting stock", "details": {"module_id": "greetings", "reason": "Counting stock"}}}
+{"error":{"code":"module_not_found","key":"trio.module_not_found","message":"No module has the ID x.","parameters":{"module_id":"x"}}}
 ```
+
+A switched-off module answers:
+
+```json
+{"error": {"code": "module_switched_off", "key": "trio.module_switched_off", "message": "The Greetings module is switched off: Counting stock", "parameters": {"module_id": "greetings", "module_name": "Greetings", "reason": "Counting stock"}}}
+```
+
+Trio's own refusals are typed reasons, `trio_core::Reason`, with `trio.*` keys and English texts in Trio's own pack, `crates/trio-core/packs/en.json`. Codes may repeat; keys never do. An application's own errors use `ApiError::keyed` with a key in the application's packs:
+
+```rust
+use axum::http::StatusCode;
+use trio_core::ApiError;
+
+let refused = ApiError::keyed(StatusCode::CONFLICT, "greeting_taken", "greetings.taken")
+    .with("name", "Ada");
+```
+
+### Refusal reasons
+
+| Code | Status | Key | Parameters |
+|---|---|---|---|
+| `unauthenticated` | 401 | `trio.unauthenticated` | - |
+| `administrators_only` | 403 | `trio.administrators_only` | - |
+| `not_found` | 404 | `trio.nothing_served` | - |
+| `module_not_found` | 404 | `trio.module_not_found` | `module_id` |
+| `internal_error` | 500 | `trio.internal` | - |
+| `storage_error` | 500 | `trio.storage_unavailable` | - |
+| `unsupported_media_type` | 415 | `trio.unsupported_media_type` | - |
+| `body_too_large` | 413 | `trio.body_too_large` | - |
+| `invalid_body` | 400 | `trio.invalid_body` | `detail` |
+| `invalid_query` | 400 | `trio.invalid_query` | `detail` |
+| `invalid_form` | 400 | `trio.invalid_form` | `detail` |
+| `too_many_requests` | 429 | `trio.too_many_requests` | `retry_after_seconds` |
+| `request_timed_out` | 408 | `trio.request_timed_out` | `timeout_seconds` |
+| `lockdown` | 403 | `trio.lockdown` | `reason` |
+| `module_switched_off` | 403 | `trio.module_switched_off` | `module_id`, `module_name`, `reason` |
+| `module_planned` | 409 | `trio.module_planned` | `module_id`, `module_name` |
+| `reason_required` | 400 | `trio.reason_required` | - |
+| `reason_too_long` | 400 | `trio.reason_too_long` | `max` |
+| `requests_per_minute_out_of_range` | 400 | `trio.requests_per_minute_out_of_range` | `max` |
+| `request_timeout_out_of_range` | 400 | `trio.request_timeout_out_of_range` | `max` |
+| `refusal_wait_out_of_range` | 400 | `trio.refusal_wait_out_of_range` | `max` |
+| `invalid_query` | 400 | `trio.query_before_too_small` | - |
+| `invalid_query` | 400 | `trio.query_limit_out_of_range` | `max` |
+| `invalid_return_to` | 400 | `trio.invalid_return_to` | `max` |
+| `sign_in_unavailable` | 503 | `trio.sign_in_unavailable` | - |
+| `sign_in_failed` | 400 | `trio.sign_in_failed` | - |
+| `sign_in_expired` | 400 | `trio.sign_in_expired` | - |
+| `sign_in_cancelled` | 403 | `trio.sign_in_cancelled` | - |
+| `account_conflict` | 409 | `trio.account_conflict` | - |
+| `cross_origin_request` | 403 | `trio.cross_origin_request` | - |
+| `access_token_invalid` | 401 | `trio.access_token_invalid` | - |
+| `service_account_unknown` | 403 | `trio.service_account_unknown` | - |
+| `password_length` | 400 | `trio.password_length` | `min`, `max` |
+| `account_not_found` | 404 | `trio.account_not_found` | `person_id` |
+| `person_id_invalid` | 400 | `trio.person_id_invalid` | - |
+| `account_name_invalid` | 400 | `trio.account_name_invalid` | - |
+| `email_invalid` | 400 | `trio.email_invalid` | - |
+| `account_exists` | 409 | `trio.account_exists` | `person_id` |
+| `sign_in_refused` | 401 | `trio.sign_in_refused` | - |
+| `person_not_found` | 404 | `trio.person_not_found` | `person_id` |
+| `client_id_invalid` | 400 | `trio.client_id_invalid` | - |
+| `client_id_reserved` | 400 | `trio.client_id_reserved` | - |
+| `service_account_name_invalid` | 400 | `trio.service_account_name_invalid` | - |
+| `service_account_not_found` | 404 | `trio.service_account_not_found` | `client_id` |
 
 ## Develop
 

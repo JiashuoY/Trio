@@ -146,8 +146,8 @@ const AUDIT: Option<AuditPolicy> = Some(AuditPolicy {
     // details Trio records itself, such as the longest switch reason below, and at
     // least trio::START_DETAIL_BYTES, the policy digests of each start's event.
     max_detail_bytes: compile_error!("choose the largest audit event detail, in bytes"),
-    // The largest body of a 403 answer the audit trail reads for its code and message,
-    // in bytes. A larger body passes through unread. At least one.
+    // The largest body of a 403 answer the audit trail reads for a refusal's code, key
+    // and message, in bytes. A larger body passes through unread. At least one.
     max_refusal_body_bytes: compile_error!("choose the largest refusal body the audit reads"),
 });
 

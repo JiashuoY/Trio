@@ -25,6 +25,7 @@ use crate::{
     app::{Catalog, is_public},
     component::{Component, Stage},
     error::ApiError,
+    reason::Reason,
     storage::{Adapter, Schema, StorageError, StorageFuture, Store, Transaction},
 };
 
@@ -215,16 +216,11 @@ fn test_actor(value: &str) -> Option<Actor> {
 async fn test_authenticate(mut request: Request, next: Next) -> Response {
     if let Some(value) = request.headers().get(header::AUTHORIZATION) {
         let Some(actor) = value.to_str().ok().and_then(test_actor) else {
-            return ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "access_token_invalid",
-                "The access token is not valid.",
-            )
-            .into_response();
+            return ApiError::refused(Reason::AccessTokenInvalid).into_response();
         };
         request.extensions_mut().insert(actor);
     } else if !is_public(request.uri().path()) {
-        return ApiError::unauthenticated().into_response();
+        return ApiError::refused(Reason::Unauthenticated).into_response();
     }
     next.run(request).await
 }

@@ -473,7 +473,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Postgres {
                 adapter = store.name(),
                 "a handler asked for PostgreSQL, but the store is kept by another adapter"
             );
-            ApiError::internal()
+            ApiError::refused(trio_core::Reason::Internal)
         })
     }
 }

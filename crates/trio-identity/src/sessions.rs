@@ -12,7 +12,7 @@ use std::net::IpAddr;
 use axum::{
     Json,
     extract::{Query, Request, State, rejection::QueryRejection},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
 };
@@ -20,8 +20,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use trio_audit::Change;
 use trio_core::{
-    Actor, ActorKind, ApiError, ClientAddress, LIVENESS_PATH, Role, SESSION_COOKIE, StorageError,
-    Transaction, cookie, is_public,
+    Actor, ActorKind, ApiError, ClientAddress, LIVENESS_PATH, Reason, Role, SESSION_COOKIE,
+    StorageError, Transaction, cookie, is_public,
 };
 
 use crate::{
@@ -97,14 +97,7 @@ pub(crate) fn set_cookie(
 
 /// Refuses a page sign-in may not return to.
 pub(crate) fn return_to_refused(max_chars: usize) -> ApiError {
-    ApiError::bad_request(
-        "invalid_return_to",
-        format!(
-            "return_to must be a path of this application outside /auth/, of at most \
-             {max_chars} characters."
-        ),
-    )
-    .with_detail("max", max_chars)
+    ApiError::refused(Reason::InvalidReturnTo).with("max", max_chars)
 }
 
 pub(crate) fn with_cookies(response: impl IntoResponse, cookies: &[String]) -> Response {
@@ -118,22 +111,15 @@ pub(crate) fn with_cookies(response: impl IntoResponse, cookies: &[String]) -> R
 }
 
 fn unavailable() -> ApiError {
-    ApiError::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "sign_in_unavailable",
-        "Sign-in is unavailable right now; try again shortly.",
-    )
+    ApiError::refused(Reason::SignInUnavailable)
 }
 
 fn sign_in_failed() -> ApiError {
-    ApiError::bad_request("sign_in_failed", "Sign-in did not finish; start again.")
+    ApiError::refused(Reason::SignInFailed)
 }
 
 fn sign_in_expired() -> ApiError {
-    ApiError::bad_request(
-        "sign_in_expired",
-        "The sign-in attempt has expired or belongs to another browser; start again.",
-    )
+    ApiError::refused(Reason::SignInExpired)
 }
 
 #[derive(Deserialize)]
@@ -148,10 +134,7 @@ pub(crate) async fn sign_in(
     query: Result<Query<SignInQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Query(query) = query.map_err(|rejection| {
-        ApiError::bad_request(
-            "invalid_query",
-            format!("The query string is not valid: {}.", rejection.body_text()),
-        )
+        ApiError::refused(Reason::InvalidQuery).with("detail", rejection.body_text())
     })?;
     let return_to = query
         .return_to
@@ -160,7 +143,9 @@ pub(crate) async fn sign_in(
     if !valid_return_to(&return_to, max_chars) {
         return Err(return_to_refused(max_chars));
     }
-    let oidc = identity.oidc().ok_or_else(ApiError::internal)?;
+    let oidc = identity
+        .oidc()
+        .ok_or_else(|| ApiError::refused(Reason::Internal))?;
     let provider = &oidc.provider;
     let started = async {
         let attempt = Attempt::new()?;
@@ -247,7 +232,7 @@ async fn finish(
     if let Some(error) = answer.error {
         tracing::info!(%error, "the provider ended the sign-in");
         return Err(if error == "access_denied" {
-            ApiError::forbidden("sign_in_cancelled", "Sign-in was cancelled.")
+            ApiError::refused(Reason::SignInCancelled)
         } else {
             sign_in_failed()
         });
@@ -260,7 +245,9 @@ async fn finish(
         tracing::warn!("a sign-in answer arrived without its attempt cookie");
         return Err(sign_in_expired());
     }
-    let oidc = identity.oidc().ok_or_else(ApiError::internal)?;
+    let oidc = identity
+        .oidc()
+        .ok_or_else(|| ApiError::refused(Reason::Internal))?;
     // The attempt is deleted as it is used, so a code cannot be replayed.
     let pending = identity
         .records()
@@ -395,10 +382,7 @@ pub(crate) async fn open_session(
     // account already has this person ID.
     let Some(person_id) = recorded else {
         tracing::warn!(%person_id, "another account already uses this person ID");
-        return Ok(Err(ApiError::conflict(
-            "account_conflict",
-            "Another account already signs in with this person ID; ask an administrator.",
-        )));
+        return Ok(Err(ApiError::refused(Reason::AccountConflict)));
     };
     let token = random_token().map_err(|failure| StorageError::failed(failure.detail()))?;
     identity
@@ -511,11 +495,7 @@ pub(crate) async fn authenticate(
         && let Some(origin) = request.headers().get(header::ORIGIN)
         && origin.to_str().ok() != Some(identity.config().origin().as_str())
     {
-        return ApiError::forbidden(
-            "cross_origin_request",
-            "Requests that change data must come from this application's own origin.",
-        )
-        .into_response();
+        return ApiError::refused(Reason::CrossOriginRequest).into_response();
     }
     if let Some(authorization) = request.headers().get(header::AUTHORIZATION) {
         // A program acting as a service account; a bearer token takes precedence over
@@ -546,17 +526,13 @@ pub(crate) async fn authenticate(
         }
     }
     if request.extensions().get::<Actor>().is_none() && !is_public(request.uri().path()) {
-        return ApiError::unauthenticated().into_response();
+        return ApiError::refused(Reason::Unauthenticated).into_response();
     }
     next.run(request).await
 }
 
 fn access_token_invalid() -> ApiError {
-    ApiError::new(
-        StatusCode::UNAUTHORIZED,
-        "access_token_invalid",
-        "The access token is not valid.",
-    )
+    ApiError::refused(Reason::AccessTokenInvalid)
 }
 
 /// How the audit trail and records name a service account.
@@ -588,10 +564,7 @@ async fn service_actor(identity: &Identity, token: &str) -> Result<Actor, ApiErr
         .map_err(ApiError::storage)?;
     let Some(name) = name else {
         tracing::warn!(%client_id, "refused an unregistered client");
-        return Err(ApiError::forbidden(
-            "service_account_unknown",
-            "This client is not registered as a service account.",
-        ));
+        return Err(ApiError::refused(Reason::ServiceAccountUnknown));
     };
     Ok(Actor {
         id: service_actor_id(&client_id),

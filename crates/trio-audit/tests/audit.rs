@@ -15,8 +15,8 @@ use axum::{
 use serde_json::{Value, json};
 use trio_audit::{Audit, AuditPolicy, Change, EVENTS_PATH, Refusal};
 use trio_core::{
-    Actor, ActorKind, ApiError, App, Catalog, ClientAddress, Component, Module, Role, Status,
-    StorageError,
+    Actor, ActorKind, ApiError, App, Catalog, ClientAddress, Component, Module, Reason, Role,
+    Status, StorageError,
     testing::{Call, TestAuthentication, administrator, member, service},
 };
 use trio_embedded::{Embedded, EmbeddedPolicy};
@@ -85,17 +85,19 @@ async fn write_note(
         .await
         .map_err(ApiError::storage)?;
     if input["fail"] == json!(true) {
-        return Err(ApiError::conflict(
-            "note_rejected",
-            "The note was rejected.",
-        ));
+        return Err(
+            ApiError::keyed(StatusCode::CONFLICT, "note_rejected", "test.note_rejected")
+                .with_message("The note was rejected."),
+        );
     }
     transaction.commit().await.map_err(ApiError::storage)?;
     Ok((StatusCode::CREATED, Json(json!({"body": body}))))
 }
 
 fn locked() -> ApiError {
-    ApiError::forbidden("note_locked", "This note is locked.").with_detail("note", "first")
+    ApiError::keyed(StatusCode::FORBIDDEN, "note_locked", "test.note_locked")
+        .with_message("This note is locked.")
+        .with("note", "first")
 }
 
 fn notes() -> Router {
@@ -118,11 +120,14 @@ fn notes() -> Router {
         )
         .route(
             "/bad",
-            post(|| async { ApiError::bad_request("bad_note", "The note is bad.") }),
+            post(|| async {
+                ApiError::keyed(StatusCode::BAD_REQUEST, "bad_note", "test.bad_note")
+                    .with_message("The note is bad.")
+            }),
         )
         .route(
             "/unauthorized",
-            post(|| async { ApiError::unauthenticated() }),
+            post(|| async { ApiError::refused(Reason::Unauthenticated) }),
         )
 }
 
@@ -326,8 +331,9 @@ async fn the_layer_records_refused_changes() {
         reply.body,
         json!({"error": {
             "code": "note_locked",
+            "key": "test.note_locked",
             "message": "This note is locked.",
-            "details": {"note": "first"},
+            "parameters": {"note": "first"},
         }})
     );
     assert_eq!(reply.headers["content-type"], "application/json");
@@ -444,7 +450,7 @@ async fn a_failed_write_leaves_the_refusal_unchanged() {
         .await;
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
     assert_eq!(reply.body["error"]["code"], "note_locked");
-    assert_eq!(reply.body["error"]["details"], json!({"note": "first"}));
+    assert_eq!(reply.body["error"]["parameters"], json!({"note": "first"}));
 
     // Reading the trail now fails with the storage envelope.
     let reply = Call::new(Method::GET, EVENTS_PATH)
@@ -627,7 +633,7 @@ async fn a_read_returns_at_most_the_events_per_read() {
         .send(&router)
         .await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-    assert_eq!(reply.body["error"]["details"]["max"], json!(max));
+    assert_eq!(reply.body["error"]["parameters"]["max"], json!(max));
 }
 
 #[tokio::test]

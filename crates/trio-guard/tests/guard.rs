@@ -289,7 +289,7 @@ async fn a_refused_request_never_reaches_its_handler() {
     let seconds = retry_after(&refused);
     assert!((1..=16).contains(&seconds), "{seconds}");
     assert_eq!(
-        refused.body["error"]["details"]["retry_after_seconds"],
+        refused.body["error"]["parameters"]["retry_after_seconds"],
         json!(seconds)
     );
     assert_eq!(
@@ -651,7 +651,7 @@ async fn turning_protection_off_lifts_the_limits_but_keeps_the_timeout() {
     assert_eq!(timed_out.status, StatusCode::REQUEST_TIMEOUT);
     assert_eq!(timed_out.code(), "request_timed_out");
     assert_eq!(
-        timed_out.body["error"]["details"]["timeout_seconds"],
+        timed_out.body["error"]["parameters"]["timeout_seconds"],
         json!(1)
     );
     assert!(harness.guard.refused().is_empty());
@@ -838,7 +838,11 @@ async fn the_limits_are_checked_and_only_administrators_change_them() {
             "request_timeout_seconds" => policy.max_request_timeout_seconds,
             _ => policy.max_refusal_wait_seconds,
         };
-        assert_eq!(reply.body["error"]["details"]["max"], json!(max), "{field}");
+        assert_eq!(
+            reply.body["error"]["parameters"]["max"],
+            json!(max),
+            "{field}"
+        );
     }
     for body in [
         json!({"protection": "maybe", "requests_per_minute": 1, "request_timeout_seconds": 1, "refusal_wait_seconds": 0}),
@@ -904,8 +908,13 @@ async fn a_switched_off_module_refuses_everyone_but_administrators() {
         refused.body,
         json!({"error": {
             "code": "module_switched_off",
+            "key": "trio.module_switched_off",
             "message": "The Greetings module is switched off: Moving to a new server.",
-            "details": {"module_id": "greetings", "reason": "Moving to a new server."}
+            "parameters": {
+                "module_id": "greetings",
+                "module_name": "Greetings",
+                "reason": "Moving to a new server."
+            }
         }})
     );
     let refused_post = harness
@@ -1034,8 +1043,9 @@ async fn lockdown_refuses_every_module_but_not_trio() {
             refused.body,
             json!({"error": {
                 "code": "lockdown",
+                "key": "trio.lockdown",
                 "message": "Lockdown is in force: Investigating an incident.",
-                "details": {"reason": "Investigating an incident."}
+                "parameters": {"reason": "Investigating an incident."}
             }})
         );
         assert_eq!(harness.get(ADMIN, path).await.status, StatusCode::OK);
@@ -1132,15 +1142,32 @@ async fn switches_are_checked_and_only_administrators_change_them() {
     );
 
     let unknown = harness
-        .put(ADMIN, "/api/v1/trio/guard/switches/nothing", body.clone())
+        .put(ADMIN, "/api/v1/trio/guard/switches/nope", body.clone())
         .await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
-    assert_eq!(unknown.code(), "module_not_found");
+    assert_eq!(
+        unknown.body,
+        json!({"error": {
+            "code": "module_not_found",
+            "key": "trio.module_not_found",
+            "message": "No module has the ID nope.",
+            "parameters": {"module_id": "nope"}
+        }})
+    );
     let planned = harness
         .put(ADMIN, "/api/v1/trio/guard/switches/later", body.clone())
         .await;
     assert_eq!(planned.status, StatusCode::CONFLICT);
     assert_eq!(planned.code(), "module_planned");
+    assert_eq!(planned.body["error"]["key"], "trio.module_planned");
+    assert_eq!(
+        planned.body["error"]["parameters"],
+        json!({"module_id": "later", "module_name": "Later"})
+    );
+    assert_eq!(
+        planned.body["error"]["message"],
+        "The Later module is planned and serves nothing to switch."
+    );
 
     for path in [
         "/api/v1/trio/guard/switches/greetings",
@@ -1372,7 +1399,7 @@ async fn a_stored_reason_longer_than_the_policy_allows_stays_in_force_cut() {
     let cut = "é".repeat(max);
     let refused = harness.get(MEMBER, "/api/v1/notes").await;
     assert_eq!(refused.code(), "module_switched_off");
-    assert_eq!(refused.body["error"]["details"]["reason"], json!(cut));
+    assert_eq!(refused.body["error"]["parameters"]["reason"], json!(cut));
     harness
         .store
         .edit("trio_guard.lockdown", "lockdown", |lockdown| {
@@ -1384,7 +1411,7 @@ async fn a_stored_reason_longer_than_the_policy_allows_stays_in_force_cut() {
     let refused = harness.get(MEMBER, "/api/v1/greetings").await;
     assert_eq!(refused.code(), "lockdown");
     assert_eq!(
-        refused.body["error"]["details"]["reason"],
+        refused.body["error"]["parameters"]["reason"],
         json!("é".repeat(max_lockdown))
     );
 }

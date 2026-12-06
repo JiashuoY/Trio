@@ -33,7 +33,7 @@ use trio::{
 use trio_audit::{Audit, AuditPolicy, Change};
 use trio_core::{
     Actor, ApiError, App, Catalog, ClientAddress, Component, MAX_MODULE_ID_CHARS, Module,
-    OwnerStore, Stage, StartError, Status, StorageError, is_public, owner_refusal,
+    OwnerStore, Reason, Stage, StartError, Status, StorageError, is_public, owner_refusal,
     testing::{Call, Reply, member},
     utc_text,
 };
@@ -181,7 +181,12 @@ async fn send(
         .await
         .map_err(ApiError::storage)?;
     if query.contains_key("fail") {
-        return Err(ApiError::conflict("greeting_refused", "Not this one."));
+        return Err(ApiError::keyed(
+            StatusCode::CONFLICT,
+            "greeting_refused",
+            "test.greeting_refused",
+        )
+        .with_message("Not this one."));
     }
     transaction.commit().await.map_err(ApiError::storage)?;
     Ok(StatusCode::CREATED)
@@ -382,8 +387,12 @@ async fn administrators_switch_modules_off_and_lock_down() {
         "The Greetings module is switched off: Counting the greetings"
     );
     assert_eq!(
-        refused.body["error"]["details"],
-        json!({"module_id": "greetings", "reason": "Counting the greetings"})
+        refused.body["error"]["parameters"],
+        json!({
+            "module_id": "greetings",
+            "module_name": "Greetings",
+            "reason": "Counting the greetings"
+        })
     );
     let refused_post = trio
         .call(Method::POST, "/api/v1/greetings", &ben, None)
@@ -496,7 +505,7 @@ async fn floods_get_429_and_slow_requests_408() {
         .unwrap();
     assert!((1..=16).contains(&wait), "{wait}");
     assert_eq!(
-        flooded.body["error"]["details"]["retry_after_seconds"],
+        flooded.body["error"]["parameters"]["retry_after_seconds"],
         wait
     );
 
@@ -2046,7 +2055,7 @@ async fn header_authenticate(mut request: Request, next: Next) -> Response {
             request.extensions_mut().insert(actor);
         }
         None if is_public(request.uri().path()) => {}
-        None => return ApiError::unauthenticated().into_response(),
+        None => return ApiError::refused(Reason::Unauthenticated).into_response(),
     }
     next.run(request).await
 }
