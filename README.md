@@ -144,10 +144,12 @@ A profile implements [`trio::Profile`](crates/trio/src/lib.rs). Every method is 
 | `storage` | Where the records are kept: `Storage::Embedded` with an `EmbeddedPolicy`, with the `embedded` feature, or `Storage::Postgres` with a `PoolPolicy`, with the `postgres` feature |
 | `components` | Where the components around the modules come from: `Components::Trio` with `TrioComponents`, or `Components::Application { sign_in }` |
 | `service_policy` | A `ServicePolicy` |
+| `build_report` | Who reads the [build report](#build-report-and-policy-digest): `BuildReportAccess::Off`, `Administrators`, or `Application` |
+| `own_policy` | The application's own policy values as text, for the [policy digest](#build-report-and-policy-digest): whatever its own components and modules keep to beyond the policies it hands Trio, and the rule of its release check if it wants that in the digest, which leaves the check itself out. Trio hashes it and never shows it; `String::new()` for none |
 
 Its `main` is one line: `fn main() -> ExitCode { trio::main(MyProfile) }`.
 
-With `Components::Trio`, Trio builds sign-in and each hardening option turned on from the policies below, and refuses an application that adds components of its own. With `Components::Application`, the application adds its own components with `App::component`, and Trio adds none and creates none of its own schemas. Its `sign_in` names a way, `SignInKind::OpenIdConnect` or `SignInKind::LocalAccounts`, whose variables Trio reads and checks before it listens, lists in the help, and hands to `assemble` in `Assembly::sign_in`, for the application's own components; `None` reads no sign-in variable. Either way one component must authenticate requests, or the application refuses to start: nobody is served without signing in.
+With `Components::Trio`, Trio builds sign-in and each hardening option turned on from the policies below, and refuses an application that adds components of its own. With `Components::Application`, the application adds its own components with `App::component`, and Trio adds none of its engines and creates none of its own schemas; it adds only the build report extension, when the profile chooses `BuildReportAccess::Application`. Its `sign_in` names a way, `SignInKind::OpenIdConnect` or `SignInKind::LocalAccounts`, whose variables Trio reads and checks before it listens, lists in the help, and hands to `assemble` in `Assembly::sign_in`, for the application's own components; `None` reads no sign-in variable. Either way one component must authenticate requests, or the application refuses to start: nobody is served without signing in.
 
 ### `TrioComponents`
 
@@ -358,6 +360,49 @@ Cargo reruns the build step when the seal file, `PREFIX_SEAL_FILE`, `src/configu
 ACME_SEAL_FILE = { value = "seals/development.toml", relative = true }
 ```
 
+## Build report and policy digest
+
+The build report says what a program was built with. Who reads it is the profile's choice, `Profile::build_report`, with no default:
+
+| `BuildReportAccess` | Who reads it |
+|---|---|
+| `Off` | Nobody |
+| `Administrators` | Administrators, at `GET /api/v1/trio/build`; members get 403. Only with `Components::Trio`: an application with its own components that chooses it is refused at start |
+| `Application` | The application's own endpoint: every request carries the report as `axum::Extension<Arc<trio::BuildReport>>`, and the application serves it to whom it chooses. With either kind of components |
+
+A report, as JSON:
+
+| Field | Meaning |
+|---|---|
+| `profile` | The profile's name |
+| `trio` | `version`, Trio's version, and `revision`, the commit of Trio's git source the build step found in `Cargo.lock`, or `null` |
+| `features` | The profile crate's Cargo features, sorted; empty without a build stamp |
+| `components` | `trio` or `application` |
+| `storage` | The storage adapter: `embedded` or `postgres` |
+| `sign_in` | How people sign in, as far as Trio reads it: `openid_connect`, `local_accounts`, or `null` when the application's own components read their own |
+| `options` | Each option, `{"name", "on"}`: with Trio's components `audit`, `limits`, `switches`, and `lockdown`; always `unknown_variables` and `sealed_configuration` |
+| `declarations_digest` | The digest of the profile's declarations |
+| `policy_digest` | The policy digest, below |
+| `seal` | With sealing on, the seal's `mode`, `digest`, and `settings`, each `{"name", "value"}`; a seal never holds a secret, so neither does the report. `null` otherwise |
+| `modules` | The application's modules, active and planned, each `{"id", "name", "status"}` |
+
+The policy digest, `trio::policy_digest`, is `sha256:` and the lowercase hex SHA-256 of one canonical text, `trio::policy_text`, that covers the values the profile chooses and nothing else:
+
+```text
+trio policy 1
+profile <name>
+declarations <the declarations' digest>
+features <the Cargo features, comma-separated; none; or unstamped without a build stamp>
+seal <the seal's digest, or none>
+storage <Profile::storage>
+components <Profile::components>
+service <Profile::service_policy>
+build-report <Profile::build_report>
+own <the digest of Profile::own_policy>
+```
+
+Each policy is written as its `Debug` text, every line ends with a newline, and the application's own policy enters through its digest, so it is never shown. The profile's release check is a function, not a value, and is not covered: the declarations' digest says only whether sealing is on, so two profiles that differ only in their release check have the same policy digest. An application that wants its release rule in the digest writes it into `own_policy`. Trio's revision is code, not policy, and stays out. So do the modules: the text depends on the profile alone, so every command of a program, `add-administrator` too, computes the same digest, and the Cargo features, which choose the code built in, are in it.
+
 ## Endpoints
 
 | Path | Who | Serves |
@@ -380,6 +425,7 @@ ACME_SEAL_FILE = { value = "seals/development.toml", relative = true }
 | `GET /api/v1/trio/guard/switches`, `PUT .../switches/{module_id}` | administrators | Module switches; with switches on |
 | `GET, PUT /api/v1/trio/guard/lockdown` | administrators | Lockdown; with lockdown on |
 | `GET /api/v1/trio/guard/switched-off` | signed in | What is switched off, and whether it applies to you; with switches or lockdown on |
+| `GET /api/v1/trio/build` | administrators | The [build report](#build-report-and-policy-digest); served when the profile chooses `BuildReportAccess::Administrators` |
 | each module's prefix | signed in | That module's routes |
 
 Errors share one JSON envelope with a stable machine code and an English message:
@@ -404,7 +450,7 @@ tools/check_template.sh
 
 Most tests keep their records in an in-memory database of the embedded adapter. The PostgreSQL adapter's own tests, and the one end-to-end test on it, read `TRIO_TEST_DATABASE_URL`, such as `postgres://trio:trio@127.0.0.1:5432/postgres`, and fail without it; each creates a fresh database and drops it afterwards. Tests sign people in against an in-process OpenID Connect provider, so no Keycloak is needed. The `testing` feature of `trio-postgres` also offers schema checks an application's tests can run on any pool: the schemas and tables a database holds, the tables a scope column does not keep apart under row-level security, the tables a trigger is missing from, and the schemas a schema refers to. The tests use made-up policy values, defined only in test code, behind `cfg(test)` or the engines' `testing` feature; they are not a recommendation, and no profile assembled from them ships.
 
-`tools/check_template.sh` checks that the template profile's lockfile matches the workspace's, that the template stops the build at every blank, first in `src/configuration.rs`, which `build.rs` compiles before the program, then in `src/main.rs`, and that two copies with every blank filled build and hold together: one on PostgreSQL with OpenID Connect and every hardening option on, its configuration sealed for a release, and one on the embedded adapter with local accounts and every hardening option off, which refuses a seal file. On the sealed copy it checks that the build refuses to go without a seal file, with a relative path to one, or with one it cannot read, and refuses a sealed secret without repeating its value, a release seal without a setting a release must seal, and a release seal the profile's check refuses; that `--version` and the help show the seal; that the program refuses to start while a sealed variable or an unknown one is set; and that rebuilding notices a rewritten seal file and another seal file. After changing `Cargo.lock`, refresh the template's with `tools/check_template.sh --update-lock`.
+`tools/check_template.sh` checks that the template profile's lockfile matches the workspace's, that the template stops the build at every blank, first in `src/configuration.rs`, which `build.rs` compiles before the program, then in `src/main.rs`, and that two copies with every blank filled build and hold together: one on PostgreSQL with OpenID Connect and every hardening option on, its configuration sealed for a release, the build report served to administrators, and a policy of its own, and one on the embedded adapter with local accounts and every hardening option off, which refuses a seal file, with the build report off and no policy of its own. On the sealed copy it checks that the build refuses to go without a seal file, with a relative path to one, or with one it cannot read, and refuses a sealed secret without repeating its value, a release seal without a setting a release must seal, and a release seal the profile's check refuses; that `--version` and the help show the seal; that the program refuses to start while a sealed variable or an unknown one is set; and that rebuilding notices a rewritten seal file and another seal file. After changing `Cargo.lock`, refresh the template's with `tools/check_template.sh --update-lock`.
 
 Tests never configure the application through the process environment: they build a `trio::Variables` with `Variables::from_iter`. Only `trio::main` reads the process environment, and a test checks that no other source does, beside the build step and the PostgreSQL tests' `TRIO_TEST_DATABASE_URL`.
 

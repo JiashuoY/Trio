@@ -6,10 +6,16 @@
 //! Other tests run the command a profile's `main` hands over to, with made-up
 //! variables, declared settings, and build stamps.
 
-use std::{collections::HashMap, net::SocketAddr, process::ExitCode, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    process::ExitCode,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Query, Request},
     http::{Method, StatusCode, header::RETRY_AFTER},
     middleware::{self, Next},
@@ -18,9 +24,10 @@ use axum::{
 };
 use serde_json::{Value, json};
 use trio::{
-    AssembleFuture, Assembly, BuildStamp, Components, Config, Configuration, ForwardedFor, Kind,
-    Listen, PoolPolicy, Presence, Profile, RefusedRoles, Seal, SealMode, SealPolicy, Sealing,
-    ServicePolicy, Setting, SettingValues, SignIn, SignInConfig, SignInKind, Storage,
+    AssembleFuture, Assembly, BuildReport, BuildReportAccess, BuildStamp, Components, Config,
+    Configuration, ForwardedFor, Kind, Listen, PoolPolicy, Presence, Profile, RefusedRoles,
+    ReportedOption, ReportedSeal, ReportedSetting, ReportedTrio, Seal, SealMode, SealPolicy,
+    Sealing, ServicePolicy, Setting, SettingValues, SignIn, SignInConfig, SignInKind, Storage,
     StorageConfig, TrioComponents, UnknownVariablePolicy, Variables,
 };
 use trio_audit::{Audit, AuditPolicy, Change};
@@ -106,6 +113,14 @@ impl Profile for TestProfile {
             listen: Listen::AnyAddress,
             forwarded_for: ForwardedFor::TrustedProxies,
         }
+    }
+
+    fn build_report(&self) -> BuildReportAccess {
+        BuildReportAccess::Off
+    }
+
+    fn own_policy(&self) -> String {
+        String::new()
     }
 }
 
@@ -1018,6 +1033,8 @@ struct Custom {
     session: SessionPolicy,
     guard: GuardPolicy,
     service: ServicePolicy,
+    build_report: BuildReportAccess,
+    own_policy: String,
 }
 
 impl Custom {
@@ -1031,6 +1048,8 @@ impl Custom {
             session: SessionPolicy::for_tests(),
             guard: GuardPolicy::for_tests(),
             service: TestProfile.service_policy(),
+            build_report: BuildReportAccess::Off,
+            own_policy: String::new(),
         }
     }
 }
@@ -1069,6 +1088,14 @@ impl Profile for Custom {
 
     fn service_policy(&self) -> ServicePolicy {
         self.service.clone()
+    }
+
+    fn build_report(&self) -> BuildReportAccess {
+        self.build_report
+    }
+
+    fn own_policy(&self) -> String {
+        self.own_policy.clone()
     }
 }
 
@@ -1543,6 +1570,14 @@ impl Profile for OwnCore {
     fn service_policy(&self) -> ServicePolicy {
         TestProfile.service_policy()
     }
+
+    fn build_report(&self) -> BuildReportAccess {
+        BuildReportAccess::Off
+    }
+
+    fn own_policy(&self) -> String {
+        String::new()
+    }
 }
 
 /// The tables of Trio's own components in `store`. `trio_storage.schemas`, which
@@ -1817,6 +1852,14 @@ impl Profile for Refusing {
 
     fn service_policy(&self) -> ServicePolicy {
         TestProfile.service_policy()
+    }
+
+    fn build_report(&self) -> BuildReportAccess {
+        BuildReportAccess::Off
+    }
+
+    fn own_policy(&self) -> String {
+        String::new()
     }
 }
 
@@ -2779,6 +2822,14 @@ impl Profile for Settled {
     fn service_policy(&self) -> ServicePolicy {
         TestProfile.service_policy()
     }
+
+    fn build_report(&self) -> BuildReportAccess {
+        BuildReportAccess::Off
+    }
+
+    fn own_policy(&self) -> String {
+        String::new()
+    }
 }
 
 #[test]
@@ -2869,5 +2920,603 @@ fn secrets_stay_out_of_debug_output() {
     assert!(
         format!("{variables:?}").contains("ACME_MADE_UP_TOKEN"),
         "{variables:?}"
+    );
+}
+
+// The build report and the policy digest.
+
+/// A planned module, which the catalog and the build report list but which serves
+/// nothing yet.
+const LATER: Module = Module {
+    id: "later",
+    name: "Later",
+    summary: "Will keep what comes later.",
+    status: Status::Planned,
+    requirements: &[],
+    requires: &[],
+    api_prefix: Some("/api/v1/later"),
+};
+
+/// A module of the application's own that serves the build report.
+const REPORTS: Module = Module {
+    id: "reports",
+    name: "Reports",
+    summary: "Shows what the program was built with.",
+    status: Status::Active,
+    requirements: &[],
+    requires: &[],
+    api_prefix: Some("/api/v1/reports"),
+};
+
+/// The application's own endpoint for the build report, here for anyone signed in: the
+/// report the request carries, or `null` without one.
+async fn own_build_report(report: Option<Extension<Arc<BuildReport>>>) -> Json<Value> {
+    Json(match report {
+        Some(Extension(report)) => serde_json::to_value(&*report).unwrap(),
+        None => Value::Null,
+    })
+}
+
+/// The greetings module, and the reports module with its endpoint.
+fn reporting_application() -> App {
+    application().module(
+        REPORTS,
+        Router::new().route("/build", get(own_build_report)),
+    )
+}
+
+/// A profile whose application brings its own components and the reports module, with
+/// short policies, so its policy text reads whole.
+struct OwnReport {
+    access: BuildReportAccess,
+    configuration: Configuration,
+    stamp: Option<&'static BuildStamp>,
+    own_policy: &'static str,
+}
+
+impl OwnReport {
+    /// The profile without a stamp or a policy of its own, with the build report read
+    /// as `access` says.
+    fn new(access: BuildReportAccess) -> OwnReport {
+        OwnReport {
+            access,
+            configuration: plain("OWN_CORE"),
+            stamp: None,
+            own_policy: "",
+        }
+    }
+}
+
+impl Profile for OwnReport {
+    fn name(&self) -> &str {
+        "Another made-up application"
+    }
+
+    fn configuration(&self) -> &Configuration {
+        &self.configuration
+    }
+
+    fn build_stamp(&self) -> Option<&'static BuildStamp> {
+        self.stamp
+    }
+
+    fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
+        Box::pin(async { Ok(reporting_application().component(HeaderAuthentication)) })
+    }
+
+    fn storage(&self) -> Storage {
+        Storage::Embedded(EmbeddedPolicy::for_tests())
+    }
+
+    fn components(&self) -> Components {
+        Components::Application { sign_in: None }
+    }
+
+    fn service_policy(&self) -> ServicePolicy {
+        TestProfile.service_policy()
+    }
+
+    fn build_report(&self) -> BuildReportAccess {
+        self.access
+    }
+
+    fn own_policy(&self) -> String {
+        self.own_policy.to_owned()
+    }
+}
+
+/// Whether `digest` is `sha256:` and 64 lowercase hex digits.
+fn is_digest(digest: &Value) -> bool {
+    digest
+        .as_str()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
+#[test]
+fn the_build_report_is_for_administrators() {
+    let profile = Custom {
+        sign_in: SignIn::local_for_tests(),
+        guard: GuardPolicy {
+            limits: None,
+            ..GuardPolicy::for_tests()
+        },
+        build_report: BuildReportAccess::Administrators,
+        ..Custom::new()
+    };
+    assert_eq!(trio::validate(&profile), Ok(()));
+    let directory = std::env::temp_dir().join(format!("trio-build-report-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("records.redb");
+    let variables = environment(&[
+        ("ACME_PUBLIC_URL", "http://127.0.0.1:1"),
+        ("ACME_DATABASE_FILE", file.to_str().unwrap()),
+    ]);
+    trio::add_administrator(
+        &profile,
+        "ada",
+        "Ada",
+        "ada's long password".to_owned(),
+        &variables,
+    )
+    .unwrap();
+    let store = Embedded::open(&file, &EmbeddedPolicy::for_tests()).unwrap();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let sign_in = SignInConfig::LocalAccounts(trio::LocalAccountConfig {
+            public_url: "http://127.0.0.1:1".to_owned(),
+        });
+        let router = trio::build(
+            &profile,
+            application().planned(LATER),
+            store.store(),
+            Some(sign_in),
+        )
+        .await
+        .unwrap();
+        let session = |person_id: &'static str, password: &'static str| {
+            let router = router.clone();
+            async move {
+                let signed_in = Call::new(Method::POST, "/auth/sign-in")
+                    .form(&[("person_id", person_id), ("password", password)])
+                    .send(&router)
+                    .await;
+                assert_eq!(signed_in.status, StatusCode::SEE_OTHER, "{person_id}");
+                format!("trio_session={}", signed_in.cookie("trio_session").unwrap())
+            }
+        };
+        let ada = session("ada", "ada's long password").await;
+        let created = Call::new(Method::POST, "/api/v1/trio/identity/accounts")
+            .header("cookie", &ada)
+            .json(json!({
+                "person_id": "ben",
+                "name": "Ben",
+                "password": "ben's long password",
+                "administrator": false,
+            }))
+            .send(&router)
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        let ben = session("ben", "ben's long password").await;
+
+        let anonymous = Call::get(trio::BUILD_REPORT_PATH).send(&router).await;
+        assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(anonymous.code(), "unauthenticated");
+        let member = Call::get(trio::BUILD_REPORT_PATH)
+            .header("cookie", &ben)
+            .send(&router)
+            .await;
+        assert_eq!(member.status, StatusCode::FORBIDDEN);
+        assert_eq!(member.code(), "administrators_only");
+
+        let read = Call::get(trio::BUILD_REPORT_PATH)
+            .header("cookie", &ada)
+            .send(&router)
+            .await;
+        assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+        let report = &read.body;
+        assert_eq!(report["profile"], "Acme");
+        assert_eq!(
+            report["trio"],
+            json!({"version": env!("CARGO_PKG_VERSION"), "revision": null})
+        );
+        assert_eq!(report["features"], json!([]));
+        assert_eq!(report["components"], "trio");
+        assert_eq!(report["storage"], "embedded");
+        assert_eq!(report["sign_in"], "local_accounts");
+        assert_eq!(
+            report["options"],
+            json!([
+                {"name": "audit", "on": true},
+                {"name": "limits", "on": false},
+                {"name": "switches", "on": true},
+                {"name": "lockdown", "on": true},
+                {"name": "unknown_variables", "on": false},
+                {"name": "sealed_configuration", "on": false},
+            ])
+        );
+        assert!(is_digest(&report["declarations_digest"]), "{report}");
+        assert_eq!(report["declarations_digest"], plain("ACME").digest());
+        assert!(is_digest(&report["policy_digest"]), "{report}");
+        assert_eq!(report["policy_digest"], trio::policy_digest(&profile));
+        assert_eq!(report["seal"], Value::Null);
+        assert_eq!(
+            report["modules"],
+            json!([
+                {"id": "greetings", "name": "Greetings", "status": "active"},
+                {"id": "later", "name": "Later", "status": "planned"},
+            ])
+        );
+        assert_eq!(report.as_object().unwrap().len(), 11, "{report}");
+        // Reading it changes nothing, so the audit trail keeps only the accounts made
+        // and the sign-ins.
+        let actions: Vec<Value> = store
+            .events()
+            .into_iter()
+            .map(|(_, event)| event["action"].clone())
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                "identity.create_account",
+                "identity.sign_in",
+                "identity.create_account",
+                "identity.sign_in",
+            ]
+        );
+    });
+    drop(store);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[tokio::test]
+async fn with_the_build_report_off_nothing_serves_it() {
+    let trio = trio().await;
+    let ada = trio.sign_in(&ada()).await;
+    let missing = trio.get(trio::BUILD_REPORT_PATH, &ada).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.code(), "not_found");
+}
+
+#[tokio::test]
+async fn the_build_report_reaches_an_applications_own_endpoint() {
+    for access in [BuildReportAccess::Application, BuildReportAccess::Off] {
+        let profile = OwnReport::new(access);
+        assert_eq!(trio::validate(&profile), Ok(()));
+        let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+        let app = assembled(&profile, &store).await;
+        let router = trio::build(&profile, app, store.store(), None)
+            .await
+            .unwrap();
+        let read = |path: &'static str| Call::get(path).header(MADE_UP_PERSON, "ben").send(&router);
+        // Trio serves it nowhere itself; the application's endpoint is behind its own
+        // sign-in.
+        let trios = read(trio::BUILD_REPORT_PATH).await;
+        assert_eq!(trios.status, StatusCode::NOT_FOUND, "{access:?}");
+        let anonymous = Call::get("/api/v1/reports/build").send(&router).await;
+        assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED, "{access:?}");
+        let own = read("/api/v1/reports/build").await;
+        assert_eq!(own.status, StatusCode::OK, "{access:?}: {}", own.body);
+        if access == BuildReportAccess::Off {
+            assert_eq!(own.body, Value::Null);
+            continue;
+        }
+        let report = &own.body;
+        assert_eq!(report["profile"], "Another made-up application");
+        assert_eq!(report["components"], "application");
+        assert_eq!(report["storage"], "embedded");
+        assert_eq!(report["sign_in"], Value::Null);
+        assert_eq!(
+            report["options"],
+            json!([
+                {"name": "unknown_variables", "on": false},
+                {"name": "sealed_configuration", "on": false},
+            ])
+        );
+        assert_eq!(report["policy_digest"], trio::policy_digest(&profile));
+        assert_eq!(
+            report["modules"],
+            json!([
+                {"id": "greetings", "name": "Greetings", "status": "active"},
+                {"id": "reports", "name": "Reports", "status": "active"},
+            ])
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_trios_components_serve_the_build_report_themselves() {
+    let refusal = "the build report is served to administrators only with Trio's components; \
+                   choose BuildReportAccess::Application and serve it from a module";
+    let profile = OwnReport::new(BuildReportAccess::Administrators);
+    assert_eq!(trio::validate(&profile), Err(refusal.to_owned()));
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let app = assembled(&profile, &store).await;
+    match trio::build(&profile, app, store.store(), None).await {
+        Err(StartError::Component {
+            component: "profile",
+            message,
+        }) => assert_eq!(message, refusal),
+        other => panic!("expected the profile to be refused, got {:?}", other.err()),
+    }
+    // Nothing was prepared.
+    assert!(store.declared().is_empty());
+    // With Trio's components, Trio serves it to administrators.
+    let trios = Custom {
+        build_report: BuildReportAccess::Administrators,
+        ..Custom::new()
+    };
+    assert_eq!(trio::validate(&trios), Ok(()));
+}
+
+/// Made-up features of a build, unsorted.
+const MADE_UP_FEATURES: [&str; 2] = ["made-up-extra", "embedded"];
+
+#[test]
+fn the_policy_digest_follows_the_policy() {
+    let digest = |profile: &Custom| trio::policy_digest(profile);
+    let stamped = |features: &[&str], revision: Option<&str>| {
+        Some(trio_settings::testing::stamp(
+            &plain("ACME"),
+            revision,
+            features,
+            None,
+        ))
+    };
+    let base = Custom::new();
+    // The same profile twice gives the same digest, whatever the application assembles.
+    assert_eq!(digest(&base), digest(&Custom::new()));
+    let differing = [
+        (
+            "a policy value",
+            Custom {
+                service: ServicePolicy {
+                    max_request_body_bytes: 3_211,
+                    ..TestProfile.service_policy()
+                },
+                ..Custom::new()
+            },
+        ),
+        (
+            "an option",
+            Custom {
+                audit: None,
+                ..Custom::new()
+            },
+        ),
+        (
+            "the build report",
+            Custom {
+                build_report: BuildReportAccess::Administrators,
+                ..Custom::new()
+            },
+        ),
+        (
+            "the own policy",
+            Custom {
+                own_policy: "made-up rule = on\n".to_owned(),
+                ..Custom::new()
+            },
+        ),
+        (
+            "a stamp",
+            Custom {
+                stamp: stamped(&[], None),
+                ..Custom::new()
+            },
+        ),
+    ];
+    for (what, profile) in &differing {
+        assert_ne!(digest(&base), digest(profile), "{what}");
+    }
+
+    // One feature more changes it; Trio's revision, which is code, does not.
+    let embedded = Custom {
+        stamp: stamped(&["embedded"], Some(REVISION)),
+        ..Custom::new()
+    };
+    let extended = Custom {
+        stamp: stamped(&MADE_UP_FEATURES, Some(REVISION)),
+        ..Custom::new()
+    };
+    let elsewhere = Custom {
+        stamp: stamped(
+            &["embedded"],
+            Some("fedcba9876543210fedcba9876543210fedcba98"),
+        ),
+        ..Custom::new()
+    };
+    assert_ne!(digest(&embedded), digest(&extended));
+    assert_eq!(digest(&embedded), digest(&elsewhere));
+
+    // The seal, its values and its mode alike.
+    let welcome = sealed(
+        SealMode::Development,
+        &[("ACME_GREETING", "Sealed welcome")],
+    );
+    let other = sealed(SealMode::Development, &[("ACME_GREETING", "Other welcome")]);
+    let release = sealed(SealMode::Release, &[("ACME_GREETING", "Sealed welcome")]);
+    assert_eq!(
+        digest(&welcome),
+        digest(&sealed(
+            SealMode::Development,
+            &[("ACME_GREETING", "Sealed welcome")]
+        ))
+    );
+    assert_ne!(digest(&welcome), digest(&other));
+    assert_ne!(digest(&welcome), digest(&release));
+
+    // The canonical text, pinned for a made-up profile.
+    let pinned = OwnReport {
+        access: BuildReportAccess::Application,
+        configuration: SEALED,
+        stamp: Some(trio_settings::testing::stamp(
+            &SEALED,
+            Some(REVISION),
+            &MADE_UP_FEATURES,
+            Some((
+                SealMode::Development,
+                &[("ACME_GREETING", "Sealed welcome")],
+            )),
+        )),
+        own_policy: "made-up rule = on\n",
+    };
+    assert_eq!(
+        trio::policy_text(&pinned),
+        "trio policy 1\n\
+         profile Another made-up application\n\
+         declarations sha256:43fa9215fa49ee5ade35e480f7923da3b0d7f396670187a80b21c23b6a7550f6\n\
+         features embedded,made-up-extra\n\
+         seal sha256:c8771267aa12182ec499f034d60bffa08646493fbe3f35d96067462b1e8abf5f\n\
+         storage Embedded(EmbeddedPolicy { write_wait_timeout: 19s })\n\
+         components Application { sign_in: None }\n\
+         service ServicePolicy { max_request_body_bytes: 3210, listen: AnyAddress, \
+         forwarded_for: TrustedProxies }\n\
+         build-report Application\n\
+         own sha256:7e671e330d92a5d1ee71b8cbed51d26551d1aa7822308ad25e517661caee43d2\n"
+    );
+    assert_eq!(
+        trio::policy_digest(&pinned),
+        "sha256:f3bf73796903ce03acfc3a8992e408b151d80539d15ea8d805a022c7190964a7"
+    );
+}
+
+#[tokio::test]
+async fn the_report_names_the_features_and_the_seal() {
+    let profile = Custom {
+        configuration: SEALED,
+        stamp: Some(trio_settings::testing::stamp(
+            &SEALED,
+            Some(REVISION),
+            &MADE_UP_FEATURES,
+            Some((
+                SealMode::Development,
+                &[("ACME_LOG", "debug"), ("ACME_GREETING", "Sealed welcome")],
+            )),
+        )),
+        build_report: BuildReportAccess::Application,
+        ..Custom::new()
+    };
+    assert_eq!(trio::validate(&profile), Ok(()));
+    let report = BuildReport::of(&profile, &reporting_application());
+    assert_eq!(
+        report.trio,
+        ReportedTrio {
+            version: env!("CARGO_PKG_VERSION"),
+            revision: Some(REVISION),
+        }
+    );
+    assert_eq!(report.features, ["embedded", "made-up-extra"]);
+    assert_eq!(report.declarations_digest, SEALED.digest());
+    assert_eq!(report.policy_digest, trio::policy_digest(&profile));
+    assert_eq!(
+        report.options[4..],
+        [
+            ReportedOption {
+                name: "unknown_variables",
+                on: true,
+            },
+            ReportedOption {
+                name: "sealed_configuration",
+                on: true,
+            },
+        ]
+    );
+    // The seal holds no secret, so neither does the report.
+    assert_eq!(
+        report.seal,
+        Some(ReportedSeal {
+            mode: "development",
+            digest: seal_of(&profile).digest,
+            settings: vec![
+                ReportedSetting {
+                    name: "ACME_GREETING",
+                    value: "Sealed welcome",
+                },
+                ReportedSetting {
+                    name: "ACME_LOG",
+                    value: "debug",
+                },
+            ],
+        })
+    );
+    let release = sealed(SealMode::Release, &[("ACME_GREETING", "Welcome")]);
+    assert_eq!(
+        BuildReport::of(&release, &App::new()).seal.unwrap().mode,
+        "release"
+    );
+
+    // With Trio's components, every request carries it too, for a module to serve.
+    let provider = FakeProvider::start().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let router = trio::build(
+        &profile,
+        reporting_application(),
+        store.store(),
+        signing_in(&provider),
+    )
+    .await
+    .unwrap();
+    let ben = provider.sign_in(&router, &ben()).await.unwrap();
+    let own = Call::get("/api/v1/reports/build")
+        .header("cookie", &ben)
+        .send(&router)
+        .await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(own.body, serde_json::to_value(&report).unwrap());
+    assert_eq!(
+        own.body["seal"]["settings"],
+        json!([
+            {"name": "ACME_GREETING", "value": "Sealed welcome"},
+            {"name": "ACME_LOG", "value": "debug"},
+        ])
+    );
+    // Trio does not serve it itself.
+    let trios = Call::get(trio::BUILD_REPORT_PATH)
+        .header("cookie", &ben)
+        .send(&router)
+        .await;
+    assert_eq!(trios.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn on_postgresql_the_build_report_names_the_adapter() {
+    let provider = FakeProvider::start().await;
+    let database = TestDatabase::new().await;
+    let profile = Custom {
+        storage: Storage::Postgres(PoolPolicy::for_tests()),
+        build_report: BuildReportAccess::Administrators,
+        ..Custom::new()
+    };
+    let router = trio::build(
+        &profile,
+        postgres_application(GREETINGS_SQL),
+        database.store().await,
+        signing_in(&provider),
+    )
+    .await
+    .unwrap();
+    let ada = provider.sign_in(&router, &ada()).await.unwrap();
+    let read = Call::get(trio::BUILD_REPORT_PATH)
+        .header("cookie", &ada)
+        .send(&router)
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["storage"], "postgres");
+    assert_eq!(read.body["sign_in"], "openid_connect");
+    assert_eq!(read.body["policy_digest"], trio::policy_digest(&profile));
+    let on_embedded = Custom {
+        build_report: BuildReportAccess::Administrators,
+        ..Custom::new()
+    };
+    assert_ne!(
+        trio::policy_digest(&profile),
+        trio::policy_digest(&on_embedded)
     );
 }

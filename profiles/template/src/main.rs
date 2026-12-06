@@ -15,6 +15,10 @@
 //! with your values; the template offers each with its values blank, and `None` leaves
 //! it off.
 //!
+//! Two more choices have no default either: who reads the build report, which says what
+//! the program was built with, and the application's own policy values, which Trio
+//! hashes into the policy digest with every value above.
+//!
 //! `validate` checks when the application starts that the values hold together, such
 //! as the idle timeout fitting in the session lifetime, or the audit trail's caps
 //! leaving room for the events Trio records itself; a value that does not stops the
@@ -25,9 +29,9 @@ mod configuration;
 use std::{process::ExitCode, time::Duration};
 
 use trio::{
-    AssembleFuture, Assembly, AuditPolicy, BuildStamp, Components, Configuration, ForwardedFor,
-    LimitPolicy, Listen, LockdownPolicy, Profile, ServicePolicy, SessionPolicy, SignIn, Storage,
-    SwitchPolicy, TrioComponents,
+    AssembleFuture, Assembly, AuditPolicy, BuildReportAccess, BuildStamp, Components,
+    Configuration, ForwardedFor, LimitPolicy, Listen, LockdownPolicy, Profile, ServicePolicy,
+    SessionPolicy, SignIn, Storage, SwitchPolicy, TrioComponents,
 };
 use trio_core::App;
 
@@ -240,6 +244,29 @@ const SERVICE_POLICY: ServicePolicy = ServicePolicy {
     forwarded_for: compile_error!("choose whether reverse proxies are believed"),
 };
 
+// The build report: what the program was built with, namely the profile, Trio's version
+// and revision, the Cargo features, the storage and sign-in adapters, the options, the
+// seal, the modules, and the digests of the declarations and of the policy. Choose who
+// reads it:
+//
+// - `BuildReportAccess::Off`: nobody.
+// - `BuildReportAccess::Administrators`: Trio serves it at `GET /api/v1/trio/build` to
+//   administrators, and answers members 403. Only with Trio's components.
+// - `BuildReportAccess::Application`: every request carries it as
+//   `axum::Extension<std::sync::Arc<trio::BuildReport>>`, for an endpoint of the
+//   application's own to serve to whom it chooses.
+
+const BUILD_REPORT: BuildReportAccess = compile_error!("choose who reads the build report: BuildReportAccess::Off, Administrators, or Application");
+
+// The application's own policy: the values its own components and modules keep to beyond
+// the policies above, written as text, such as one `name = value` line each. The digest
+// leaves out the release check in src/configuration.rs, a function, so write what it
+// requires here if the digest should cover it. Trio hashes this text into the policy
+// digest, which changes whenever any policy value does, and never shows it. An empty
+// text when the application keeps to none of its own.
+
+const OWN_POLICY: &str = compile_error!("write the application's own policy values for the policy digest, or none with an empty text");
+
 /// The application: its modules, and the values above.
 struct Application;
 
@@ -298,6 +325,14 @@ impl Profile for Application {
 
     fn service_policy(&self) -> ServicePolicy {
         SERVICE_POLICY
+    }
+
+    fn build_report(&self) -> BuildReportAccess {
+        BUILD_REPORT
+    }
+
+    fn own_policy(&self) -> String {
+        OWN_POLICY.to_owned()
     }
 }
 

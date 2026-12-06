@@ -23,6 +23,7 @@ trio-settings.workspace = true
 trio-postgres = { workspace = true, optional = true }
 trio-embedded = { workspace = true, optional = true }
 axum.workspace = true
+serde.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

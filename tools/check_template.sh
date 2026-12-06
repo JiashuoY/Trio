@@ -7,17 +7,19 @@
 #    blank there, and, with the configuration filled, every blank of src/main.rs.
 # 3. A copy with every blank filled, OpenID Connect sign-in, every hardening option
 #    turned on, PostgreSQL storage, one setting of its own, unknown variables refused,
-#    and its configuration sealed. The build refuses no seal file, a relative path to
-#    one, a missing one, a sealed secret without printing it, a release seal without the
-#    setting a release must seal, and one the profile's release check refuses. With a release seal that passes, it builds,
-#    its profile holds together, the environment cannot change the sealed setting, an
-#    unknown variable is refused while one under the ignored prefix is not, and the help
-#    marks the sealed setting. Rebuilding without cleaning keeps the seal, and notices
-#    a rewritten seal file and another seal file.
+#    its configuration sealed, the build report served to administrators, and a policy
+#    of its own. The build refuses no seal file, a relative path to one, a missing one,
+#    a sealed secret without printing it, a release seal without the setting a release
+#    must seal, and one the profile's release check refuses. With a release seal that
+#    passes, it builds, its profile holds together, the environment cannot change the
+#    sealed setting, an unknown variable is refused while one under the ignored prefix
+#    is not, and the help marks the sealed setting. Rebuilding without cleaning keeps
+#    the seal, and notices a rewritten seal file and another seal file.
 # 4. A copy with local accounts, every hardening option off and both configuration
-#    options off, as the template says to leave them off, the embedded storage, and no
-#    settings of its own. The build refuses a seal file; without one it builds, its
-#    profile holds together, and unknown variables are ignored.
+#    options off, as the template says to leave them off, the embedded storage, no
+#    settings of its own, nobody reading the build report, and no policy of its own. The
+#    build refuses a seal file; without one it builds, its profile holds together, and
+#    unknown variables are ignored.
 #
 # The values filled in below are made up for this check only. They are not a
 # recommendation: an application chooses its own.
@@ -257,6 +259,8 @@ fill_always_on "$filled"
 fill "$filled" src/main.rs STORAGE 'Storage::Postgres(trio::PoolPolicy { acquire_timeout: Duration::from_secs(17), connection_idle_timeout: Some(Duration::from_secs(444)), connection_max_lifetime: None, refused_roles: trio::RefusedRoles { superuser: true, bypass_row_level_security: false } })'
 fill "$filled" src/main.rs SIGN_IN 'SignIn::OpenIdConnect(trio::OidcPolicy { sign_in_attempt_lifetime: Duration::from_secs(99), provider_key_lifetime: Duration::from_secs(876), provider_key_min_refresh: Duration::from_secs(13), provider_request_timeout: Duration::from_secs(9), token_clock_leeway: Duration::from_secs(3), service_account_use_precision: Duration::from_secs(37) })'
 fill "$filled" src/main.rs forwarded_for 'ForwardedFor::TrustedProxies'
+fill "$filled" src/main.rs BUILD_REPORT 'BuildReportAccess::Administrators'
+fill "$filled" src/main.rs OWN_POLICY '"made-up policy for the check"'
 fill "$filled" src/main.rs events_per_read '41'
 fill "$filled" src/main.rs max_target_chars '333'
 fill "$filled" src/main.rs max_detail_bytes '3_333'
@@ -359,6 +363,8 @@ fill_always_on "$off"
 fill "$off" src/main.rs STORAGE 'Storage::Embedded(trio::EmbeddedPolicy { write_wait_timeout: Duration::from_secs(7) })'
 fill "$off" src/main.rs SIGN_IN 'SignIn::LocalAccounts(trio::LocalAccountPolicy { min_password_chars: 11, max_password_chars: 222, hash_memory_kib: 4_321, hash_iterations: 2, hash_parallelism: 1, max_concurrent_hashes: 5 })'
 fill "$off" src/main.rs forwarded_for 'ForwardedFor::Refused'
+fill "$off" src/main.rs BUILD_REPORT 'BuildReportAccess::Off'
+fill "$off" src/main.rs OWN_POLICY '""'
 
 turn_off "$off" src/main.rs AUDIT AuditPolicy
 turn_off "$off" src/main.rs REQUEST_LIMITS LimitPolicy
