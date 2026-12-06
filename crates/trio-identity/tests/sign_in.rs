@@ -12,7 +12,7 @@ use reqwest::Url;
 use serde_json::{Value, json};
 use trio_audit::{Audit, AuditPolicy};
 use trio_core::{
-    App, Module, Status,
+    App, Module, READINESS_PATH, ReadinessPolicy, Status,
     testing::{Call, Reply},
 };
 use trio_embedded::{Embedded, EmbeddedPolicy, testing::now};
@@ -71,6 +71,10 @@ async fn trio() -> Trio {
             Router::new().route("/", get(|| async { "hello" }).post(|| async { "posted" })),
         )
         .component(identity)
+        .serve_readiness(ReadinessPolicy {
+            check_timeout: Duration::from_millis(750),
+            show_failed_checks: true,
+        })
         .start(&store.store())
         .await
         .unwrap();
@@ -835,6 +839,19 @@ async fn nobody_is_served_without_signing_in() {
         Call::get("/health/live").send(&trio.app).await.status,
         StatusCode::OK
     );
+    // Readiness answers anybody and reads no credential, so a forged one is no matter.
+    for (header, value) in [
+        ("x-none", "none"),
+        ("cookie", "trio_session=forged"),
+        ("authorization", "Bearer forged"),
+    ] {
+        let ready = Call::get(READINESS_PATH)
+            .header(header, value)
+            .send(&trio.app)
+            .await;
+        assert_eq!(ready.status, StatusCode::OK, "{header}");
+        assert_eq!(ready.body, json!({"status": "ready"}));
+    }
     let signed_out = Call::get("/auth/signed-out")
         .header("cookie", "trio_session=forged")
         .send(&trio.app)

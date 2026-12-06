@@ -6,21 +6,22 @@
 #    build script compiles src/configuration.rs first, so the build first names every
 #    blank there, and, with the configuration filled, every blank of src/main.rs.
 # 3. A copy with every blank filled, OpenID Connect sign-in, every hardening option
-#    turned on, PostgreSQL storage, one setting of its own, unknown variables refused,
-#    its configuration sealed, the build report served to administrators, a policy of
-#    its own, and its messages: English, the pack it ships, and each refusal reason
-#    mapped to that pack's key for it. The build refuses no seal file, a relative path to one, a missing one,
-#    a sealed secret without printing it, a release seal without the setting a release
-#    must seal, and one the profile's release check refuses. With a release seal that
-#    passes, it builds, its profile holds together, the environment cannot change the
-#    sealed setting, an unknown variable is refused while one under the ignored prefix
-#    is not, and the help marks the sealed setting. Rebuilding without cleaning keeps
-#    the seal, and notices a rewritten seal file and another seal file.
-# 4. A copy with local accounts, every hardening option off and both configuration
-#    options off, as the template says to leave them off, the embedded storage, no
-#    settings of its own, nobody reading the build report, and no policy of its own. The
-#    build refuses a seal file; without one it builds, its profile holds together, and
-#    unknown variables are ignored.
+#    turned on, readiness served, PostgreSQL storage, one setting of its own, unknown
+#    variables refused, its configuration sealed, the build report served to
+#    administrators, a policy of its own, and its messages: English, the pack it ships,
+#    and each refusal reason mapped to that pack's key for it. The build refuses no seal
+#    file, a relative path to one, a missing one, a sealed secret without printing it, a
+#    release seal without the setting a release must seal, and one the profile's release
+#    check refuses. With a release seal that passes, it builds, its profile holds
+#    together, the environment cannot change the sealed setting, an unknown variable is
+#    refused while one under the ignored prefix is not, and the help marks the sealed
+#    setting. Rebuilding without cleaning keeps the seal, and notices a rewritten seal
+#    file and another seal file.
+# 4. A copy with local accounts, every hardening option off, both configuration options
+#    off, and readiness not served, as the template says to leave them off, the embedded
+#    storage, no settings of its own, nobody reading the build report, and no policy of
+#    its own. The build refuses a seal file; without one it builds, its profile holds
+#    together, and unknown variables are ignored.
 #
 # The values filled in below are made up for this check only. They are not a
 # recommendation: an application chooses its own.
@@ -316,12 +317,15 @@ fill "$filled" src/main.rs max_recent_credentials '678'
 fill "$filled" src/main.rs ipv6_client_prefix_bits '57'
 fill "$filled" src/main.rs max_refused_reported '31'
 fill "$filled" src/main.rs refresh_interval 'Duration::from_secs(14)'
+fill "$filled" src/main.rs readiness_exempt 'true'
 fill "$filled" src/main.rs max_reason_chars '88'
 # The switches' refresh interval, after the limits' above.
 fill "$filled" src/main.rs refresh_interval 'Duration::from_secs(16)'
 # Lockdown's, after the switches'.
 fill "$filled" src/main.rs max_reason_chars '77'
 fill "$filled" src/main.rs refresh_interval 'Duration::from_secs(18)'
+fill "$filled" src/main.rs check_timeout 'Duration::from_millis(750)'
+fill "$filled" src/main.rs show_failed_checks 'true'
 no_blanks_left "$filled"
 
 # The seal files, made up for this check: none mirrors any application's own rules.
@@ -405,6 +409,7 @@ turn_off "$off" src/main.rs AUDIT AuditPolicy
 turn_off "$off" src/main.rs REQUEST_LIMITS LimitPolicy
 turn_off "$off" src/main.rs SWITCHES SwitchPolicy
 turn_off "$off" src/main.rs LOCKDOWN LockdownPolicy
+turn_off "$off" src/main.rs READINESS ReadinessPolicy
 no_blanks_left "$off"
 refused_build "$off" "$development" \
     "$seal_variable is set, but the profile does not seal its configuration; unset it"

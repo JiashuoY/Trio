@@ -26,9 +26,10 @@ use serde_json::{Value, json};
 use trio::{
     AssembleFuture, Assembly, BuildReport, BuildReportAccess, BuildStamp, Components, Config,
     Configuration, ForwardedFor, Kind, Listen, Messages, PoolPolicy, Presence, Profile,
-    RefusedRoles, ReportedOption, ReportedSeal, ReportedSetting, ReportedTrio, Seal, SealMode,
-    SealPolicy, Sealing, ServicePolicy, Setting, SettingValues, SignIn, SignInConfig, SignInKind,
-    Storage, StorageConfig, TrioComponents, UnknownVariablePolicy, Variables,
+    ReadinessPolicy, RefusedRoles, ReportedOption, ReportedSeal, ReportedSetting, ReportedTrio,
+    Seal, SealMode, SealPolicy, Sealing, ServicePolicy, Setting, SettingValues, SignIn,
+    SignInConfig, SignInKind, Storage, StorageConfig, TrioComponents, UnknownVariablePolicy,
+    Variables,
     trio_i18n::{Owner, PackPolicy, PackSet, PackSource},
 };
 use trio_audit::{Audit, AuditPolicy, Change};
@@ -39,7 +40,7 @@ use trio_core::{
     utc_text,
 };
 use trio_embedded::{Embedded, EmbeddedPolicy};
-use trio_guard::GuardPolicy;
+use trio_guard::{GuardPolicy, LimitPolicy};
 use trio_identity::SessionPolicy;
 use trio_identity::testing::{Account, FakeProvider, PUBLIC_URL, account};
 use trio_postgres::{
@@ -200,6 +201,13 @@ impl Profile for TestProfile {
             listen: Listen::AnyAddress,
             forwarded_for: ForwardedFor::TrustedProxies,
         }
+    }
+
+    fn readiness(&self) -> Option<ReadinessPolicy> {
+        Some(ReadinessPolicy {
+            check_timeout: Duration::from_millis(750),
+            show_failed_checks: true,
+        })
     }
 
     fn build_report(&self) -> BuildReportAccess {
@@ -406,6 +414,9 @@ async fn nobody_is_served_without_signing_in() {
     let trio = trio().await;
     let live = Call::get("/health/live").send(&trio.router).await;
     assert_eq!(live.status, StatusCode::OK);
+    let ready = Call::get("/health/ready").send(&trio.router).await;
+    assert_eq!(ready.status, StatusCode::OK);
+    assert_eq!(ready.body, json!({"status": "ready"}));
     for path in [
         "/api/v1/modules",
         "/api/v1/greetings",
@@ -1602,6 +1613,86 @@ async fn the_liveness_check_reads_no_credential() {
     assert_eq!(elsewhere.status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+#[tokio::test]
+async fn readiness_reads_no_credential_and_may_be_left_alone_by_the_limits() {
+    let provider = FakeProvider::start().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let guard = GuardPolicy::for_tests();
+    let profile = Custom {
+        guard: GuardPolicy {
+            limits: Some(LimitPolicy {
+                readiness_exempt: true,
+                ..guard.limits.clone().unwrap()
+            }),
+            ..guard
+        },
+        ..Custom::new()
+    };
+    let router = trio::build(
+        &profile,
+        application(),
+        store.store(),
+        signing_in(&provider),
+    )
+    .await
+    .unwrap();
+    let ada = provider.sign_in(&router, &ada()).await.unwrap();
+    let changed = Call::new(Method::PUT, "/api/v1/trio/guard/limits")
+        .header("cookie", &ada)
+        .json(json!({
+            "protection": "on", "requests_per_minute": 4,
+            "request_timeout_seconds": 37, "refusal_wait_seconds": 0,
+        }))
+        .send(&router)
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    // Without the storage, any credential check would fail; readiness makes none, is
+    // never limited, and finds the storage gone.
+    store.break_storage();
+    for _ in 0..20 {
+        for (header, value) in [
+            ("cookie", "trio_session=forged"),
+            ("authorization", "Bearer forged"),
+        ] {
+            let ready = Call::get("/health/ready")
+                .header(header, value)
+                .send(&router)
+                .await;
+            assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE, "{header}");
+            assert_eq!(
+                ready.body,
+                json!({"status": "not_ready", "failed": ["storage"]})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn readiness_is_served_only_when_the_profile_chooses_it() {
+    let provider = FakeProvider::start().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let profile = Custom {
+        readiness: None,
+        ..Custom::new()
+    };
+    let router = trio::build(
+        &profile,
+        application(),
+        store.store(),
+        signing_in(&provider),
+    )
+    .await
+    .unwrap();
+    let reply = Call::get("/health/ready").send(&router).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.code(), "not_found");
+    assert_eq!(reply.body["error"]["key"], "test.nothing_served");
+    assert_eq!(
+        Call::get("/health/live").send(&router).await.status,
+        StatusCode::OK
+    );
+}
+
 /// A profile whose policies are the test profile's, unless replaced.
 struct Custom {
     name: &'static str,
@@ -1613,6 +1704,7 @@ struct Custom {
     session: SessionPolicy,
     guard: GuardPolicy,
     service: ServicePolicy,
+    readiness: Option<ReadinessPolicy>,
     build_report: BuildReportAccess,
     own_policy: String,
     messages: Messages,
@@ -1630,6 +1722,7 @@ impl Custom {
             session: SessionPolicy::for_tests(),
             guard: GuardPolicy::for_tests(),
             service: TestProfile.service_policy(),
+            readiness: TestProfile.readiness(),
             build_report: BuildReportAccess::Off,
             own_policy: String::new(),
             messages: messages_for_tests(),
@@ -1671,6 +1764,10 @@ impl Profile for Custom {
 
     fn service_policy(&self) -> ServicePolicy {
         self.service.clone()
+    }
+
+    fn readiness(&self) -> Option<ReadinessPolicy> {
+        self.readiness.clone()
     }
 
     fn build_report(&self) -> BuildReportAccess {
@@ -1918,6 +2015,16 @@ fn a_profile_that_does_not_hold_together_serves_nothing() {
                 ..Custom::new()
             },
             "write_wait_timeout",
+        ),
+        (
+            Custom {
+                readiness: Some(ReadinessPolicy {
+                    check_timeout: Duration::ZERO,
+                    show_failed_checks: true,
+                }),
+                ..Custom::new()
+            },
+            "readiness check_timeout must be above zero",
         ),
     ] {
         let error = trio::validate(&broken).unwrap_err();
@@ -2198,6 +2305,10 @@ impl Profile for OwnCore {
 
     fn service_policy(&self) -> ServicePolicy {
         TestProfile.service_policy()
+    }
+
+    fn readiness(&self) -> Option<ReadinessPolicy> {
+        TestProfile.readiness()
     }
 
     fn build_report(&self) -> BuildReportAccess {
@@ -2490,6 +2601,10 @@ impl Profile for Refusing {
 
     fn service_policy(&self) -> ServicePolicy {
         TestProfile.service_policy()
+    }
+
+    fn readiness(&self) -> Option<ReadinessPolicy> {
+        TestProfile.readiness()
     }
 
     fn build_report(&self) -> BuildReportAccess {
@@ -3472,6 +3587,10 @@ impl Profile for Settled {
         TestProfile.service_policy()
     }
 
+    fn readiness(&self) -> Option<ReadinessPolicy> {
+        TestProfile.readiness()
+    }
+
     fn build_report(&self) -> BuildReportAccess {
         BuildReportAccess::Off
     }
@@ -3667,6 +3786,10 @@ impl Profile for OwnReport {
 
     fn service_policy(&self) -> ServicePolicy {
         TestProfile.service_policy()
+    }
+
+    fn readiness(&self) -> Option<ReadinessPolicy> {
+        TestProfile.readiness()
     }
 
     fn build_report(&self) -> BuildReportAccess {
@@ -3950,6 +4073,23 @@ fn the_policy_digest_follows_the_policy() {
             },
         ),
         (
+            "readiness",
+            Custom {
+                readiness: None,
+                ..Custom::new()
+            },
+        ),
+        (
+            "how readiness answers",
+            Custom {
+                readiness: Some(ReadinessPolicy {
+                    show_failed_checks: false,
+                    ..TestProfile.readiness().unwrap()
+                }),
+                ..Custom::new()
+            },
+        ),
+        (
             "the build report",
             Custom {
                 build_report: BuildReportAccess::Administrators,
@@ -4081,6 +4221,7 @@ fn the_policy_digest_follows_the_policy() {
          components Application { sign_in: None }\n\
          service ServicePolicy { max_request_body_bytes: 3210, listen: AnyAddress, \
          forwarded_for: TrustedProxies }\n\
+         readiness Some(ReadinessPolicy { check_timeout: 750ms, show_failed_checks: true })\n\
          build-report Application\n\
          messages MessagesPolicy { base_language: \"en\", languages: [\"en\", \"fr\"], \
          policy: PackPolicy { max_pack_bytes: 4096, max_text_chars: 120, max_name_chars: 30, \
@@ -4090,7 +4231,7 @@ fn the_policy_digest_follows_the_policy() {
     );
     assert_eq!(
         trio::policy_digest(&pinned),
-        "sha256:f05b780163b9b07e454bf4b1ffb186e8780391ac37f03afc5fa8cc643e8eefd2"
+        "sha256:dae41c2822595bc370a641fefbf6191dee975c29987e5443767f59eeb0afe3b6"
     );
 }
 

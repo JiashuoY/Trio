@@ -5,7 +5,9 @@
 //! provider or with local accounts, as the application chooses. Around it, four
 //! hardening options can each be turned on: an append-only audit trail, request limits
 //! per client, module switches that let administrators switch a module off, and
-//! lockdown, which switches the whole application off at once.
+//! lockdown, which switches the whole application off at once. Liveness answers anybody;
+//! readiness, which checks the storage and the application's own checks, answers anybody
+//! too when the profile chooses it with [`Profile::readiness`].
 //!
 //! Trio holds mechanism only. An application is Trio plus a [`Profile`], linked at
 //! compile time, that names the application and gives every policy value: how people
@@ -42,7 +44,7 @@
 //! use axum::{Router, http::StatusCode, routing::post};
 //! use trio::{
 //!     AssembleFuture, Assembly, BuildReportAccess, BuildStamp, Components, Configuration,
-//!     Messages, Profile, ServicePolicy, Storage,
+//!     Messages, Profile, ReadinessPolicy, ServicePolicy, Storage,
 //!     trio_i18n::{Owner, PackSet, PackSource},
 //! };
 //! use trio_audit::Audit;
@@ -138,6 +140,11 @@
 //!
 //!     fn service_policy(&self) -> ServicePolicy {
 //!         todo!("choose the largest request body, where to listen, and the proxies")
+//!     }
+//!
+//!     // Nothing answers readiness.
+//!     fn readiness(&self) -> Option<ReadinessPolicy> {
+//!         None
 //!     }
 //!
 //!     // Nobody reads the build report.
@@ -248,7 +255,7 @@ pub use trio_embedded::EmbeddedPolicy;
 pub use trio_postgres::{PoolPolicy, RefusedRoles};
 
 pub use trio_audit::AuditPolicy;
-pub use trio_core::Localizer;
+pub use trio_core::{Localizer, ReadinessPolicy};
 pub use trio_guard::{GuardPolicy, LimitPolicy, LockdownPolicy, SwitchPolicy};
 pub use trio_i18n;
 pub use trio_identity::{
@@ -480,6 +487,12 @@ pub trait Profile {
     /// The largest request body, which addresses the service may listen on, and
     /// whether reverse proxies are believed.
     fn service_policy(&self) -> ServicePolicy;
+
+    /// Whether the service answers readiness at /health/ready, and how: `None` serves
+    /// nothing there. Readiness answers anybody, signed in or not, and runs Trio's
+    /// storage check and every check the application adds with
+    /// [`App::readiness_check`](trio_core::App::readiness_check).
+    fn readiness(&self) -> Option<ReadinessPolicy>;
 
     /// Who reads the build report.
     fn build_report(&self) -> BuildReportAccess;
@@ -731,6 +744,9 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
         profile.service_policy().validate(),
         profile.storage().validate(),
     ];
+    if let Some(readiness) = profile.readiness() {
+        checks.push(readiness.validate());
+    }
     match profile.components() {
         Components::Trio(components) => {
             checks.extend(components.validate());
@@ -982,6 +998,10 @@ impl Built {
 /// started as they are, and one of them must authenticate requests. Trio adds only the
 /// build report extension, when the profile chooses it.
 ///
+/// In both modes, when [`Profile::readiness`] chooses it, the service answers readiness
+/// at [`READINESS_PATH`](trio_core::READINESS_PATH), with
+/// [`App::serve_readiness`](trio_core::App::serve_readiness).
+///
 /// The [`BuildReport`] is made from the profile and `app`'s modules before anything
 /// starts. With [`BuildReportAccess::Administrators`], Trio adds a component after its
 /// own that serves it at [`BUILD_REPORT_PATH`], behind sign-in like every route, and
@@ -1044,6 +1064,10 @@ pub async fn build<P: Profile + ?Sized>(
             (app, Some(audit))
         }
         Components::Application { .. } => (app, None),
+    };
+    let app = match profile.readiness() {
+        Some(policy) => app.serve_readiness(policy),
+        None => app,
     };
     app.check(&store)?;
     // The merged catalog is the one the service keeps for its life.

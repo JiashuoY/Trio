@@ -6,7 +6,10 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use axum::{
@@ -30,12 +33,13 @@ use crate::{
 };
 
 /// A storage adapter for tests of the application's composition: it remembers the
-/// schemas it was asked to prepare or reset and keeps no records. Clones share what they
-/// remember.
+/// schemas it was asked to prepare or reset and keeps no records. It can be made
+/// unavailable, as storage that cannot be reached. Clones share what they remember.
 #[derive(Clone, Debug, Default)]
 pub struct TestAdapter {
     applied: Arc<Mutex<Vec<String>>>,
     resets: Arc<Mutex<Vec<Vec<String>>>>,
+    unavailable: Arc<AtomicBool>,
 }
 
 impl TestAdapter {
@@ -60,6 +64,12 @@ impl TestAdapter {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Makes the adapter unavailable, or available again: while it is unavailable, every
+    /// transaction it is asked to begin fails.
+    pub fn set_unavailable(&self, unavailable: bool) {
+        self.unavailable.store(unavailable, Ordering::SeqCst);
     }
 }
 
@@ -132,7 +142,12 @@ impl Adapter for TestAdapter {
     }
 
     fn begin(&self) -> StorageFuture<'_, Box<dyn Transaction>> {
-        Box::pin(async { Ok(Box::new(TestTransaction) as Box<dyn Transaction>) })
+        Box::pin(async {
+            if self.unavailable.load(Ordering::SeqCst) {
+                return Err(StorageError::failed("the test adapter is unavailable"));
+            }
+            Ok(Box::new(TestTransaction) as Box<dyn Transaction>)
+        })
     }
 }
 

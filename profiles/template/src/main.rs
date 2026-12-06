@@ -15,11 +15,12 @@
 //! with your values; the template offers each with its values blank, and `None` leaves
 //! it off.
 //!
-//! Three more choices have no default either: who reads the build report, which says
-//! what the program was built with; the messages, namely the language people are shown
-//! errors in, the packs holding the texts, their limits, and the key each of Trio's
-//! refusal reasons is shown under; and the application's own policy values, which Trio
-//! hashes into the policy digest with every value above.
+//! Four more choices have no default either: whether the service answers readiness, and
+//! how; who reads the build report, which says what the program was built with; the
+//! messages, namely the language people are shown errors in, the packs holding the
+//! texts, their limits, and the key each of Trio's refusal reasons is shown under; and
+//! the application's own policy values, which Trio hashes into the policy digest with
+//! every value above.
 //!
 //! `validate` checks when the application starts that the values hold together, such
 //! as the idle timeout fitting in the session lifetime, or the audit trail's caps
@@ -33,7 +34,8 @@ use std::{process::ExitCode, time::Duration};
 use trio::{
     AssembleFuture, Assembly, AuditPolicy, BuildReportAccess, BuildStamp, Components,
     Configuration, ForwardedFor, LimitPolicy, Listen, LockdownPolicy, Messages, Profile,
-    ServicePolicy, SessionPolicy, SignIn, Storage, SwitchPolicy, TrioComponents,
+    ReadinessPolicy, ServicePolicy, SessionPolicy, SignIn, Storage, SwitchPolicy,
+    TrioComponents,
     trio_i18n::{Owner, PackPolicy, PackSet, PackSource},
 };
 use trio_core::{App, Reason};
@@ -207,6 +209,13 @@ const REQUEST_LIMITS: Option<LimitPolicy> = Some(LimitPolicy {
     // How often every process reads the stored limits again, so a change made through
     // one process applies in all of them. Above zero.
     refresh_interval: compile_error!("choose how often the stored limits are reread"),
+    // Whether the limits leave readiness, `GET /health/ready`, alone, as they leave
+    // liveness: `true` never refuses a deployment that probes often from one address,
+    // but then anyone may probe without limit, and each probe opens a storage
+    // transaction: with the embedded adapter it holds the one writer, so a flood of
+    // probes can make other writes wait past `write_wait_timeout`, and with PostgreSQL
+    // it takes a pool connection; `false` counts probes like any other request.
+    readiness_exempt: compile_error!("choose whether the request limits leave readiness alone"),
 });
 
 // Module switches. Off unless turned on: replace `Some(SwitchPolicy { .. })` with `None`
@@ -250,6 +259,23 @@ const SERVICE_POLICY: ServicePolicy = ServicePolicy {
     // refuses to start while it is set.
     forwarded_for: compile_error!("choose whether reverse proxies are believed"),
 };
+
+// Readiness: whether the service can do its work now, as a load balancer or an
+// orchestrator asks before sending it requests. When served, `GET /health/ready` answers
+// anyone, signed in or not, and reads no credential. It runs Trio's storage check, named
+// `storage`, and every check the application adds with `App::readiness_check`, all at
+// once: 200 `{"status": "ready"}` when all pass, 503 `{"status": "not_ready"}` when any
+// fails or runs past the timeout. Each failure is logged with its message, which the
+// answer never shows. Replace `Some(ReadinessPolicy { .. })` with `None` to serve
+// nothing there.
+
+const READINESS: Option<ReadinessPolicy> = Some(ReadinessPolicy {
+    // How long one check may take before it counts as failed. Above zero.
+    check_timeout: compile_error!("choose how long one readiness check may take"),
+    // Whether a not-ready answer names the failed checks, as `"failed": [..]`: `true`
+    // tells whoever asks which check failed; `false` keeps it to the log.
+    show_failed_checks: compile_error!("choose whether a not-ready answer names the failed checks"),
+});
 
 // The build report: what the program was built with, namely the profile, Trio's version
 // and revision, the Cargo features, the storage and sign-in adapters, the options, the
@@ -331,8 +357,9 @@ impl Profile for Application {
     fn assemble<'a>(&'a self, assembly: &'a Assembly) -> AssembleFuture<'a> {
         // Add the application's modules here with `App::module`, each naming the modules
         // it requires in `Module::requires`, their storage with `App::postgres_sql` or
-        // `App::embedded_tables`, and a fallback for the paths no module claims with
-        // `App::fallback_service`. This runs once the service listens: `assembly` holds
+        // `App::embedded_tables`, a fallback for the paths no module claims with
+        // `App::fallback_service`, and its own readiness checks with
+        // `App::readiness_check`. This runs once the service listens: `assembly` holds
         // the storage, the sign-in configuration, the address listened on, and the
         // values of the settings `src/configuration.rs` declares. Storage is prepared
         // after this returns, each module's after the modules it requires; read records
@@ -370,6 +397,10 @@ impl Profile for Application {
 
     fn service_policy(&self) -> ServicePolicy {
         SERVICE_POLICY
+    }
+
+    fn readiness(&self) -> Option<ReadinessPolicy> {
+        READINESS
     }
 
     fn build_report(&self) -> BuildReportAccess {

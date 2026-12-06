@@ -69,6 +69,13 @@ pub struct LimitPolicy {
     /// How often every process reads the stored settings again, so a change made
     /// through one process applies in all of them.
     pub refresh_interval: Duration,
+    /// Whether the limits leave /health/ready alone, as they leave liveness: a
+    /// deployment probing often from one address is then never refused, but anyone may
+    /// probe without limit, and each probe opens a storage transaction: with the
+    /// embedded adapter it holds the one writer, so a flood of probes can make other
+    /// writes wait past `write_wait_timeout`; with PostgreSQL it takes a pool
+    /// connection.
+    pub readiness_exempt: bool,
 }
 
 /// Module switches.
@@ -267,6 +274,7 @@ impl LimitPolicy {
             ipv6_client_prefix_bits: 61,
             max_refused_reported: 29,
             refresh_interval: Duration::from_secs(47),
+            readiness_exempt: false,
         }
     }
 }
