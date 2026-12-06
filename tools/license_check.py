@@ -4,8 +4,8 @@
 Reads `cargo metadata` for every target platform and accepts a crate when one of the
 alternatives in its SPDX license expression uses only the permissive licenses listed
 below. Copyleft licenses (GPL, LGPL, AGPL, MPL, EPL, and the like) are refused, as is a
-crate with no license. Trio's own crates must be licensed AGPL-3.0-only. Permissive
-dependencies keep Trio free to be licensed under other terms as well. See
+crate with no license. Trio's own crates must be licensed MIT OR Apache-2.0. Permissive
+dependencies keep Trio, and the software built on it, free of copyleft terms. See
 docs/decisions.md#license-and-reuse.
 """
 
@@ -14,10 +14,10 @@ import re
 import subprocess
 import sys
 
-PROJECT_LICENSE = "AGPL-3.0-only"
+PROJECT_LICENSE = "MIT OR Apache-2.0"
 
-# Permissive licenses whose code may be used in closed-source software, keeping their
-# notices.
+# Permissive licenses whose code may be used under Trio's own license and in
+# closed-source software built on it, keeping their notices.
 COMPATIBLE = {
     "0BSD",
     "Apache-2.0",
@@ -97,7 +97,7 @@ def main():
         elif not license_expression:
             problems.append(f"{name}: no SPDX license expression")
         elif not acceptable(license_expression):
-            problems.append(f"{name}: {license_expression} is not known to allow closed-source use")
+            problems.append(f"{name}: {license_expression} is not a known permissive license")
     if problems:
         print("License check failed:", *problems, sep="\n  ")
         return 1

@@ -289,17 +289,17 @@ mod tests {
     fn distinct_modules_pass() {
         let modules = [
             module("identity", Some("/api/v1/identity")),
-            module("task-queue", Some("/api/v1/task-queue")),
+            module("note-board", Some("/api/v1/note-board")),
         ];
         assert!(check_modules(&modules).is_empty());
-        assert_eq!(modules[1].schema(), "task_queue");
+        assert_eq!(modules[1].schema(), "note_board");
     }
 
     #[test]
     fn duplicates_bad_ids_and_overlapping_prefixes_are_reported() {
         let modules = [
             module("identity", Some("/api/v1/identity")),
-            module("identity", Some("/api/v1/identity/people")),
+            module("identity", Some("/api/v1/identity/badges")),
             module("Bad_ID", None),
         ];
         let problems = check_modules(&modules);

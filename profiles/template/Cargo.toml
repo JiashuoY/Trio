@@ -6,7 +6,7 @@ description = "A blank Trio profile: every policy value is left for the applicat
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
-license = "AGPL-3.0-only"
+license = "MIT OR Apache-2.0"
 publish = false
 
 [features]
