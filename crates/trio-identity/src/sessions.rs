@@ -20,8 +20,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use trio_audit::Change;
 use trio_core::{
-    Actor, ActorKind, ApiError, ClientAddress, LIVENESS_PATH, Reason, Role, SESSION_COOKIE,
-    StorageError, Transaction, cookie, is_public,
+    Actor, ActorKind, ApiError, ClientAddress, LIVENESS_PATH, READINESS_PATH, Reason, Role,
+    SESSION_COOKIE, StorageError, Transaction, cookie, is_public,
 };
 
 use crate::{
@@ -482,9 +482,11 @@ pub(crate) async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Response {
-    // The liveness check answers anyone and is never limited, so it must not read a
-    // credential either: a forged cookie would cost a database round trip each time.
-    if request.uri().path() == LIVENESS_PATH {
+    // The liveness and readiness checks answer anyone and may be left alone by the
+    // limits, so they must not read a credential either: a forged cookie would cost a
+    // database round trip each time.
+    let path = request.uri().path();
+    if path == LIVENESS_PATH || path == READINESS_PATH {
         return next.run(request).await;
     }
     let changes = !matches!(

@@ -13,8 +13,8 @@ use axum::{
 use serde_json::{Value, json};
 use trio::{
     AssembleFuture, Assembly, BuildReportAccess, BuildStamp, Components, Configuration,
-    ForwardedFor, Listen, Localizer, Messages, Profile, ServicePolicy, SignIn, SignInConfig,
-    Storage, TrioComponents,
+    ForwardedFor, Listen, Localizer, Messages, Profile, ReadinessPolicy, ServicePolicy, SignIn,
+    SignInConfig, Storage, TrioComponents,
     trio_i18n::{Owner, PackPolicy, PackSet, PackSource, parse_upload},
 };
 use trio_audit::AuditPolicy;
@@ -123,6 +123,10 @@ impl Profile for Packs {
             listen: Listen::AnyAddress,
             forwarded_for: ForwardedFor::TrustedProxies,
         }
+    }
+
+    fn readiness(&self) -> Option<ReadinessPolicy> {
+        None
     }
 
     fn build_report(&self) -> BuildReportAccess {

@@ -15,8 +15,8 @@ use axum::{
 };
 use trio_audit::Refusal;
 use trio_core::{
-    Actor, ApiError, Catalog, LIVENESS_PATH, Localizer, Module, Reason, carries_credential,
-    client_address, tries_password,
+    Actor, ApiError, Catalog, LIVENESS_PATH, Localizer, Module, READINESS_PATH, Reason,
+    carries_credential, client_address, tries_password,
 };
 
 use crate::{Guard, InForce, buckets::retry_after};
@@ -57,9 +57,10 @@ fn too_many_requests(client: &str, wait: Duration) -> Response {
 /// requests with one by the address's failed credentials, before authentication
 /// touches the database; then ends a request that runs past the timeout. A credential
 /// that authenticated recently passes the failed credentials, so a flood of forged
-/// ones from a shared address does not lock out the people behind it.
+/// ones from a shared address does not lock out the people behind it. The liveness
+/// check, and readiness when the limit policy exempts it, pass untouched.
 pub(crate) async fn limit(State(guard): State<Guard>, request: Request, next: Next) -> Response {
-    if request.uri().path() == LIVENESS_PATH {
+    if guard.unlimited(request.uri().path()) {
         return next.run(request).await;
     }
     let address = address_text(
@@ -130,7 +131,7 @@ pub(crate) async fn limit(State(guard): State<Guard>, request: Request, next: Ne
 /// credential but acts as nobody reaches here only on a public path, and counts
 /// against its client address.
 pub(crate) async fn admit(State(guard): State<Guard>, request: Request, next: Next) -> Response {
-    if request.uri().path() == LIVENESS_PATH {
+    if guard.unlimited(request.uri().path()) {
         return next.run(request).await;
     }
     let client = match request.extensions().get::<Actor>() {
@@ -156,6 +157,20 @@ pub(crate) async fn admit(State(guard): State<Guard>, request: Request, next: Ne
         return too_many_requests(&client, wait);
     }
     next.run(request).await
+}
+
+impl Guard {
+    /// Whether the limits leave `path` alone: the liveness check always, and readiness
+    /// when the limit policy exempts it.
+    fn unlimited(&self, path: &str) -> bool {
+        path == LIVENESS_PATH
+            || (path == READINESS_PATH
+                && self
+                    .policy()
+                    .limits
+                    .as_ref()
+                    .is_some_and(|limits| limits.readiness_exempt))
+    }
 }
 
 impl InForce {

@@ -19,7 +19,7 @@ use axum::{
 use serde_json::{Value, json};
 use trio_audit::{Audit, AuditPolicy};
 use trio_core::{
-    App, Component, Module, Status, TrustedProxies,
+    App, Component, Module, READINESS_PATH, ReadinessPolicy, Status, TrustedProxies,
     testing::{Call, Reply, TestAuthentication},
 };
 use trio_embedded::{Embedded, EmbeddedPolicy};
@@ -238,6 +238,10 @@ async fn compose(
         .component(TestAuthentication)
         .component(guard.clone())
         .trusted_proxies(proxies)
+        .serve_readiness(ReadinessPolicy {
+            check_timeout: Duration::from_millis(750),
+            show_failed_checks: true,
+        })
         .start(&store.store())
         .await
         .expect("the application starts");
@@ -624,6 +628,46 @@ async fn the_liveness_check_is_never_limited() {
 }
 
 #[tokio::test]
+async fn readiness_is_left_alone_only_when_the_limit_policy_exempts_it() {
+    let exempt = Harness::with(
+        TrustedProxies::default(),
+        GuardPolicy {
+            limits: Some(LimitPolicy {
+                readiness_exempt: true,
+                ..limit_policy()
+            }),
+            ..GuardPolicy::for_tests()
+        },
+    )
+    .await;
+    exempt.limits(settings(4)).await;
+    for _ in 0..30 {
+        let reply = exempt
+            .send(Call::get(READINESS_PATH).from(address(8)))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        assert_eq!(reply.body, json!({"status": "ready"}));
+    }
+    assert!(exempt.guard.refused().is_empty());
+
+    let limited = Harness::start().await;
+    assert!(!limit_policy().readiness_exempt);
+    limited.limits(settings(4)).await;
+    let mut statuses = Vec::new();
+    for _ in 0..30 {
+        statuses.push(
+            limited
+                .send(Call::get(READINESS_PATH).from(address(8)))
+                .await
+                .status,
+        );
+    }
+    assert_eq!(statuses[0], StatusCode::OK);
+    assert_eq!(statuses[29], StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.guard.refused()[0].client, "address:10.0.0.8");
+}
+
+#[tokio::test]
 async fn turning_protection_off_lifts_the_limits_but_keeps_the_timeout() {
     let harness = Harness::start().await;
     harness
@@ -904,6 +948,15 @@ async fn a_switched_off_module_refuses_everyone_but_administrators() {
 
     let refused = harness.get(MEMBER, "/api/v1/greetings").await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    // Readiness lies under no module, so a switched-off module leaves it on.
+    assert_eq!(
+        harness.send(Call::get(READINESS_PATH)).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        harness.get(MEMBER, READINESS_PATH).await.status,
+        StatusCode::OK
+    );
     assert_eq!(
         refused.body,
         json!({"error": {
@@ -1056,6 +1109,15 @@ async fn lockdown_refuses_every_module_but_not_trio() {
     );
     assert_eq!(
         harness.send(Call::get("/health/live")).await.status,
+        StatusCode::OK
+    );
+    // Readiness lies under no module, so lockdown leaves it on.
+    assert_eq!(
+        harness.send(Call::get(READINESS_PATH)).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        harness.get(MEMBER, READINESS_PATH).await.status,
         StatusCode::OK
     );
     let off = harness.get(MEMBER, "/api/v1/trio/guard/switched-off").await;

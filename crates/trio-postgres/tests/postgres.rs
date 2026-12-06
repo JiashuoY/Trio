@@ -3,7 +3,7 @@
 //! trail, the owner and the start history, and Trio's engines keeping their records
 //! through it, composed with `App::start`. Needs `TRIO_TEST_DATABASE_URL`.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -13,8 +13,8 @@ use axum::{
 use serde_json::{Value, json};
 use trio_audit::{Audit, AuditPolicy, Change, Refusal};
 use trio_core::{
-    Actor, Adapter, ApiError, App, ClientAddress, Component, Module, OwnerStore, Schema,
-    StartError, Status, StorageError, owner_refusal,
+    Actor, Adapter, ApiError, App, ClientAddress, Component, Module, OwnerStore, READINESS_PATH,
+    ReadinessPolicy, Schema, StartError, Status, StorageError, owner_refusal,
     testing::{Call, Reply, TestAuthentication, member},
 };
 use trio_guard::{Guard, GuardPolicy};
@@ -701,6 +701,31 @@ async fn changed_module_sql_is_refused_at_start() {
     assert!(
         matches!(&error, StartError::Storage(StorageError::Mismatch { schema }) if schema == "notes"),
         "{error}"
+    );
+}
+
+#[tokio::test]
+async fn readiness_checks_the_database() {
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    let router = notes(NOTES_SQL)
+        .component(TestAuthentication)
+        .serve_readiness(ReadinessPolicy {
+            check_timeout: Duration::from_millis(750),
+            show_failed_checks: true,
+        })
+        .start(&postgres.store())
+        .await
+        .unwrap();
+    let ready = Call::get(READINESS_PATH).send(&router).await;
+    assert_eq!(ready.status, StatusCode::OK);
+    assert_eq!(ready.body, json!({"status": "ready"}));
+    postgres.pool().close().await;
+    let gone = Call::get(READINESS_PATH).send(&router).await;
+    assert_eq!(gone.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        gone.body,
+        json!({"status": "not_ready", "failed": ["storage"]})
     );
 }
 

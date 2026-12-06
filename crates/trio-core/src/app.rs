@@ -1,7 +1,7 @@
 //! The application: modules plugged into one HTTP service, with components, sign-in and
 //! the hardening options, around them.
 
-use std::{convert::Infallible, fmt, net::SocketAddr};
+use std::{convert::Infallible, fmt, net::SocketAddr, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -19,12 +19,18 @@ use crate::{
     component::{Component, Stage},
     error::ApiError,
     module::{Module, Status, check_modules, dependency_order, nested},
+    readiness::{
+        Readiness, ReadinessPolicy, ReadyCheck, ReadyFuture, STORAGE_CHECK, valid_check_name,
+    },
     reason::Reason,
     storage::{Schema, StorageError, Store, valid_table_name},
 };
 
 /// The path of the liveness check.
 pub const LIVENESS_PATH: &str = "/health/live";
+/// The path of the readiness check, served when the application chooses it with
+/// [`App::serve_readiness`].
+pub const READINESS_PATH: &str = "/health/ready";
 /// The path of the module catalog.
 pub const CATALOG_PATH: &str = "/api/v1/modules";
 /// The prefix of the API of Trio's own components.
@@ -35,10 +41,10 @@ pub const AUTH_PREFIX: &str = "/auth";
 /// contain any of them.
 pub const RESERVED_PREFIXES: &[&str] = &["/health", CATALOG_PATH, TRIO_API_PREFIX, AUTH_PREFIX];
 
-/// Whether a path is served to anybody, signed in or not: exactly the liveness check,
-/// and everything under `/auth/`. Every other path needs an actor.
+/// Whether a path is served to anybody, signed in or not: exactly the liveness and
+/// readiness checks, and everything under `/auth/`. Every other path needs an actor.
 pub fn is_public(path: &str) -> bool {
-    path == LIVENESS_PATH || path.starts_with("/auth/")
+    path == LIVENESS_PATH || path == READINESS_PATH || path.starts_with("/auth/")
 }
 
 /// Whether a path equals or lies under one of the [`RESERVED_PREFIXES`] Trio serves
@@ -109,6 +115,8 @@ pub struct App {
     components: Vec<Box<dyn Component>>,
     trusted_proxies: TrustedProxies,
     fallback: Option<Router>,
+    readiness_checks: Vec<(&'static str, ReadyCheck)>,
+    readiness: Option<ReadinessPolicy>,
 }
 
 impl App {
@@ -205,6 +213,32 @@ impl App {
         self
     }
 
+    /// Adds a check readiness runs, named `name` in a not-ready answer: lowercase
+    /// letters, digits and '-', unique, and not `storage`, Trio's own storage check.
+    /// Each readiness request calls `check` once, beside every other check, and counts it
+    /// failed when it errs or runs past the policy's timeout. Its message is logged and
+    /// never shown.
+    pub fn readiness_check(
+        mut self,
+        name: &'static str,
+        check: impl Fn() -> ReadyFuture + Send + Sync + 'static,
+    ) -> Self {
+        self.readiness_checks.push((name, Arc::new(check)));
+        self
+    }
+
+    /// Serves readiness at [`READINESS_PATH`] to anybody, signed in or not, keeping to
+    /// `policy`: Trio's storage check and every [check](App::readiness_check) the
+    /// application added run at once; all passing answers 200 `{"status": "ready"}`, any
+    /// failing 503 `{"status": "not_ready"}`, with `"failed"` naming the failed checks,
+    /// storage first and the rest in the order they were added, when the policy shows
+    /// them. Each failure is logged at warn with its message. Without it nothing is
+    /// served there. Only [`App::start`], which has a store, serves it.
+    pub fn serve_readiness(mut self, policy: ReadinessPolicy) -> Self {
+        self.readiness = Some(policy);
+        self
+    }
+
     /// The modules plugged in so far, in order.
     pub fn modules(&self) -> impl Iterator<Item = &Module> {
         self.modules.iter().map(|(module, _)| module)
@@ -228,10 +262,14 @@ impl App {
             problems
                 .push("the application has storage or components; start it with App::start".into());
         }
+        if self.readiness.is_some() {
+            problems
+                .push("readiness reads the storage; start the application with App::start".into());
+        }
         if !problems.is_empty() {
             return Err(AppError { problems });
         }
-        let (router, _, _) = self.assemble();
+        let (router, _, _) = self.assemble(None);
         Ok(router)
     }
 
@@ -294,7 +332,7 @@ impl App {
         }
 
         let proxies = self.trusted_proxies.clone();
-        let (mut router, catalog, components) = self.assemble();
+        let (mut router, catalog, components) = self.assemble(Some(store));
         for stage in [
             Stage::Refusals,
             Stage::Switches,
@@ -414,6 +452,7 @@ impl App {
         }
         problems.extend(self.storage_problems(&descriptors));
         problems.extend(self.message_problems(&descriptors));
+        problems.extend(self.readiness_problems());
         let mut paths: Vec<(&'static str, &'static str)> = Vec::new();
         for (index, component) in self.components.iter().enumerate() {
             let name = component.name();
@@ -538,8 +577,38 @@ impl App {
         problems
     }
 
-    /// The routes of Trio, the components, and the modules, without any layers.
-    fn assemble(self) -> (Router, Catalog, Vec<Box<dyn Component>>) {
+    /// Every reason the readiness checks and policy do not hold together.
+    fn readiness_problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (index, (name, _)) in self.readiness_checks.iter().enumerate() {
+            if *name == STORAGE_CHECK {
+                problems
+                    .push("readiness check storage is Trio's own; choose another name".to_owned());
+            } else if !valid_check_name(name) {
+                problems.push(format!(
+                    "readiness check {name:?} must be lowercase letters, digits, and '-'"
+                ));
+            }
+            if self.readiness_checks[..index]
+                .iter()
+                .any(|(other, _)| other == name)
+            {
+                problems.push(format!("readiness check {name} is added twice"));
+            }
+        }
+        match &self.readiness {
+            None if !self.readiness_checks.is_empty() => {
+                problems.push("readiness checks are added but readiness is not served".to_owned())
+            }
+            Some(policy) => problems.extend(policy.validate().err()),
+            None => {}
+        }
+        problems
+    }
+
+    /// The routes of Trio, the components, and the modules, without any layers; with
+    /// readiness when the application serves it and `store` is given.
+    fn assemble(self, store: Option<&Store>) -> (Router, Catalog, Vec<Box<dyn Component>>) {
         let descriptors: Vec<Module> = self.modules().copied().collect();
         let catalog = Catalog(Box::leak(descriptors.into_boxed_slice()));
         let mut router = Router::new()
@@ -550,6 +619,14 @@ impl App {
             .route(CATALOG_PATH, get(list_modules))
             .route(&format!("{CATALOG_PATH}/{{id}}"), get(get_module))
             .with_state(catalog);
+        if let (Some(policy), Some(store)) = (self.readiness, store) {
+            let readiness = Readiness {
+                store: store.clone(),
+                checks: self.readiness_checks.into(),
+                policy,
+            };
+            router = router.route(READINESS_PATH, get(move || readiness.clone().answer()));
+        }
         for component in &self.components {
             router = router.merge(component.routes(catalog));
         }
@@ -1549,6 +1626,187 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 "component broken could not start: no luck"
+            );
+        }
+
+        /// The made-up readiness policy of these tests.
+        fn readiness(show_failed_checks: bool) -> ReadinessPolicy {
+            ReadinessPolicy {
+                check_timeout: std::time::Duration::from_millis(750),
+                show_failed_checks,
+            }
+        }
+
+        /// A check that passes.
+        fn passes() -> ReadyFuture {
+            Box::pin(async { Ok(()) })
+        }
+
+        /// A check that fails with a message no answer may show.
+        fn fails() -> ReadyFuture {
+            Box::pin(async { Err("the queue is gone".to_owned()) })
+        }
+
+        /// A check that panics before it makes its future.
+        fn panics() -> ReadyFuture {
+            panic!("the cache client is not set up")
+        }
+
+        /// A check that never ends.
+        fn hangs() -> ReadyFuture {
+            Box::pin(std::future::pending())
+        }
+
+        async fn started(app: App) -> (Router, TestAdapter) {
+            let (store, adapter) = TestAdapter::store();
+            let router = app
+                .component(TestAuthentication)
+                .start(&store)
+                .await
+                .expect("the application starts");
+            (router, adapter)
+        }
+
+        #[tokio::test]
+        async fn readiness_answers_anybody_ready_when_every_check_passes() {
+            let (router, _) = started(
+                App::new()
+                    .readiness_check("queue", passes)
+                    .readiness_check("mail-relay", passes)
+                    .serve_readiness(readiness(true)),
+            )
+            .await;
+            assert!(is_public(READINESS_PATH));
+            let reply = Call::get(READINESS_PATH).send(&router).await;
+            assert_eq!(reply.status, StatusCode::OK);
+            assert_eq!(reply.body, json!({"status": "ready"}));
+        }
+
+        #[tokio::test]
+        async fn readiness_names_the_checks_that_fail_or_run_past_the_timeout() {
+            tokio::time::pause();
+            let (router, _) = started(
+                App::new()
+                    .readiness_check("queue", fails)
+                    .readiness_check("cache", passes)
+                    .readiness_check("mail-relay", hangs)
+                    .serve_readiness(readiness(true)),
+            )
+            .await;
+            let reply = Call::get(READINESS_PATH).send(&router).await;
+            assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                reply.body,
+                json!({"status": "not_ready", "failed": ["queue", "mail-relay"]})
+            );
+        }
+
+        #[tokio::test]
+        async fn a_check_that_panics_has_failed() {
+            let (router, _) = started(
+                App::new()
+                    .readiness_check("cache", panics)
+                    .readiness_check("queue", passes)
+                    .serve_readiness(readiness(true)),
+            )
+            .await;
+            let reply = Call::get(READINESS_PATH).send(&router).await;
+            assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                reply.body,
+                json!({"status": "not_ready", "failed": ["cache"]})
+            );
+        }
+
+        #[tokio::test]
+        async fn readiness_checks_the_storage_first() {
+            let (router, adapter) = started(
+                App::new()
+                    .readiness_check("queue", fails)
+                    .serve_readiness(readiness(true)),
+            )
+            .await;
+            adapter.set_unavailable(true);
+            let reply = Call::get(READINESS_PATH).send(&router).await;
+            assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                reply.body,
+                json!({"status": "not_ready", "failed": ["storage", "queue"]})
+            );
+            adapter.set_unavailable(false);
+            let reply = Call::get(READINESS_PATH).send(&router).await;
+            assert_eq!(
+                reply.body,
+                json!({"status": "not_ready", "failed": ["queue"]})
+            );
+        }
+
+        #[tokio::test]
+        async fn readiness_may_keep_the_failed_checks_to_the_log() {
+            let (router, adapter) = started(App::new().serve_readiness(readiness(false))).await;
+            assert_eq!(
+                Call::get(READINESS_PATH).send(&router).await.status,
+                StatusCode::OK
+            );
+            adapter.set_unavailable(true);
+            let reply = Call::get(READINESS_PATH).send(&router).await;
+            assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(reply.body, json!({"status": "not_ready"}));
+        }
+
+        #[tokio::test]
+        async fn without_readiness_nothing_answers_there() {
+            let (router, _) = started(App::new()).await;
+            let reply = Call::get(READINESS_PATH).send(&router).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND);
+            assert_eq!(reply.body["error"]["key"], json!("trio.nothing_served"));
+        }
+
+        #[test]
+        fn readiness_checks_must_be_named_well_and_served() {
+            let (store, _) = TestAdapter::store();
+            let error = App::new()
+                .component(TestAuthentication)
+                .readiness_check("Queue", passes)
+                .readiness_check("queue", passes)
+                .readiness_check("queue", passes)
+                .readiness_check("storage", passes)
+                .check(&store)
+                .unwrap_err();
+            let text = error.to_string();
+            for expected in [
+                "readiness check \"Queue\" must be lowercase letters, digits, and '-'",
+                "readiness check queue is added twice",
+                "readiness check storage is Trio's own; choose another name",
+                "readiness checks are added but readiness is not served",
+            ] {
+                assert!(text.contains(expected), "missing {expected:?} in {text}");
+            }
+            let error = App::new()
+                .component(TestAuthentication)
+                .serve_readiness(ReadinessPolicy {
+                    check_timeout: std::time::Duration::ZERO,
+                    show_failed_checks: true,
+                })
+                .check(&store)
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("readiness check_timeout must be above zero"),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn build_refuses_readiness() {
+            let error = App::new()
+                .serve_readiness(readiness(true))
+                .build()
+                .unwrap_err();
+            assert_eq!(
+                error.problems,
+                ["readiness reads the storage; start the application with App::start"]
             );
         }
     }
