@@ -29,10 +29,10 @@ The rules Trio is built by. Change this page in the same pull request that chang
 
 ## License and reuse
 
-- **AGPL-3.0-only.** Trio is copyleft. Whoever distributes software built on Trio, or lets people use it over a network, must offer its complete source, modules and profiles included, under the same license.
-- **Other terms from the project owner.** The project owner may also license Trio under other terms, such as a commercial license for closed-source software built on it. The two rules below keep that possible.
-- **A contributor license agreement.** Every commit author accepts [CLA.md](../CLA.md), which grants the project owner the right to license their contributions under any terms, by adding a line to `CLA-SIGNATURES`. `tools/cla_check.py` refuses pull requests with commits from other authors. Contributors keep their copyright.
-- **Permissive inputs only.** Code may be reused only from projects under a permissive license that allows closed-source use, such as MIT, BSD, ISC, Zlib, or Apache-2.0, keeping their notices. Copyleft code (GPL, LGPL, AGPL, MPL, and the like), code with no license, and code with an unclear license are never read, copied, translated, or adapted, because the project owner could not license it under other terms. Dependencies are checked by `tools/license_check.py` in CI.
+- **MIT OR Apache-2.0.** Trio is permissively dual licensed, at the user's option, so that anyone may use it, build closed-source or open-source software on it, and ship it without offering their source. Every crate and the template profile carry `license = "MIT OR Apache-2.0"`; the texts are `LICENSE-MIT` and `LICENSE-APACHE`.
+- **Inbound equals outbound, no contributor license agreement.** Contributions come in under the same dual license, as section 5 of the Apache-2.0 license describes, unless the contributor states otherwise. Contributors keep their copyright, and no one holds the right to relicense their work.
+- **A Developer Certificate of Origin sign-off.** Every commit carries a `Signed-off-by:` line from its author (`git commit -s`), certifying the [Developer Certificate of Origin](https://developercertificate.org). `tools/dco_check.py` refuses pull requests with a commit whose sign-offs do not include its author's email.
+- **Permissive inputs only.** Code may be reused only from projects under a permissive license, such as MIT, BSD, ISC, Zlib, or Apache-2.0, keeping their notices. Copyleft code (GPL, LGPL, AGPL, MPL, and the like), code with no license, and code with an unclear license are never read, copied, translated, or adapted, so that Trio and the software built on it stay free of copyleft terms. Dependencies are checked by `tools/license_check.py` in CI, which also requires every workspace crate to be licensed MIT OR Apache-2.0.
 
 ## Modules
 
