@@ -7,7 +7,7 @@ use redb::{ReadableTable, TableDefinition, TableError, TableHandle};
 use serde_json::Value;
 use trio_core::Store;
 
-use crate::{Embedded, SCHEMAS, audit::EVENTS, millis};
+use crate::{Embedded, SCHEMAS, audit::EVENTS, millis, owner::STARTS};
 
 /// Milliseconds since 1970, as the adapter keeps times.
 pub fn now() -> i64 {
@@ -62,19 +62,31 @@ impl Embedded {
 
     /// Every audit event as kept, oldest first, with its position.
     pub fn events(&self) -> Vec<(u64, Value)> {
-        let read = self.read().expect("read the events");
-        let events = match read.inner.open_table(EVENTS) {
-            Ok(events) => events,
+        self.positioned(EVENTS)
+    }
+
+    /// Every start as kept, oldest first, with its position: when it started and its
+    /// policy digest.
+    pub fn starts(&self) -> Vec<(u64, Value)> {
+        self.positioned(STARTS)
+    }
+
+    /// Every record of a table keyed by position, oldest first; none when the table
+    /// does not exist.
+    fn positioned(&self, definition: TableDefinition<'_, u64, &'static [u8]>) -> Vec<(u64, Value)> {
+        let read = self.read().expect("read the records");
+        let records = match read.inner.open_table(definition) {
+            Ok(records) => records,
             Err(TableError::TableDoesNotExist(_)) => return Vec::new(),
-            Err(error) => panic!("open the events: {error}"),
+            Err(error) => panic!("open {}: {error}", definition.name()),
         };
-        events
+        records
             .iter()
-            .expect("list the events")
+            .expect("list the records")
             .map(|entry| {
-                let (position, bytes) = entry.expect("read an event");
-                let event = serde_json::from_slice(bytes.value()).expect("events are JSON");
-                (position.value(), event)
+                let (position, bytes) = entry.expect("read a record");
+                let record = serde_json::from_slice(bytes.value()).expect("records are JSON");
+                (position.value(), record)
             })
             .collect()
     }

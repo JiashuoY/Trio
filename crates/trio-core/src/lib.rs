@@ -16,13 +16,16 @@
 //! limits, switches, and lockdown. [`App::start`] prepares the storage of every component
 //! and module through a [`Store`], the storage adapter the application chose, and wraps
 //! the application in the components' layers. Handlers learn who is acting through the
-//! [`Actor`] extractor and answer errors with [`ApiError`].
+//! [`Actor`] extractor and answer errors with [`ApiError`]. The adapters Trio offers also
+//! keep, through [`OwnerStore`], which profile their storage belongs to and the policy
+//! digest of each start.
 
 pub mod actor;
 pub mod app;
 pub mod component;
 pub mod error;
 pub mod module;
+pub mod owner;
 pub mod storage;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -38,6 +41,7 @@ pub use app::{
 pub use component::{Component, Stage, StartFuture};
 pub use error::{ApiError, Payload};
 pub use module::{MAX_MODULE_ID_CHARS, Module, Status};
+pub use owner::{OwnerStore, Ownership, claim_problem, owner_refusal};
 pub use storage::{
     Adapter, Schema, StorageError, StorageFuture, Store, Transaction, downcast, utc_text,
     valid_schema_name, valid_table_name,

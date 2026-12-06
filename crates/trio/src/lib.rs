@@ -156,6 +156,14 @@
 //! The [`BuildReport`] names what the program was built with, for whom
 //! [`Profile::build_report`] chooses, and [`policy_digest`] is one digest of everything
 //! the profile decides.
+//!
+//! The storage belongs to the profile that first started on it. Once every check has
+//! passed, and before anything else is written, [`build`] and `add-administrator` claim
+//! the storage for the profile: the first start records the profile's name, a later
+//! start under another name is refused, and every start appends the policy digest to the
+//! storage's start history and logs it. With Trio's audit trail on, every start of the
+//! service is also an audit event, `trio.start`, by [`SERVICE_ACTOR_ID`]. This is part
+//! of the core, in both component modes, and not an option.
 
 // Built without a storage adapter, as for its own documentation, the crate has no
 // `Storage` to choose, so whatever follows that choice cannot be reached.
@@ -175,10 +183,13 @@ use std::{
 };
 
 use axum::{Extension, Router, extract::DefaultBodyLimit};
+use serde_json::json;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
-use trio_audit::{Audit, AuditStore};
-use trio_core::{Actor, ActorKind, App, Role, StartError, Store, TrustedProxies};
+use trio_audit::{Audit, AuditStore, Change};
+use trio_core::{
+    Actor, ActorKind, App, OwnerStore, Ownership, Role, StartError, Store, TrustedProxies,
+};
 use trio_guard::{Guard, GuardStore};
 use trio_identity::{Identity, IdentityStore};
 use trio_settings::{check_variables, seal_problems, variables as own};
@@ -392,7 +403,12 @@ impl Storage {
 /// The methods have no default bodies: Trio holds no policy values, so an application
 /// states each of its own.
 pub trait Profile {
-    /// The application's name, shown in the banner, the help, and the log.
+    /// The application's name, shown in the banner, the help, and the log, and the name
+    /// its storage is claimed under: the first start records it as the storage's owner,
+    /// and a later start under another name, a renamed application included, is refused
+    /// that storage. It may not be empty or hold control characters, and with Trio's
+    /// audit trail on it must fit the trail's `max_target_chars`, since each start's
+    /// event names it.
     fn name(&self) -> &str;
 
     /// The variables the application reads beside Trio's own, their prefix, and whether
@@ -635,17 +651,22 @@ pub fn check_seal<P: Profile + ?Sized>(profile: &P, seal: &Seal) -> Result<(), S
     }
 }
 
-/// Checks that a profile holds together: its name is usable, its declarations hold
+/// Checks that a profile holds together: its name is not empty and holds no control
+/// characters, since the storage keeps it as its owner, its declarations hold
 /// together, the build stamp was made from them and carries a seal exactly when the
 /// profile seals its configuration, the seal holds only variables the application reads
 /// and, for a release, passes the profile's release check, each of its policies holds
 /// together, with Trio's components and the audit trail on, the trail's caps leave room
-/// for the events sign-in and the guard record, and Trio serves the build report itself
-/// only with its own components. [`build`] runs it before anything starts.
+/// for the events sign-in, the guard, and each start record, and Trio serves the build
+/// report itself only with its own components. [`build`] runs it before anything starts.
 pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
     let mut problems = Vec::new();
     if profile.name().trim().is_empty() {
         problems.push("the profile's name cannot be empty".to_owned());
+    }
+    // The name is kept in the storage and named by the start event.
+    if profile.name().chars().any(char::is_control) {
+        problems.push("the profile's name cannot hold control characters".to_owned());
     }
     problems.extend(profile.configuration().problems());
     problems.extend(stamp_problems(profile));
@@ -654,7 +675,12 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
         profile.storage().validate(),
     ];
     match profile.components() {
-        Components::Trio(components) => checks.extend(components.validate()),
+        Components::Trio(components) => {
+            checks.extend(components.validate());
+            if let Some(audit) = &components.audit {
+                problems.extend(start_event_problems(audit, profile.name()));
+            }
+        }
         Components::Application { .. } => {
             if profile.build_report() == BuildReportAccess::Administrators {
                 checks.push(Err(
@@ -676,6 +702,124 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
     } else {
         Err(problems.join("; "))
     }
+}
+
+/// The largest detail of the start event, in bytes as
+/// [`trio_audit::detail_bytes`] counts them: both policy digests present, each `sha256:`
+/// and 64 hex digits, with a space after each colon and comma. The audit trail's
+/// `max_detail_bytes` must leave room for it.
+pub const START_DETAIL_BYTES: usize = 193;
+
+/// Who the audit trail names for what Trio's service records itself, such as each
+/// start. It is not a valid person ID, so no account can be mistaken for it.
+pub const SERVICE_ACTOR_ID: &str = "trio:service";
+
+/// The action of the audit event each start records.
+const START_ACTION: &str = "trio.start";
+
+/// Why the audit trail's caps leave no room for the start event, which names the
+/// profile and carries the policy digests.
+fn start_event_problems(audit: &AuditPolicy, profile: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let name_chars = profile.chars().count();
+    if audit.max_target_chars < name_chars {
+        problems.push(format!(
+            "the audit trail's max_target_chars ({}) leaves no room for the profile's name, \
+             {name_chars} characters, which the start event names",
+            audit.max_target_chars
+        ));
+    }
+    if audit.max_detail_bytes < START_DETAIL_BYTES {
+        problems.push(format!(
+            "the audit trail's max_detail_bytes ({}) leaves no room for the start event's \
+             detail, {START_DETAIL_BYTES} bytes",
+            audit.max_detail_bytes
+        ));
+    }
+    problems
+}
+
+/// Where the core keeps the owner record and the start history: the adapter of the
+/// store, seen through [`OwnerStore`].
+fn owner_store(store: &Store) -> Result<Arc<dyn OwnerStore>, String> {
+    #[cfg(feature = "embedded")]
+    if let Some(embedded) = store.adapter::<trio_embedded::Embedded>() {
+        return Ok(Arc::new(embedded.clone()));
+    }
+    #[cfg(feature = "postgres")]
+    if let Some(postgres) = store.adapter::<trio_postgres::Postgres>() {
+        return Ok(Arc::new(postgres.clone()));
+    }
+    Err(format!(
+        "Trio cannot keep the owner record in {} storage; choose an adapter Trio offers",
+        store.name()
+    ))
+}
+
+/// Claims `store` for the profile, or checks that it belongs to it, and appends
+/// `digest` to the start history; see [`OwnerStore::claim`]. Logs the claim, and warns
+/// when the policy changed since the last start.
+async fn claim<P: Profile + ?Sized>(
+    profile: &P,
+    store: &Store,
+    digest: &str,
+) -> Result<Ownership, StartError> {
+    let owner = owner_store(store).map_err(|message| StartError::Component {
+        component: "storage",
+        message,
+    })?;
+    let ownership = owner
+        .claim(profile.name(), digest)
+        .await
+        .map_err(StartError::Storage)?;
+    tracing::info!(
+        profile = profile.name(),
+        policy_digest = digest,
+        "the storage belongs to this profile"
+    );
+    if let Some(previous) = ownership.previous_policy_digest.as_deref()
+        && previous != digest
+    {
+        tracing::warn!(
+            previous,
+            current = digest,
+            "the policy changed since the last start"
+        );
+    }
+    Ok(ownership)
+}
+
+/// Records the start in the audit trail, in a transaction of its own, as made by
+/// [`SERVICE_ACTOR_ID`]: action `trio.start`, the profile's name as the target, and the
+/// policy digest with the one of the start before as the detail.
+async fn record_start(
+    audit: &Audit,
+    store: &Store,
+    profile: &str,
+    digest: &str,
+    ownership: &Ownership,
+) -> Result<(), StartError> {
+    let service = Actor {
+        id: SERVICE_ACTOR_ID.to_owned(),
+        kind: ActorKind::Person,
+        name: "Trio service".to_owned(),
+        role: Role::Administrator,
+        groups: Vec::new(),
+    };
+    let change = Change {
+        action: START_ACTION,
+        target: Some(profile),
+        detail: json!({
+            "policy_digest": digest,
+            "previous_policy_digest": ownership.previous_policy_digest,
+        }),
+    };
+    let mut transaction = store.begin().await.map_err(StartError::Storage)?;
+    audit
+        .record(&mut *transaction, &service, None, change)
+        .await
+        .map_err(StartError::Storage)?;
+    transaction.commit().await.map_err(StartError::Storage)
 }
 
 /// Trio's components, built from the profile's policies on `store`.
@@ -743,27 +887,43 @@ impl Built {
 /// Composes the components the profile chose around `app`, and starts it on `store`.
 /// Every request carries the store, so the modules' handlers take it as an extractor.
 ///
-/// The profile is checked first; a profile that does not hold together stops the
-/// start before anything touches the storage.
+/// Everything is checked first, and a start refused for any of these reasons touches
+/// nothing in the storage: the profile, with [`validate`]; the components, which Trio
+/// composes without writing anything; and the application, with [`App::check`], so a
+/// missing or cyclic requirement, an application without a component that
+/// authenticates requests, or a schema `store`'s adapter cannot keep, such as a module
+/// without SQL on PostgreSQL, claims nothing; so does an adapter that keeps no owner
+/// record. Then the storage is claimed for the profile: at the first start it records
+/// the profile's name, a later start under another name is refused with
+/// [`StorageError::Refused`](trio_core::StorageError::Refused) before anything is
+/// applied, and every start appends the [`policy_digest`] to the start history and logs
+/// it, warning when the policy changed since the last start. This happens in both
+/// component modes. Only then are the schemas applied and the components started, with
+/// [`App::start`]; a start that fails there, on a schema whose declaration changed or a
+/// component that cannot start, has claimed the storage and keeps its entry in the start
+/// history.
 ///
 /// With [`Components::Trio`], Trio adds identity, signing people in as `sign_in`
 /// configures, the audit trail, or a stand-in that records nothing with the trail off,
 /// and the guard when limits, switches, or lockdown are on, built from the profile's
-/// policies. Every request also carries the [`Audit`]. An `app` that brings components
+/// policies. Every request also carries the [`Audit`]. With the audit trail on, each
+/// start is recorded once the application has started, as `trio.start` by
+/// [`SERVICE_ACTOR_ID`], with the profile's name as the target and the policy digest
+/// and the previous start's, or `null`, as the detail. An `app` that brings components
 /// of its own is refused. Trio's components keep their records through `store`'s
-/// adapter; with an adapter that keeps SQL schemas, they are applied in the order
-/// `trio_identity`, `trio_audit`, `trio_guard`, then the modules' schemas in dependency
-/// order; a missing or cyclic requirement is refused before anything is applied.
+/// adapter; with an adapter that keeps SQL schemas, `trio_core`, which holds the owner
+/// record and the start history, comes first with the claim, then `trio_identity`,
+/// `trio_audit`, `trio_guard`, and the modules' schemas in dependency order.
 /// `store` remembers the modules' schemas, so that [`Store::reset`] on it, or on a
 /// clone, prepares them again.
 /// Requests meet the layers from the outermost inward: guard limits, identity
 /// authentication, guard admission, guard switches and lockdown, and audit refusals.
 ///
 /// With [`Components::Application`], Trio adds none of its engines, leaves `sign_in` to
-/// the application, which had it in [`Assembly::sign_in`], and creates none of its own
-/// schemas; `app`'s components are started as they are, and one of them must
-/// authenticate requests. Trio adds only the build report extension, when the profile
-/// chooses it.
+/// the application, which had it in [`Assembly::sign_in`], and creates none of its
+/// engines' schemas, only the owner record and the start history; `app`'s components are
+/// started as they are, and one of them must authenticate requests. Trio adds only the
+/// build report extension, when the profile chooses it.
 ///
 /// The [`BuildReport`] is made from the profile and `app`'s modules before anything
 /// starts. With [`BuildReportAccess::Administrators`], Trio adds a component after its
@@ -786,7 +946,7 @@ pub async fn build<P: Profile + ?Sized>(
     let access = profile.build_report();
     let report =
         (access != BuildReportAccess::Off).then(|| Arc::new(BuildReport::of(profile, &app)));
-    let app = match profile.components() {
+    let (app, audit) = match profile.components() {
         Components::Trio(components) => {
             if app.has_components() {
                 return Err(refused("profile")(
@@ -798,17 +958,26 @@ pub async fn build<P: Profile + ?Sized>(
             let sign_in = sign_in.ok_or_else(|| {
                 refused("identity")("the sign-in configuration is missing".to_owned())
             })?;
-            let app = Built::new(components, &store, sign_in)?.around(app);
-            match (access, &report) {
+            let built = Built::new(components, &store, sign_in)?;
+            let audit = built.audit.clone();
+            let app = built.around(app);
+            let app = match (access, &report) {
                 (BuildReportAccess::Administrators, Some(report)) => {
                     app.component(report::BuildReportComponent(Arc::clone(report)))
                 }
                 _ => app,
-            }
+            };
+            (app, Some(audit))
         }
-        Components::Application { .. } => app,
+        Components::Application { .. } => (app, None),
     };
+    app.check(&store)?;
+    let digest = policy_digest(profile);
+    let ownership = claim(profile, &store, &digest).await?;
     let mut router = app.start(&store).await?;
+    if let Some(audit) = audit.filter(|audit| audit.policy().is_some()) {
+        record_start(&audit, &store, profile.name(), &digest, &ownership).await?;
+    }
     if let (BuildReportAccess::Application, Some(report)) = (access, report) {
         router = router.layer(Extension(report));
     }
@@ -1368,10 +1537,12 @@ pub const COMMAND_LINE_ACTOR_ID: &str = "trio:command-line";
 /// Creates an administrator's local account with `password`, configured through
 /// `variables`, as the command line: how the first administrator of an application with local
 /// accounts comes to be. Checks the profile and reads the sign-in and storage
-/// configuration first, then prepares Trio's own records, as `serve` would, and records
-/// the account in the audit trail when it is on, as made by
-/// [`COMMAND_LINE_ACTOR_ID`]. With the embedded adapter, only one process may have the
-/// file open, so the service must be stopped first.
+/// configuration first, then claims the storage for the profile with the same policy
+/// digest as `serve`, refusing storage that belongs to another profile, prepares Trio's
+/// own records, as `serve` would, and records the account in the audit trail when it is
+/// on, as made by [`COMMAND_LINE_ACTOR_ID`]; it records no start event. With the
+/// embedded adapter, only one process may have the file open, so the service must be
+/// stopped first.
 pub fn add_administrator<P: Profile + ?Sized>(
     profile: &P,
     person_id: &str,
@@ -1403,12 +1574,14 @@ fn create_administrator<P: Profile + ?Sized>(
             let store = storage_config.open(&storage).await?;
             let built = Built::new(components, &store, sign_in).map_err(io::Error::other)?;
             let identity = built.identity.clone();
-            // Starting Trio's components alone prepares their records, as serve would.
-            let _unserved = built
-                .around(App::new())
-                .start(&store)
+            let app = built.around(App::new());
+            // Checked and claimed as serve would, before anything is prepared.
+            app.check(&store).map_err(io::Error::other)?;
+            claim(profile, &store, &policy_digest(profile))
                 .await
                 .map_err(io::Error::other)?;
+            // Starting Trio's components alone prepares their records, as serve would.
+            let _unserved = app.start(&store).await.map_err(io::Error::other)?;
             let command_line = Actor {
                 id: COMMAND_LINE_ACTOR_ID.to_owned(),
                 kind: ActorKind::Person,
@@ -1499,4 +1672,47 @@ async fn run_service<P: Profile + ?Sized>(profile: &P, config: Config) -> io::Re
         }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_start_event_fits_its_largest_detail() {
+        let digest = trio_settings::sha256_text("");
+        let largest = json!({"policy_digest": digest, "previous_policy_digest": digest});
+        assert_eq!(trio_audit::detail_bytes(&largest), START_DETAIL_BYTES);
+        // Written compactly, without the spaces the audit trail counts, it is smaller.
+        assert_eq!(serde_json::to_string(&largest).unwrap().len(), 190);
+        // So is the first start's, without a previous digest.
+        let first = json!({"policy_digest": digest, "previous_policy_digest": null});
+        assert!(trio_audit::detail_bytes(&first) < START_DETAIL_BYTES);
+    }
+
+    #[test]
+    fn the_audit_trail_must_have_room_for_the_start_event() {
+        let fits = AuditPolicy {
+            max_target_chars: 4,
+            max_detail_bytes: START_DETAIL_BYTES,
+            ..AuditPolicy::for_tests()
+        };
+        assert!(start_event_problems(&fits, "Acme").is_empty());
+        let tight = AuditPolicy {
+            max_target_chars: 3,
+            max_detail_bytes: START_DETAIL_BYTES - 1,
+            ..AuditPolicy::for_tests()
+        };
+        assert_eq!(
+            start_event_problems(&tight, "Acme"),
+            [
+                "the audit trail's max_target_chars (3) leaves no room for the profile's name, \
+                 4 characters, which the start event names",
+                "the audit trail's max_detail_bytes (192) leaves no room for the start event's \
+                 detail, 193 bytes",
+            ]
+        );
+        // Characters are counted, not bytes.
+        assert!(start_event_problems(&fits, "Äcmé").is_empty());
+    }
 }

@@ -1,8 +1,8 @@
 //! The whole service end to end: `trio::build` composing identity, the audit trail, and
 //! the guard around a sample module, on the embedded adapter (and a few times on a fresh
 //! PostgreSQL database) and an in-process OpenID Connect provider, with each hardening
-//! option on or off, or keeping the components an application brings itself, and
-//! resetting the modules' storage.
+//! option on or off, or keeping the components an application brings itself, resetting
+//! the modules' storage, and claiming the storage for the profile.
 //! Other tests run the command a profile's `main` hands over to, with made-up
 //! variables, declared settings, and build stamps.
 
@@ -32,9 +32,10 @@ use trio::{
 };
 use trio_audit::{Audit, AuditPolicy, Change};
 use trio_core::{
-    Actor, ApiError, App, Catalog, ClientAddress, Component, MAX_MODULE_ID_CHARS, Module, Stage,
-    StartError, Status, StorageError, is_public,
+    Actor, ApiError, App, Catalog, ClientAddress, Component, MAX_MODULE_ID_CHARS, Module,
+    OwnerStore, Stage, StartError, Status, StorageError, is_public, owner_refusal,
     testing::{Call, Reply, member},
+    utc_text,
 };
 use trio_embedded::{Embedded, EmbeddedPolicy};
 use trio_guard::GuardPolicy;
@@ -684,6 +685,12 @@ async fn reset_keeps_trios_records(
     assert_eq!(store.resettable(), ["greetings"]);
 
     store.reset().await.unwrap();
+    // The owner and the start history stay.
+    let digest = trio::policy_digest(&TestProfile);
+    assert_eq!(
+        owner_and_starts(store).await,
+        (Some("Trio test".to_owned()), vec![digest.clone()])
+    );
 
     // The module's records are gone, and Trio's stay: the same session still signs in,
     // the greeting's audit event remains, and lockdown reads.
@@ -714,6 +721,10 @@ async fn reset_keeps_trios_records(
         .await;
     assert_eq!(listed.body, json!({"greetings": ["hello"]}));
     assert_eq!(store.resettable(), ["greetings"]);
+    assert_eq!(
+        owner_and_starts(store).await,
+        (Some("Trio test".to_owned()), vec![digest.clone(), digest])
+    );
 }
 
 #[tokio::test]
@@ -742,8 +753,467 @@ async fn on_postgresql_resetting_keeps_trios_records() {
     .await;
     assert_eq!(
         testing::schemas(postgres.pool()).await,
-        ["greetings", "trio_audit", "trio_guard", "trio_identity"]
+        [
+            "greetings",
+            "trio_audit",
+            "trio_core",
+            "trio_guard",
+            "trio_identity"
+        ]
     );
+}
+
+// The storage belongs to the profile that first started on it.
+
+/// The made-up profile that claimed the storage first, in the tests where another
+/// profile then tries to start on it.
+const ANOTHER: &str = "Another made-up application";
+
+/// The profile the storage belongs to, if any, and the policy digests of its starts,
+/// oldest first, on either adapter.
+async fn owner_and_starts(store: &trio_core::Store) -> (Option<String>, Vec<String>) {
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    if let Some(embedded) = store.adapter::<Embedded>() {
+        let owner = embedded
+            .records("trio_core.owner")
+            .iter()
+            .map(|(_, owner)| text(&owner["profile"]))
+            .next();
+        let starts = embedded
+            .starts()
+            .iter()
+            .map(|(_, start)| text(&start["policy_digest"]))
+            .collect();
+        return (owner, starts);
+    }
+    let postgres = store
+        .adapter::<Postgres>()
+        .expect("the store is kept by the embedded adapter or PostgreSQL");
+    if !testing::schemas(postgres.pool())
+        .await
+        .contains(&"trio_core".to_owned())
+    {
+        return (None, Vec::new());
+    }
+    let owner = trio_postgres::sqlx::query_scalar("SELECT profile FROM trio_core.owner")
+        .fetch_optional(postgres.pool())
+        .await
+        .unwrap();
+    let starts = trio_postgres::sqlx::query_scalar(
+        "SELECT policy_digest FROM trio_core.starts ORDER BY position",
+    )
+    .fetch_all(postgres.pool())
+    .await
+    .unwrap();
+    (owner, starts)
+}
+
+/// The refusal a profile named `profile` meets on storage `owner` claimed.
+fn refused_by(started: Result<Router, StartError>, owner: &str, profile: &str) {
+    match started {
+        Err(StartError::Storage(StorageError::Refused(message))) => {
+            assert_eq!(message, owner_refusal(owner, profile));
+            assert_eq!(
+                message,
+                format!(
+                    "the storage belongs to {owner}, so {profile} will not start on it; give \
+                     {profile} storage of its own"
+                )
+            );
+        }
+        other => panic!("expected the storage to be refused, got {:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn the_first_start_claims_the_storage_and_later_starts_keep_it() {
+    let trio = trio().await;
+    let owner = trio.store.records("trio_core.owner");
+    assert_eq!(owner.len(), 1);
+    assert_eq!(owner[0].1["profile"], "Trio test");
+    let digest = trio::policy_digest(&TestProfile);
+    assert_eq!(
+        owner_and_starts(&trio.store.store()).await,
+        (Some("Trio test".to_owned()), vec![digest.clone()])
+    );
+
+    // A restart keeps the owner as it was claimed, and appends its start.
+    let _restarted = trio::build(
+        &TestProfile,
+        application(),
+        trio.store.store(),
+        signing_in(&trio.provider),
+    )
+    .await
+    .unwrap();
+    assert_eq!(trio.store.records("trio_core.owner"), owner);
+    let positions: Vec<u64> = trio
+        .store
+        .starts()
+        .iter()
+        .map(|(position, _)| *position)
+        .collect();
+    assert_eq!(positions, [1, 2]);
+    assert_eq!(
+        owner_and_starts(&trio.store.store()).await,
+        (
+            Some("Trio test".to_owned()),
+            vec![digest.clone(), digest.clone()]
+        )
+    );
+    // The next claim finds the first claim's time and the last start's digest.
+    let ownership = trio
+        .store
+        .claim("Trio test", "sha256:made-up")
+        .await
+        .unwrap();
+    assert_eq!(
+        ownership.claimed_at,
+        utc_text(owner[0].1["claimed_at"].as_i64().unwrap())
+    );
+    assert_eq!(ownership.previous_policy_digest, Some(digest));
+}
+
+#[tokio::test]
+async fn another_profiles_storage_is_refused_before_anything_is_applied() {
+    let provider = FakeProvider::start().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    store.claim(ANOTHER, "sha256:made-up").await.unwrap();
+    let started = trio::build(
+        &TestProfile,
+        application(),
+        store.store(),
+        signing_in(&provider),
+    )
+    .await;
+    refused_by(started, ANOTHER, "Trio test");
+    // Neither Trio's engines nor the module prepared anything, and the start history
+    // did not grow.
+    assert!(trio_tables(&store).is_empty(), "{:?}", trio_tables(&store));
+    assert!(store.declared().is_empty());
+    assert_eq!(
+        owner_and_starts(&store.store()).await,
+        (Some(ANOTHER.to_owned()), vec!["sha256:made-up".to_owned()])
+    );
+}
+
+#[tokio::test]
+async fn on_postgresql_another_profiles_storage_is_refused() {
+    let provider = FakeProvider::start().await;
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    postgres.claim(ANOTHER, "sha256:made-up").await.unwrap();
+    let started = trio::build(
+        &TestProfile,
+        postgres_application(GREETINGS_SQL),
+        postgres.store(),
+        signing_in(&provider),
+    )
+    .await;
+    refused_by(started, ANOTHER, "Trio test");
+    assert_eq!(testing::schemas(postgres.pool()).await, ["trio_core"]);
+    assert_eq!(
+        owner_and_starts(&postgres.store()).await,
+        (Some(ANOTHER.to_owned()), vec!["sha256:made-up".to_owned()])
+    );
+}
+
+/// Starts that Trio refuses before the claim, each with the store it is handed: a
+/// missing required module, a cycle of requirements, an application core with no
+/// component that authenticates requests, and `unkept`, a module whose storage the
+/// adapter cannot keep, which the adapter refuses with a message holding `because`.
+async fn refused_starts(
+    provider: &FakeProvider,
+    store: impl Fn() -> trio_core::Store,
+    unkept: App,
+    because: &str,
+) {
+    let owners = Module {
+        requires: &["notes"],
+        ..OWNERS
+    };
+    for app in [
+        App::new().module(NOTES, routes_of(NOTES)),
+        App::new()
+            .module(NOTES, routes_of(NOTES))
+            .module(owners, routes_of(owners)),
+    ] {
+        let started = trio::build(&TestProfile, app, store(), signing_in(provider)).await;
+        assert!(
+            matches!(started, Err(StartError::App(_))),
+            "{:?}",
+            started.err()
+        );
+    }
+    let started = trio::build(&OwnCore(None), application(), store(), None).await;
+    match started {
+        Err(StartError::App(error)) => assert!(
+            error.to_string().contains("authenticates requests"),
+            "{error}"
+        ),
+        other => panic!("expected a refused application, got {:?}", other.err()),
+    }
+    let started = trio::build(&TestProfile, unkept, store(), signing_in(provider)).await;
+    match started {
+        Err(StartError::Storage(StorageError::Unsupported(message))) => {
+            assert!(message.contains(because), "{message}");
+        }
+        other => panic!("expected the adapter to refuse, got {:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn a_refused_start_claims_nothing() {
+    let provider = FakeProvider::start().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    // A module with SQL alone, which the embedded adapter cannot keep.
+    let unkept = postgres_application(GREETINGS_SQL);
+    refused_starts(&provider, || store.store(), unkept, "declares no tables").await;
+    assert!(store.table_names().is_empty(), "{:?}", store.table_names());
+}
+
+#[tokio::test]
+async fn on_postgresql_a_refused_start_claims_nothing() {
+    let provider = FakeProvider::start().await;
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    // A module with tables alone, which PostgreSQL cannot keep.
+    refused_starts(
+        &provider,
+        || postgres.store(),
+        application(),
+        "brings no SQL",
+    )
+    .await;
+    assert!(testing::schemas(postgres.pool()).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_adapter_that_keeps_no_owner_record_is_refused() {
+    // An application that brings its own components hands Trio the store it chose, but
+    // Trio keeps the owner record and the start history only with its own adapters.
+    let (store, adapter) = trio_core::testing::TestAdapter::store();
+    let app = postgres_application(GREETINGS_SQL).component(HeaderAuthentication);
+    match trio::build(&OwnCore(None), app, store, None).await {
+        Err(StartError::Component { component, message }) => {
+            assert_eq!(component, "storage");
+            assert_eq!(
+                message,
+                "Trio cannot keep the owner record in test storage; choose an adapter Trio \
+                 offers"
+            );
+        }
+        other => panic!("expected the adapter to be refused, got {:?}", other.err()),
+    }
+    // Refused before anything was prepared.
+    assert!(adapter.applied().is_empty(), "{:?}", adapter.applied());
+}
+
+#[tokio::test]
+async fn on_postgresql_concurrent_first_starts_claim_once() {
+    let provider = FakeProvider::start().await;
+    let database = TestDatabase::new().await;
+    let (one, two) = (database.store().await, database.store().await);
+    let (left, right) = tokio::join!(
+        trio::build(
+            &TestProfile,
+            postgres_application(GREETINGS_SQL),
+            one.clone(),
+            signing_in(&provider),
+        ),
+        trio::build(
+            &TestProfile,
+            postgres_application(GREETINGS_SQL),
+            two,
+            signing_in(&provider),
+        ),
+    );
+    let (_left, _right) = (left.unwrap(), right.unwrap());
+    let digest = trio::policy_digest(&TestProfile);
+    assert_eq!(
+        owner_and_starts(&one).await,
+        (Some("Trio test".to_owned()), vec![digest.clone(), digest])
+    );
+    let postgres = one.adapter::<Postgres>().unwrap();
+    let events: i64 = trio_postgres::sqlx::query_scalar(
+        "SELECT count(*) FROM trio_audit.events WHERE action = 'trio.start'",
+    )
+    .fetch_one(postgres.pool())
+    .await
+    .unwrap();
+    assert_eq!(events, 2);
+}
+
+#[tokio::test]
+async fn with_the_audit_trail_on_every_start_records_the_policy_digest() {
+    let provider = FakeProvider::start().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let first = Custom::new();
+    // The same application, whose policy changed between the starts.
+    let changed = Custom {
+        own_policy: "made-up rule = on\n".to_owned(),
+        ..Custom::new()
+    };
+    let (before, after) = (trio::policy_digest(&first), trio::policy_digest(&changed));
+    assert_ne!(before, after);
+    let _first = trio::build(&first, application(), store.store(), signing_in(&provider))
+        .await
+        .unwrap();
+    let router = trio::build(
+        &changed,
+        application(),
+        store.store(),
+        signing_in(&provider),
+    )
+    .await
+    .unwrap();
+
+    let starts: Vec<Value> = store
+        .events()
+        .into_iter()
+        .map(|(_, event)| event)
+        .filter(|event| event["action"] == "trio.start")
+        .collect();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    for start in &starts {
+        assert_eq!(start["actor_id"], trio::SERVICE_ACTOR_ID);
+        assert_eq!(start["actor_kind"], "person");
+        assert_eq!(start["target"], "Acme");
+        assert_eq!(start["outcome"], "changed");
+        assert_eq!(start["client_address"], Value::Null);
+    }
+    assert_eq!(
+        starts[0]["detail"],
+        json!({"policy_digest": before, "previous_policy_digest": null})
+    );
+    assert_eq!(
+        starts[1]["detail"],
+        json!({"policy_digest": after, "previous_policy_digest": before})
+    );
+    assert_eq!(
+        owner_and_starts(&store.store()).await,
+        (Some("Acme".to_owned()), vec![before.clone(), after.clone()])
+    );
+    // No account can be mistaken for the service.
+    assert!(!trio_identity::valid_person_id(trio::SERVICE_ACTOR_ID));
+
+    // Administrators read them like every other event, newest first.
+    let ada = provider.sign_in(&router, &ada()).await.unwrap();
+    let read = Call::get("/api/v1/trio/audit/events?action=trio.start")
+        .header("cookie", &ada)
+        .send(&router)
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    let read = read.body.as_array().unwrap();
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[0]["actor_id"], trio::SERVICE_ACTOR_ID);
+    assert_eq!(read[0]["detail"]["previous_policy_digest"], before);
+}
+
+#[tokio::test]
+async fn with_the_audit_trail_off_only_the_start_history_keeps_the_digest() {
+    let provider = FakeProvider::start().await;
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let unaudited = Custom {
+        audit: None,
+        ..Custom::new()
+    };
+    for _ in 0..2 {
+        let _started = trio::build(
+            &unaudited,
+            application(),
+            store.store(),
+            signing_in(&provider),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(store.events().is_empty());
+    assert!(
+        !trio_tables(&store)
+            .iter()
+            .any(|table| table.starts_with("trio_audit.")),
+        "{:?}",
+        trio_tables(&store)
+    );
+    let digest = trio::policy_digest(&unaudited);
+    assert_eq!(
+        owner_and_starts(&store.store()).await,
+        (Some("Acme".to_owned()), vec![digest.clone(), digest])
+    );
+}
+
+#[tokio::test]
+async fn an_application_with_its_own_components_has_its_storage_claimed_too() {
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let app = assembled(&OwnCore(None), &store).await;
+    let _started = trio::build(&OwnCore(None), app, store.store(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        owner_and_starts(&store.store()).await,
+        (
+            Some("Own core".to_owned()),
+            vec![trio::policy_digest(&OwnCore(None))]
+        )
+    );
+    // Trio built none of its engines, so it recorded no start event.
+    assert!(trio_tables(&store).is_empty(), "{:?}", trio_tables(&store));
+
+    // Another application with its own components is refused the storage too.
+    let other = OwnReport::new(BuildReportAccess::Off);
+    let app = assembled(&other, &store).await;
+    refused_by(
+        trio::build(&other, app, store.store(), None).await,
+        "Own core",
+        ANOTHER,
+    );
+    assert_eq!(owner_and_starts(&store.store()).await.1.len(), 1);
+}
+
+#[test]
+fn the_command_line_refuses_another_profiles_storage() {
+    let local = Custom {
+        sign_in: SignIn::local_for_tests(),
+        ..Custom::new()
+    };
+    let directory = std::env::temp_dir().join(format!("trio-claimed-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("records.redb");
+    {
+        let store = Embedded::open(&file, &EmbeddedPolicy::for_tests()).unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(store.claim(ANOTHER, "sha256:made-up"))
+            .unwrap();
+    }
+    let refusal = owner_refusal(ANOTHER, "Acme");
+    let read = environment(&[
+        ("ACME_PUBLIC_URL", "http://127.0.0.1:1"),
+        ("ACME_DATABASE_FILE", file.to_str().unwrap()),
+    ]);
+    let refused =
+        trio::add_administrator(&local, "ada", "Ada", "a long password".to_owned(), &read)
+            .unwrap_err();
+    assert_eq!(refused.to_string(), refusal);
+    // Serving is refused in the same words.
+    let read = service_environment(
+        "ACME",
+        &[("DATABASE_FILE", file.to_str().unwrap())],
+        "127.0.0.1:0",
+    );
+    let refused = trio::serve(&Custom::new(), &read).unwrap_err();
+    assert_eq!(refused.to_string(), refusal);
+    assert_eq!(
+        trio::run(&Custom::new(), &arguments(&["serve"]), &read),
+        ExitCode::FAILURE
+    );
+    // Nothing but the other application's claim is in the file.
+    let store = Embedded::open(&file, &EmbeddedPolicy::for_tests()).unwrap();
+    assert_eq!(store.table_names(), ["trio_core.owner", "trio_core.starts"]);
+    assert_eq!(store.starts().len(), 1);
+    drop(store);
+    std::fs::remove_dir_all(&directory).unwrap();
 }
 
 const OWNERS: Module = Module {
@@ -828,7 +1298,7 @@ async fn on_postgresql_trio_starts_with_no_modules() {
     assert_eq!(catalog.body, json!([]));
     assert_eq!(
         testing::schemas(postgres.pool()).await,
-        ["trio_audit", "trio_guard", "trio_identity"]
+        ["trio_audit", "trio_core", "trio_guard", "trio_identity"]
     );
 }
 
@@ -944,6 +1414,7 @@ async fn on_postgresql_schemas_follow_the_modules_dependencies() {
             "notes",
             "owners",
             "trio_audit",
+            "trio_core",
             "trio_guard",
             "trio_identity"
         ]
@@ -1025,6 +1496,7 @@ async fn the_liveness_check_reads_no_credential() {
 
 /// A profile whose policies are the test profile's, unless replaced.
 struct Custom {
+    name: &'static str,
     configuration: Configuration,
     stamp: Option<&'static BuildStamp>,
     storage: Storage,
@@ -1040,6 +1512,7 @@ struct Custom {
 impl Custom {
     fn new() -> Custom {
         Custom {
+            name: "Acme",
             configuration: plain("ACME"),
             stamp: None,
             storage: Storage::Embedded(EmbeddedPolicy::for_tests()),
@@ -1056,7 +1529,7 @@ impl Custom {
 
 impl Profile for Custom {
     fn name(&self) -> &str {
-        "Acme"
+        self.name
     }
 
     fn configuration(&self) -> &Configuration {
@@ -1366,6 +1839,48 @@ fn the_audit_trail_must_have_room_for_trios_own_events() {
     let error = trio::validate(&reasons).unwrap_err();
     assert!(error.contains("guard.switch_module"), "{error}");
     assert!(error.contains("max_detail_bytes"), "{error}");
+    // Targets too short for the profile's name, which the start event names, and
+    // details too small for its policy digests.
+    let named = |name: &'static str, max_target_chars: usize, max_detail_bytes: usize| Custom {
+        name,
+        audit: Some(AuditPolicy {
+            max_target_chars,
+            max_detail_bytes,
+            ..AuditPolicy::for_tests()
+        }),
+        ..Custom::new()
+    };
+    // Longer than any target sign-in or the guard records, of up to 255 characters.
+    let long_name: &'static str = "Made-up ".repeat(40).leak();
+    let error = trio::validate(&named(long_name, 255, 4321)).unwrap_err();
+    assert_eq!(
+        error,
+        "the audit trail's max_target_chars (255) leaves no room for the profile's name, 320 \
+         characters, which the start event names"
+    );
+    assert_eq!(trio::validate(&named(long_name, 320, 4321)), Ok(()));
+    let error = trio::validate(&named("Acme", 321, trio::START_DETAIL_BYTES - 1)).unwrap_err();
+    assert!(
+        error.contains(
+            "the audit trail's max_detail_bytes (192) leaves no room for the start event's \
+             detail, 193 bytes"
+        ),
+        "{error}"
+    );
+    // With the audit trail off, nothing records the start event.
+    let unaudited = Custom {
+        name: long_name,
+        audit: None,
+        ..Custom::new()
+    };
+    assert_eq!(trio::validate(&unaudited), Ok(()));
+    // The storage keeps the name, so it cannot hold control characters.
+    let error = trio::validate(&Custom {
+        name: "Acme\n",
+        ..Custom::new()
+    })
+    .unwrap_err();
+    assert_eq!(error, "the profile's name cannot hold control characters");
 }
 
 #[tokio::test]
@@ -1408,8 +1923,8 @@ async fn build_refuses_a_profile_that_does_not_hold_together() {
         }
         other => panic!("expected a refused profile, got {:?}", other.err()),
     }
-    // Nothing touched the storage.
-    assert!(trio_tables(&store).is_empty());
+    // Nothing touched the storage, not even the claim.
+    assert!(store.table_names().is_empty(), "{:?}", store.table_names());
 }
 
 #[tokio::test]
@@ -1581,12 +2096,17 @@ impl Profile for OwnCore {
 }
 
 /// The tables of Trio's own components in `store`. `trio_storage.schemas`, which
-/// records the modules' declared tables, is not one of them.
+/// records the modules' declared tables, and the core's `trio_core.owner` and
+/// `trio_core.starts` are not among them.
 fn trio_tables(store: &Embedded) -> Vec<String> {
     store
         .table_names()
         .into_iter()
-        .filter(|name| name.starts_with("trio_") && !name.starts_with("trio_storage."))
+        .filter(|name| {
+            name.starts_with("trio_")
+                && !name.starts_with("trio_storage.")
+                && !name.starts_with("trio_core.")
+        })
         .collect()
 }
 
@@ -1765,7 +2285,7 @@ async fn trios_engines_do_not_mix_with_an_applications_own_components() {
         }
         other => panic!("expected a refused application, got {:?}", other.err()),
     }
-    assert!(trio_tables(&store).is_empty());
+    assert!(store.table_names().is_empty(), "{:?}", store.table_names());
 }
 
 #[tokio::test]
@@ -3154,8 +3674,9 @@ fn the_build_report_is_for_administrators() {
             ])
         );
         assert_eq!(report.as_object().unwrap().len(), 11, "{report}");
-        // Reading it changes nothing, so the audit trail keeps only the accounts made
-        // and the sign-ins.
+        // Reading it changes nothing, so the audit trail keeps only the accounts made,
+        // the service's start, which the command line does not record, and the
+        // sign-ins.
         let actions: Vec<Value> = store
             .events()
             .into_iter()
@@ -3165,6 +3686,7 @@ fn the_build_report_is_for_administrators() {
             actions,
             [
                 "identity.create_account",
+                "trio.start",
                 "identity.sign_in",
                 "identity.create_account",
                 "identity.sign_in",

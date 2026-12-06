@@ -37,7 +37,9 @@ use trio_core::App;
 
 // The application.
 
-/// The application's name, shown in the banner, the help, and the log.
+/// The application's name, shown in the banner, the help, and the log. The storage is
+/// claimed under it at the first start, and refused to any other name afterwards, so a
+/// renamed application needs new storage. Not empty, and no control characters.
 const NAME: &str = compile_error!("choose the application's name");
 
 /// What the build script stamped into the program: the declarations of
@@ -136,11 +138,13 @@ const AUDIT: Option<AuditPolicy> = Some(AuditPolicy {
     events_per_read: compile_error!("choose the most audit events one read returns"),
     // The longest target an event keeps, in characters. A change with a longer target
     // is refused; a refusal's target is cut to fit. Long enough for the targets Trio
-    // records itself, such as a person ID or a service account's client ID.
+    // records itself, such as a person ID, a service account's client ID, or NAME, which
+    // the event of each start names.
     max_target_chars: compile_error!("choose the longest audit event target, in characters"),
     // The largest detail an event keeps, in bytes of JSON. A change with a larger
     // detail is refused; a refusal's message is cut to fit. Large enough for the
-    // details Trio records itself, such as the longest switch reason below.
+    // details Trio records itself, such as the longest switch reason below, and at
+    // least trio::START_DETAIL_BYTES, the policy digests of each start's event.
     max_detail_bytes: compile_error!("choose the largest audit event detail, in bytes"),
     // The largest body of a 403 answer the audit trail reads for its code and message,
     // in bytes. A larger body passes through unread. At least one.
