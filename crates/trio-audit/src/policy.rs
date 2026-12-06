@@ -15,16 +15,22 @@ pub struct AuditPolicy {
     /// is refused; a refusal's target is cut to it.
     pub max_target_chars: usize,
     /// The largest detail an event keeps, in bytes of JSON as PostgreSQL writes it. A
-    /// change with a larger detail is refused; a refusal's message is cut to fit.
+    /// change with a larger detail is refused; a refusal's message, then its key, then
+    /// its code are cut to fit.
     pub max_detail_bytes: usize,
-    /// The largest body of a 403 answer the audit trail reads for its code and message,
-    /// in bytes. A larger body passes through unread, and the refusal is recorded
-    /// without them.
+    /// The largest body of a 403 answer the audit trail reads for its code, key, and
+    /// message, in bytes, when the answer does not carry its [`ApiError`] in its
+    /// extensions, as one an application writes by hand. A larger body passes through
+    /// unread, and the refusal is recorded without them. An answer carrying its
+    /// `ApiError` is recorded from it, whatever its size.
+    ///
+    /// [`ApiError`]: trio_core::ApiError
     pub max_refusal_body_bytes: usize,
 }
 
 impl AuditPolicy {
-    /// Checks that the values hold together: every cap is above zero. Run when the audit
+    /// Checks that the values hold together: every cap is above zero, and the largest
+    /// detail leaves room for a refusal's empty code, key, and message. Run when the audit
     /// trail is built, so a policy that does not hold together stops the start.
     pub fn validate(&self) -> Result<(), String> {
         let mut problems = Vec::new();
@@ -37,10 +43,11 @@ impl AuditPolicy {
         if self.max_target_chars == 0 {
             problems.push("max_target_chars must be at least 1");
         }
-        let smallest_refusal = detail_bytes(&json!({"code": "", "message": ""}));
+        let smallest_refusal = detail_bytes(&json!({"code": "", "key": "", "message": ""}));
         if self.max_detail_bytes < smallest_refusal {
             problems.push(
-                "max_detail_bytes must leave room for a refusal's code and message, even empty",
+                "max_detail_bytes must leave room for a refusal's code, key, and message, even \
+                 empty",
             );
         }
         if self.max_refusal_body_bytes == 0 {
@@ -145,7 +152,7 @@ mod tests {
                 ..AuditPolicy::for_tests()
             },
             AuditPolicy {
-                max_detail_bytes: detail_bytes(&json!({"code": "", "message": ""})) - 1,
+                max_detail_bytes: detail_bytes(&json!({"code": "", "key": "", "message": ""})) - 1,
                 ..AuditPolicy::for_tests()
             },
             AuditPolicy {
@@ -157,7 +164,7 @@ mod tests {
         }
         // The smallest refusal detail is enough.
         let smallest = AuditPolicy {
-            max_detail_bytes: detail_bytes(&json!({"code": "", "message": ""})),
+            max_detail_bytes: detail_bytes(&json!({"code": "", "key": "", "message": ""})),
             ..AuditPolicy::for_tests()
         };
         assert_eq!(smallest.validate(), Ok(()));

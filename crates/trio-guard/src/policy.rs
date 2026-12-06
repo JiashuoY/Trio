@@ -346,7 +346,9 @@ mod tests {
         };
         let tiny = AuditPolicy {
             max_target_chars: 1,
-            max_detail_bytes: trio_audit::detail_bytes(&json!({"code": "", "message": ""})),
+            max_detail_bytes: trio_audit::detail_bytes(
+                &json!({"code": "", "key": "", "message": ""}),
+            ),
             ..audit
         };
         assert_eq!(off.audit_room(&tiny), Ok(()));

@@ -15,8 +15,10 @@
 //! with your values; the template offers each with its values blank, and `None` leaves
 //! it off.
 //!
-//! Two more choices have no default either: who reads the build report, which says what
-//! the program was built with, and the application's own policy values, which Trio
+//! Three more choices have no default either: who reads the build report, which says
+//! what the program was built with; the messages, namely the language people are shown
+//! errors in, the packs holding the texts, their limits, and the key each of Trio's
+//! refusal reasons is shown under; and the application's own policy values, which Trio
 //! hashes into the policy digest with every value above.
 //!
 //! `validate` checks when the application starts that the values hold together, such
@@ -30,10 +32,11 @@ use std::{process::ExitCode, time::Duration};
 
 use trio::{
     AssembleFuture, Assembly, AuditPolicy, BuildReportAccess, BuildStamp, Components,
-    Configuration, ForwardedFor, LimitPolicy, Listen, LockdownPolicy, Profile, ServicePolicy,
-    SessionPolicy, SignIn, Storage, SwitchPolicy, TrioComponents,
+    Configuration, ForwardedFor, LimitPolicy, Listen, LockdownPolicy, Messages, Profile,
+    ServicePolicy, SessionPolicy, SignIn, Storage, SwitchPolicy, TrioComponents,
+    trio_i18n::{Owner, PackPolicy, PackSet, PackSource},
 };
-use trio_core::App;
+use trio_core::{App, Reason};
 
 // The application.
 
@@ -262,6 +265,44 @@ const SERVICE_POLICY: ServicePolicy = ServicePolicy {
 
 const BUILD_REPORT: BuildReportAccess = compile_error!("choose who reads the build report: BuildReportAccess::Off, Administrators, or Application");
 
+// Messages. Every error Trio refuses a request with carries a reason, and the service
+// answers it with the text of a key of your own, from your packs; an error a module
+// answers with `ApiError::keyed` is shown with its key's text too. Packs are JSON files,
+// one per language: `{"language", "name", "direction", "strings": {key: text}}`. Each text
+// may show `{name}` placeholders. `locales/en.json` holds one key per reason, named
+// `template.` and the reason, with a short text each; rename the keys into a namespace
+// of your own, write your own texts, and add a pack per further language with the same
+// keys. No key may start with `trio.`, which Trio keeps for its own texts.
+
+// The language every key has a text in, which errors are shown in, such as "en". The
+// packs below must include one for it.
+const BASE_LANGUAGE: &str = compile_error!("choose the base language of the message packs");
+
+// The application's core packs, one per language. Modules declare their own packs.
+static PACKS: &[PackSet] = &[PackSet {
+    owner: Owner::Core,
+    packs: &[PackSource {
+        language: "en",
+        json: include_str!("../locales/en.json"),
+    }],
+}];
+
+// The limits every pack is checked against when the service starts:
+// `PackPolicy { max_pack_bytes, max_text_chars, max_name_chars, max_language_chars,
+// refuse_bidi_controls }`: the largest pack file in bytes, the longest text and the
+// longest language name in characters, the longest language tag, each at least one, and
+// whether texts and names may not hold bidirectional embedding, override, or isolate
+// controls (`true` refuses them; `false` leaves that protection off).
+const PACK_POLICY: PackPolicy = compile_error!("choose the pack caps and whether bidi controls are refused");
+
+// The key each of Trio's refusal reasons is shown under. Its text may show the reason's
+// parameters, as `Reason::parameters` lists them, and no other. Write a `match` naming
+// every reason, without a wildcard arm, so a reason a later Trio adds stops the build
+// until you map it.
+fn refusal_key(reason: Reason) -> &'static str {
+    compile_error!("map every Trio refusal reason to a key in your packs")
+}
+
 // The application's own policy: the values its own components and modules keep to beyond
 // the policies above, written as text, such as one `name = value` line each. The digest
 // leaves out the release check in src/configuration.rs, a function, so write what it
@@ -337,6 +378,15 @@ impl Profile for Application {
 
     fn own_policy(&self) -> String {
         OWN_POLICY.to_owned()
+    }
+
+    fn messages(&self) -> Messages {
+        Messages {
+            base_language: BASE_LANGUAGE,
+            packs: PACKS,
+            policy: PACK_POLICY,
+            refusal_key,
+        }
     }
 }
 

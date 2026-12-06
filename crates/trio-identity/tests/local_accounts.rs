@@ -445,6 +445,22 @@ async fn local_accounts_have_no_provider_and_no_service_accounts() {
         .send(&trio.app)
         .await;
     assert_eq!(foreign.code(), "cross_origin_request");
+    // A form missing a field is refused with what the form reader reported.
+    let incomplete = Call::new(Method::POST, "/auth/sign-in")
+        .form(&[("person_id", "ada")])
+        .send(&trio.app)
+        .await;
+    assert_eq!(incomplete.status, StatusCode::BAD_REQUEST);
+    assert_eq!(incomplete.code(), "invalid_form");
+    assert_eq!(incomplete.body["error"]["key"], "trio.invalid_form");
+    assert_eq!(
+        incomplete.body["error"]["parameters"]["detail"],
+        "Failed to deserialize form body: missing field `password`"
+    );
+    assert_eq!(
+        incomplete.body["error"]["message"],
+        "The form is not valid: Failed to deserialize form body: missing field `password`."
+    );
 }
 
 #[tokio::test]

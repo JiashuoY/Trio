@@ -42,7 +42,8 @@
 //! use axum::{Router, http::StatusCode, routing::post};
 //! use trio::{
 //!     AssembleFuture, Assembly, BuildReportAccess, BuildStamp, Components, Configuration,
-//!     Profile, ServicePolicy, Storage,
+//!     Messages, Profile, ServicePolicy, Storage,
+//!     trio_i18n::{Owner, PackSet, PackSource},
 //! };
 //! use trio_audit::Audit;
 //! use trio_core::{Actor, ApiError, App, ClientAddress, Module, Status};
@@ -90,6 +91,18 @@
 //!     sealing: None,
 //! };
 //!
+//! // The application's core pack, one language with one text.
+//! static PACKS: &[PackSet] = &[PackSet {
+//!     owner: Owner::Core,
+//!     packs: &[PackSource {
+//!         language: "en",
+//!         json: concat!(
+//!             r#"{"language": "en", "name": "English", "direction": "ltr", "#,
+//!             r#""strings": {"greeter.refused": "The greeter cannot do that."}}"#,
+//!         ),
+//!     }],
+//! }];
+//!
 //! struct Greeter;
 //!
 //! impl Profile for Greeter {
@@ -136,6 +149,17 @@
 //!     fn own_policy(&self) -> String {
 //!         String::new()
 //!     }
+//!
+//!     // Every refusal is shown with the application's one text; a real application
+//!     // maps each reason to a text of its own.
+//!     fn messages(&self) -> Messages {
+//!         Messages {
+//!             base_language: "en",
+//!             packs: PACKS,
+//!             policy: todo!("choose the pack caps and whether bidi controls are refused"),
+//!             refusal_key: |_reason| "greeter.refused",
+//!         }
+//!     }
 //! }
 //!
 //! fn main() -> ExitCode {
@@ -152,6 +176,11 @@
 //! a setting resolves as sealed, then from the environment, then absent. With local
 //! accounts, `add-administrator` creates the first administrator, who creates the other
 //! accounts through the identity API.
+//!
+//! The profile's [`Messages`] choose the texts people are shown: every refusal of
+//! Trio's own is answered with the text of the profile's key for its reason, and an
+//! application error built with [`ApiError::keyed`](trio_core::ApiError::keyed) with the
+//! text of its key, from the profile's packs.
 //!
 //! The [`BuildReport`] names what the program was built with, for whom
 //! [`Profile::build_report`] chooses, and [`policy_digest`] is one digest of everything
@@ -182,21 +211,30 @@ use std::{
     sync::Arc,
 };
 
-use axum::{Extension, Router, extract::DefaultBodyLimit};
+use axum::{
+    Extension, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Request, State},
+    http::header::CONTENT_LENGTH,
+    middleware::{self, Next},
+    response::Response,
+};
 use serde_json::json;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 use trio_audit::{Audit, AuditStore, Change};
 use trio_core::{
-    Actor, ActorKind, App, OwnerStore, Ownership, Role, StartError, Store, TrustedProxies,
+    Actor, ActorKind, ApiError, App, OwnerStore, Ownership, Role, StartError, Store, TrustedProxies,
 };
 use trio_guard::{Guard, GuardStore};
 use trio_identity::{Identity, IdentityStore};
 use trio_settings::{check_variables, seal_problems, variables as own};
 
+mod messages;
 mod report;
 mod variables;
 
+pub use messages::Messages;
 pub use report::{
     BUILD_REPORT_PATH, BuildReport, BuildReportAccess, ReportedModule, ReportedOption,
     ReportedSeal, ReportedSetting, ReportedTrio, policy_digest, policy_text,
@@ -209,7 +247,9 @@ pub use trio_embedded::EmbeddedPolicy;
 pub use trio_postgres::{PoolPolicy, RefusedRoles};
 
 pub use trio_audit::AuditPolicy;
+pub use trio_core::Localizer;
 pub use trio_guard::{GuardPolicy, LimitPolicy, LockdownPolicy, SwitchPolicy};
+pub use trio_i18n;
 pub use trio_identity::{
     ADMIN_GROUP_VARIABLE, AccountInput, CLIENT_ID_VARIABLE, CLIENT_SECRET_VARIABLE,
     ISSUER_VARIABLE, LocalAccountConfig, LocalAccountPolicy, OidcConfig, OidcPolicy,
@@ -443,6 +483,12 @@ pub trait Profile {
     /// Who reads the build report.
     fn build_report(&self) -> BuildReportAccess;
 
+    /// The application's messages: its base language, its core packs, the limits they
+    /// keep to, and the key of its own each of Trio's refusal reasons is shown under.
+    /// The service answers every error that carries a reason, and every application
+    /// error whose key the packs hold, with the profile's text; see [`build`].
+    fn messages(&self) -> Messages;
+
     /// The application's own policy values as text, for the policy digest: whatever its
     /// own components and modules keep to beyond the policies it hands Trio. The digest
     /// leaves out the release check, a function, so an application that wants its release
@@ -657,9 +703,19 @@ pub fn check_seal<P: Profile + ?Sized>(profile: &P, seal: &Seal) -> Result<(), S
 /// profile seals its configuration, the seal holds only variables the application reads
 /// and, for a release, passes the profile's release check, each of its policies holds
 /// together, with Trio's components and the audit trail on, the trail's caps leave room
-/// for the events sign-in, the guard, and each start record, and Trio serves the build
-/// report itself only with its own components. [`build`] runs it before anything starts.
+/// for the events sign-in, the guard, and each start record, Trio serves the build
+/// report itself only with its own components, and the messages hold together: the
+/// packs merge as [`Catalog::merge`](trio_i18n::Catalog::merge) checks them, only core
+/// packs are listed, the base language has a pack, and each reason maps to a key
+/// outside the `trio` namespace that the base pack holds, whose text shows none but the
+/// reason's parameters. [`build`] runs it before anything starts.
 pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
+    checked(profile).map(drop)
+}
+
+/// Runs [`validate`]'s checks and, when the profile holds together, returns the
+/// [`Localizer`] the check merged, so [`build`] serves the very catalog it checked.
+fn checked<P: Profile + ?Sized>(profile: &P) -> Result<Localizer, String> {
     let mut problems = Vec::new();
     if profile.name().trim().is_empty() {
         problems.push("the profile's name cannot be empty".to_owned());
@@ -670,6 +726,11 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
     }
     problems.extend(profile.configuration().problems());
     problems.extend(stamp_problems(profile));
+    let localizer = profile
+        .messages()
+        .localizer()
+        .map_err(|messages| problems.extend(messages))
+        .ok();
     let mut checks = vec![
         profile.service_policy().validate(),
         profile.storage().validate(),
@@ -697,10 +758,9 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
             problems.push(problem);
         }
     }
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(problems.join("; "))
+    match localizer {
+        Some(localizer) if problems.is_empty() => Ok(localizer),
+        _ => Err(problems.join("; ")),
     }
 }
 
@@ -932,6 +992,19 @@ impl Built {
 /// every request carries it as an `Extension<Arc<BuildReport>>`, for the application's
 /// own endpoint.
 ///
+/// The profile's message packs are merged into one catalog by the checks, and the
+/// service keeps that catalog for its life.
+/// Outside every component's layers, every request carries an `Arc<`[`Localizer`]`>`,
+/// so a handler can render the profile's texts, and every answer that carries its
+/// [`ApiError`] in its extensions, as every error Trio and [`ApiError`]'s
+/// `IntoResponse` write does, is written again in the profile's words: a refusal with a
+/// reason under the key the profile maps it to, and an application's error under its own
+/// key when the profile's packs hold it, each rendered with the error's parameters in
+/// the base language. The status, the code, the parameters, and every header but
+/// `Content-Length` are kept. An error whose key the packs do not hold, such as one
+/// whose message the application set itself, and any answer without an [`ApiError`],
+/// such as axum's own 405 or JSON an application writes by hand, pass untouched.
+///
 /// A handler reads at most the profile's largest request body.
 pub async fn build<P: Profile + ?Sized>(
     profile: &P,
@@ -942,7 +1015,8 @@ pub async fn build<P: Profile + ?Sized>(
     let refused = |component: &'static str| {
         move |message: String| StartError::Component { component, message }
     };
-    validate(profile).map_err(refused("profile"))?;
+    // The catalog the checks merged is the one the service keeps for its life.
+    let localizer = Arc::new(checked(profile).map_err(refused("profile"))?);
     let access = profile.build_report();
     let report =
         (access != BuildReportAccess::Off).then(|| Arc::new(BuildReport::of(profile, &app)));
@@ -981,9 +1055,33 @@ pub async fn build<P: Profile + ?Sized>(
     if let (BuildReportAccess::Application, Some(report)) = (access, report) {
         router = router.layer(Extension(report));
     }
-    Ok(router.layer(DefaultBodyLimit::max(
-        profile.service_policy().max_request_body_bytes,
-    )))
+    Ok(router
+        .layer(middleware::from_fn_with_state(localizer, localize))
+        .layer(DefaultBodyLimit::max(
+            profile.service_policy().max_request_body_bytes,
+        )))
+}
+
+/// The outermost layer but the body limit: every request carries the profile's
+/// [`Localizer`], and every answer that carries its [`ApiError`] is written again in the
+/// profile's words, with every header but `Content-Length` kept. Answers without one
+/// pass untouched.
+async fn localize(
+    State(localizer): State<Arc<Localizer>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    request.extensions_mut().insert(Arc::clone(&localizer));
+    let response = next.run(request).await;
+    let Some(error) = response.extensions().get::<ApiError>() else {
+        return response;
+    };
+    let shown = localizer.localize(error);
+    let (mut parts, _original) = response.into_parts();
+    parts.headers.remove(CONTENT_LENGTH);
+    let body = Body::from(shown.envelope().to_string());
+    parts.extensions.insert(shown);
+    Response::from_parts(parts, body)
 }
 
 /// Where Trio's components keep their records: the adapter of the store, seen through

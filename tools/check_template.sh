@@ -7,8 +7,9 @@
 #    blank there, and, with the configuration filled, every blank of src/main.rs.
 # 3. A copy with every blank filled, OpenID Connect sign-in, every hardening option
 #    turned on, PostgreSQL storage, one setting of its own, unknown variables refused,
-#    its configuration sealed, the build report served to administrators, and a policy
-#    of its own. The build refuses no seal file, a relative path to one, a missing one,
+#    its configuration sealed, the build report served to administrators, a policy of
+#    its own, and its messages: English, the pack it ships, and each refusal reason
+#    mapped to that pack's key for it. The build refuses no seal file, a relative path to one, a missing one,
 #    a sealed secret without printing it, a release seal without the setting a release
 #    must seal, and one the profile's release check refuses. With a release seal that
 #    passes, it builds, its profile holds together, the environment cannot change the
@@ -181,6 +182,37 @@ fill_configuration_off() {
     turn_off "$1" src/configuration.rs SEALING SealPolicy
 }
 
+# Fills the refusal map of the copy at $1 with a `match` that shows each reason under
+# the key the template's pack holds for it, `template.` and the reason in snake case,
+# naming every reason Trio's own source declares.
+fill_refusal_key() {
+    local file="$1/src/main.rs" arms
+    arms="$(sed -n 's/^    \([A-Z][A-Za-z]*\) => ([A-Z_]*, "[a-z_]*", "trio\.\([a-z_]*\)".*$/        Reason::\1 => "template.\2",/p' \
+        "$root/crates/trio-core/src/reason.rs")"
+    if [ -z "$arms" ]; then
+        echo "check_template: no refusal reasons found in crates/trio-core/src/reason.rs" >&2
+        exit 1
+    fi
+    if ! ARMS="$arms" awk '
+        index($0, "fn refusal_key(reason: Reason) -> &'"'"'static str {") == 1 {
+            print
+            print "    match reason {"
+            print ENVIRON["ARMS"]
+            print "    }"
+            skipping = 1
+            found = 1
+            next
+        }
+        skipping { if ($0 ~ /^}/) { skipping = 0; print } ; next }
+        { print }
+        END { exit found ? 0 : 1 }
+    ' "$file" >"$file.new"; then
+        echo "check_template: no refusal map to fill in src/main.rs" >&2
+        exit 1
+    fi
+    mv "$file.new" "$file"
+}
+
 # The blanks of src/main.rs every profile fills, with made-up values for this check
 # only.
 fill_always_on() {
@@ -190,6 +222,9 @@ fill_always_on() {
     fill "$1" src/main.rs max_return_to_chars '1_111'
     fill "$1" src/main.rs max_request_body_bytes '65_432'
     fill "$1" src/main.rs listen 'Listen::Loopback'
+    fill "$1" src/main.rs BASE_LANGUAGE '"en"'
+    fill "$1" src/main.rs PACK_POLICY 'PackPolicy { max_pack_bytes: 54_321, max_text_chars: 400, max_name_chars: 60, max_language_chars: 20, refuse_bidi_controls: false }'
+    fill_refusal_key "$1"
 }
 
 # Checks that no blank is left in the copy at $1.

@@ -427,6 +427,16 @@ async fn sign_in_returns_to_a_page_of_this_application() {
     assert_eq!(reply.body["error"]["parameters"]["max"], max);
     let reply = Call::get("/auth/sign-in?next=/").send(&trio.app).await;
     assert_eq!(reply.code(), "invalid_query");
+    assert_eq!(reply.body["error"]["key"], "trio.invalid_query");
+    // The detail is what the query reader reported, and the message shows it.
+    assert_eq!(
+        reply.body["error"]["parameters"]["detail"],
+        "Failed to deserialize query string: next: unknown field `next`, expected `return_to`"
+    );
+    assert_eq!(
+        reply.body["error"]["message"],
+        "The query string is not valid: Failed to deserialize query string: next: unknown field `next`, expected `return_to`."
+    );
 }
 
 #[tokio::test]
