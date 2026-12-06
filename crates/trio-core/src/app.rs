@@ -18,6 +18,7 @@ use crate::{
     component::{Component, Stage},
     error::ApiError,
     module::{Module, Status, check_modules, dependency_order, nested},
+    reason::Reason,
     storage::{Schema, StorageError, Store, valid_table_name},
 };
 
@@ -520,8 +521,7 @@ impl App {
                             Err(never) => match never {},
                         }
                     }
-                    _ => ApiError::not_found("not_found", "Nothing is served at this path.")
-                        .into_response(),
+                    _ => ApiError::refused(Reason::NothingServed).into_response(),
                 }
             }
         });
@@ -596,7 +596,9 @@ async fn list_modules(State(catalog): State<Catalog>) -> Json<&'static [Module]>
 async fn get_module(State(catalog): State<Catalog>, Path(id): Path<String>) -> Response {
     match catalog.get(&id) {
         Some(module) => Json(module).into_response(),
-        None => ApiError::not_found("not_found", "Module not found.").into_response(),
+        None => ApiError::refused(Reason::ModuleNotFound)
+            .with("module_id", id)
+            .into_response(),
     }
 }
 
@@ -716,6 +718,22 @@ mod tests {
         assert_eq!(
             get_path(&router, "/api/v1/modules/nothing").await.0,
             StatusCode::NOT_FOUND
+        );
+        // The README's envelope example, byte for byte.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/modules/x")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            std::str::from_utf8(&bytes).unwrap(),
+            r#"{"error":{"code":"module_not_found","key":"trio.module_not_found","message":"No module has the ID x.","parameters":{"module_id":"x"}}}"#
         );
     }
 

@@ -11,7 +11,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use trio_audit::Change;
-use trio_core::{Actor, ApiError, Catalog, ClientAddress, Payload, Status, StorageError};
+use trio_core::{Actor, ApiError, Catalog, ClientAddress, Payload, Reason, Status, StorageError};
 
 use crate::{
     API_PREFIX, Guard, LimitPolicy, Refused, Settings,
@@ -65,7 +65,7 @@ impl Control {
             .policy()
             .limits
             .as_ref()
-            .ok_or_else(ApiError::internal)
+            .ok_or_else(|| ApiError::refused(Reason::Internal))
     }
 
     /// The longest switch reason; the switch endpoints are served only with switches.
@@ -75,7 +75,7 @@ impl Control {
             .switches
             .as_ref()
             .map(|switches| switches.max_reason_chars)
-            .ok_or_else(ApiError::internal)
+            .ok_or_else(|| ApiError::refused(Reason::Internal))
     }
 
     /// The longest lockdown reason; the lockdown endpoints are served only with
@@ -86,7 +86,7 @@ impl Control {
             .lockdown
             .as_ref()
             .map(|lockdown| lockdown.max_reason_chars)
-            .ok_or_else(ApiError::internal)
+            .ok_or_else(|| ApiError::refused(Reason::Internal))
     }
 }
 
@@ -171,17 +171,10 @@ fn administrator_with<T>(
 fn checked_reason(max: usize, reason: &str) -> Result<String, ApiError> {
     let reason = reason.trim();
     if reason.is_empty() {
-        return Err(ApiError::bad_request(
-            "reason_required",
-            "Give a reason; the people it refuses are shown it.",
-        ));
+        return Err(ApiError::refused(Reason::ReasonRequired));
     }
     if reason.chars().count() > max {
-        return Err(ApiError::bad_request(
-            "reason_too_long",
-            format!("A reason may be at most {max} characters."),
-        )
-        .with_detail("max", max));
+        return Err(ApiError::refused(Reason::ReasonTooLong).with("max", max));
     }
     Ok(reason.to_owned())
 }
@@ -214,8 +207,12 @@ async fn get_limits(
     // Read the stored settings afresh; a row the policy does not allow is ignored, and
     // the settings in force are shown.
     stored(control.guard.reload().await)?;
-    let settings = control.guard.settings().ok_or_else(ApiError::internal)?;
-    let row = stored(control.guard.records().settings().await)?.ok_or_else(ApiError::internal)?;
+    let settings = control
+        .guard
+        .settings()
+        .ok_or_else(|| ApiError::refused(Reason::Internal))?;
+    let row = stored(control.guard.records().settings().await)?
+        .ok_or_else(|| ApiError::refused(Reason::Internal))?;
     Ok(Json(limits_view(
         limits,
         settings,
@@ -326,20 +323,12 @@ async fn put_switch(
 ) -> Result<Json<SwitchView>, ApiError> {
     actor.require_administrator()?;
     let Some(module) = control.catalog.get(&module_id) else {
-        return Err(ApiError::not_found(
-            "module_not_found",
-            format!("No module has the ID {module_id:?}."),
-        ));
+        return Err(ApiError::refused(Reason::ModuleNotFound).with("module_id", &module_id));
     };
     if module.status == Status::Planned {
-        return Err(ApiError::conflict(
-            "module_planned",
-            format!(
-                "The {} module is planned and serves nothing to switch.",
-                module.name
-            ),
-        )
-        .with_detail("module_id", module.id));
+        return Err(ApiError::refused(Reason::ModulePlanned)
+            .with("module_id", module.id)
+            .with("module_name", module.name));
     }
     let Payload(input) = payload?;
     let reason = checked_reason(control.max_switch_reason_chars()?, &input.reason)?;

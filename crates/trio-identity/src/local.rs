@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Semaphore;
 use trio_audit::Change;
-use trio_core::{Actor, ApiError, ClientAddress, Payload, SESSION_COOKIE};
+use trio_core::{Actor, ApiError, ClientAddress, Payload, Reason, SESSION_COOKIE};
 
 use crate::{
     Identity, LocalAccountPolicy,
@@ -117,12 +117,9 @@ fn check_password(policy: &LocalAccountPolicy, password: &str) -> Result<(), Api
     if (min..=max).contains(&count) {
         Ok(())
     } else {
-        Err(ApiError::bad_request(
-            "password_length",
-            format!("A password is {min} to {max} characters."),
-        )
-        .with_detail("min", min)
-        .with_detail("max", max))
+        Err(ApiError::refused(Reason::PasswordLength)
+            .with("min", min)
+            .with("max", max))
     }
 }
 
@@ -160,12 +157,11 @@ pub(crate) struct EnabledInput {
 
 fn not_local() -> ApiError {
     tracing::error!("a local account was asked for, but people sign in another way");
-    ApiError::internal()
+    ApiError::refused(Reason::Internal)
 }
 
 fn account_not_found(person_id: &str) -> ApiError {
-    ApiError::not_found("account_not_found", "No local account has this person ID.")
-        .with_detail("person_id", person_id)
+    ApiError::refused(Reason::AccountNotFound).with("person_id", person_id)
 }
 
 impl Identity {
@@ -180,30 +176,20 @@ impl Identity {
     ) -> Result<Account, ApiError> {
         let (policy, passwords) = self.local().ok_or_else(not_local)?;
         if !valid_person_id(&input.person_id) {
-            return Err(ApiError::bad_request(
-                "person_id_invalid",
-                "A person ID is a letter or digit, then letters, digits, and . _ @ -, at \
-                 most 128 characters.",
-            ));
+            return Err(ApiError::refused(Reason::PersonIdInvalid));
         }
         let name = input.name.trim();
         if !plain_text(name, MAX_NAME_CHARS) {
-            return Err(ApiError::bad_request(
-                "account_name_invalid",
-                "A name is 1 to 200 characters without control characters.",
-            ));
+            return Err(ApiError::refused(Reason::AccountNameInvalid));
         }
         let email = input.email.as_deref().map(str::trim);
         if email.is_some_and(|email| !(plain_text(email, MAX_EMAIL_CHARS) && email.contains('@'))) {
-            return Err(ApiError::bad_request(
-                "email_invalid",
-                "An email address is at most 254 characters and holds an @.",
-            ));
+            return Err(ApiError::refused(Reason::EmailInvalid));
         }
         check_password(policy, &input.password)?;
         let password_hash = passwords.hash(input.password).await.map_err(|error| {
             tracing::error!(error, "could not hash a password");
-            ApiError::internal()
+            ApiError::refused(Reason::Internal)
         })?;
         let mut transaction = self.store().begin().await.map_err(ApiError::storage)?;
         let created = self
@@ -222,11 +208,9 @@ impl Identity {
             .await
             .map_err(ApiError::storage)?;
         let Some(account) = created else {
-            return Err(ApiError::conflict(
-                "account_exists",
-                "A local account with this person ID exists already.",
-            )
-            .with_detail("person_id", &input.person_id));
+            return Err(
+                ApiError::refused(Reason::AccountExists).with("person_id", &input.person_id)
+            );
         };
         self.audit()
             .record(
@@ -292,7 +276,7 @@ pub(crate) async fn change_password(
     check_password(policy, &input.password)?;
     let password_hash = passwords.hash(input.password).await.map_err(|error| {
         tracing::error!(error, "could not hash a password");
-        ApiError::internal()
+        ApiError::refused(Reason::Internal)
     })?;
     let mut transaction = identity.store().begin().await.map_err(ApiError::storage)?;
     let changed = identity
@@ -414,10 +398,7 @@ pub(crate) async fn sign_in_form(
     query: Result<Query<FormQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let Query(query) = query.map_err(|rejection| {
-        ApiError::bad_request(
-            "invalid_query",
-            format!("The query string is not valid: {}.", rejection.body_text()),
-        )
+        ApiError::refused(Reason::InvalidQuery).with("detail", rejection.body_text())
     })?;
     let return_to = checked_return_to(&identity, query.return_to)?;
     let page = format!(
@@ -451,11 +432,7 @@ pub(crate) struct PasswordSignIn {
 }
 
 pub(crate) fn sign_in_refused() -> ApiError {
-    ApiError::new(
-        StatusCode::UNAUTHORIZED,
-        "sign_in_refused",
-        "The person ID or the password is not right.",
-    )
+    ApiError::refused(Reason::SignInRefused)
 }
 
 /// Checks the password and opens a session. A refusal answers 401 and says nothing of
@@ -466,10 +443,7 @@ pub(crate) async fn sign_in_with_password(
     form: Result<Form<PasswordSignIn>, FormRejection>,
 ) -> Result<Response, ApiError> {
     let Form(form) = form.map_err(|rejection| {
-        ApiError::bad_request(
-            "invalid_form",
-            format!("The form is not valid: {}.", rejection.body_text()),
-        )
+        ApiError::refused(Reason::InvalidForm).with("detail", rejection.body_text())
     })?;
     let return_to = checked_return_to(&identity, form.return_to)?;
     let (policy, passwords) = identity.local().ok_or_else(not_local)?;

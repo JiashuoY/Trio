@@ -95,12 +95,12 @@ The rules Trio is built by. Change this page in the same pull request that chang
 
 - **Packs are JSON files.** A pack is one language's texts: `{"language", "name", "direction", "strings"}`, with `direction` `ltr` or `rtl` and required, keys of dot-separated lowercase segments whose first is the owner's namespace, and `{name}` placeholders. `trio-i18n` reads them, merges them, and renders them.
 - **Each owner ships the same languages.** The core and each module ship their own packs, a module's keys under its ID with `-` replaced by `_`, the core's under any other namespace but `trio`, which is Trio's own. Every owner ships the base language and the same languages as the others, each pack complete against its owner's base pack, with the base text's placeholders; a merge collects every problem before refusing.
-- **The profile chooses the limits.** `PackPolicy` holds the size caps and whether bidirectional embedding, override, and isolate controls are refused, which is off unless the profile chooses it. Trio holds no language, cap, or text of an application, and maps no refusal to a message: each has a stable code the application maps to its own.
+- **The profile chooses the limits.** `PackPolicy` holds the size caps and whether bidirectional embedding, override, and isolate controls are refused, which is off unless the profile chooses it. Trio holds no language, cap, or text of an application. Its own refusals have English texts in its own pack, a fallback the application may map to its own texts by each refusal's stable key.
 - **Shipped packs are strict and uploads are lenient.** A shipped pack is refused for any problem, a key written twice included. An uploaded pack is refused only for its identity, its size, or text that is not JSON; it keeps the texts of keys the catalog knows that pass the checks and have the base text's placeholders, and counts the rest as ignored. A pack compiled into the program without caps is read only as trusted text, never from input.
 
 ## Errors
 
-- **One envelope.** Every error answers `{"error": {"code", "message", "details"?}}`, with a stable snake_case machine code and an English message.
+- **One envelope: code, key, message, parameters.** Trio's own refusals are typed reasons with `trio.*` keys and English texts in trio-core's pack; an application's errors carry its own keys.
 
 ## Testing
 

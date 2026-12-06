@@ -55,7 +55,9 @@ use std::{
 use axum::{Router, middleware};
 use serde::{Deserialize, Serialize};
 use trio_audit::Audit;
-use trio_core::{ApiError, Catalog, Component, Schema, Stage, StartFuture, StorageError, Store};
+use trio_core::{
+    ApiError, Catalog, Component, Reason, Schema, Stage, StartFuture, StorageError, Store,
+};
 
 pub use buckets::Refused;
 pub use policy::{GuardPolicy, LimitPolicy, LockdownPolicy, SwitchPolicy};
@@ -119,27 +121,15 @@ impl LimitPolicy {
     pub fn check(&self, settings: &Settings) -> Result<(), ApiError> {
         let max = self.max_requests_per_minute;
         if !(1..=max).contains(&settings.requests_per_minute) {
-            return Err(ApiError::bad_request(
-                "requests_per_minute_out_of_range",
-                format!("Requests per minute must be 1 to {max}."),
-            )
-            .with_detail("max", max));
+            return Err(ApiError::refused(Reason::RequestsPerMinuteOutOfRange).with("max", max));
         }
         let max = self.max_request_timeout_seconds;
         if !(1..=max).contains(&settings.request_timeout_seconds) {
-            return Err(ApiError::bad_request(
-                "request_timeout_out_of_range",
-                format!("The request timeout must be 1 to {max} seconds."),
-            )
-            .with_detail("max", max));
+            return Err(ApiError::refused(Reason::RequestTimeoutOutOfRange).with("max", max));
         }
         let max = self.max_refusal_wait_seconds;
         if settings.refusal_wait_seconds > max {
-            return Err(ApiError::bad_request(
-                "refusal_wait_out_of_range",
-                format!("The refusal wait must be 0 to {max} seconds."),
-            )
-            .with_detail("max", max));
+            return Err(ApiError::refused(Reason::RefusalWaitOutOfRange).with("max", max));
         }
         Ok(())
     }

@@ -314,7 +314,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Embedded {
                 "a handler asked for the embedded adapter, but the store is kept by another \
                  adapter"
             );
-            ApiError::internal()
+            ApiError::refused(trio_core::Reason::Internal)
         })
     }
 }

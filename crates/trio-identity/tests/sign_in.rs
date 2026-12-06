@@ -424,7 +424,7 @@ async fn sign_in_returns_to_a_page_of_this_application() {
         .send(&trio.app)
         .await;
     assert_eq!(reply.code(), "invalid_return_to");
-    assert_eq!(reply.body["error"]["details"]["max"], max);
+    assert_eq!(reply.body["error"]["parameters"]["max"], max);
     let reply = Call::get("/auth/sign-in?next=/").send(&trio.app).await;
     assert_eq!(reply.code(), "invalid_query");
 }

@@ -18,7 +18,7 @@ use axum::{
 };
 use serde::Serialize;
 
-use crate::error::ApiError;
+use crate::{error::ApiError, reason::Reason};
 
 /// The cookie that holds a person's session token.
 pub const SESSION_COOKIE: &str = "trio_session";
@@ -71,10 +71,7 @@ impl Actor {
         if self.is_administrator() {
             Ok(())
         } else {
-            Err(ApiError::forbidden(
-                "administrators_only",
-                "Only administrators may do this.",
-            ))
+            Err(ApiError::refused(Reason::AdministratorsOnly))
         }
     }
 }
@@ -87,7 +84,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Actor {
             .extensions
             .get::<Actor>()
             .cloned()
-            .ok_or_else(ApiError::unauthenticated)
+            .ok_or_else(|| ApiError::refused(Reason::Unauthenticated))
     }
 }
 

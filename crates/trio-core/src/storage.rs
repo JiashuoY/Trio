@@ -218,7 +218,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Store {
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         parts.extensions.get::<Store>().cloned().ok_or_else(|| {
             tracing::error!("a handler asked for the store, but the service has none");
-            crate::ApiError::internal()
+            crate::ApiError::refused(crate::Reason::Internal)
         })
     }
 }
