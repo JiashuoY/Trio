@@ -38,7 +38,10 @@ fi
 
 # Refuse unless the pull request is open, not a draft, and at the given head.
 check_head() {
-  state=$(gh api "repos/$repo/pulls/$pr" --jq '"\(.state) \(.draft) \(.head.sha)"')
+  state=$(gh api "repos/$repo/pulls/$pr" --jq '"\(.state) \(.draft) \(.head.sha)"') || {
+    echo "refused: could not read pull request #$pr" >&2
+    exit 1
+  }
   case $state in
     "open false $sha") ;;
     "open true "*) echo "refused: pull request #$pr is a draft" >&2; exit 1 ;;
@@ -47,11 +50,15 @@ check_head() {
   esac
 }
 
-check_head
 deadline=$(($(date +%s) + timeout))
 while :; do
-  runs=$(gh api "repos/$repo/commits/$sha/check-runs?per_page=100" \
-    --jq '.check_runs[] | [.name, .status, (.conclusion // "")] | @tsv')
+  check_head
+  # A failed read is retried at the next poll, until the deadline.
+  if ! runs=$(gh api "repos/$repo/commits/$sha/check-runs?per_page=100" \
+    --jq '.check_runs[] | [.name, .status, (.conclusion // "")] | @tsv'); then
+    runs=
+    report="waiting: could not read the check runs"
+  else
   report=$(printf '%s\n' "$runs" | awk -F '\t' -v required="$required" '
     BEGIN { n = split(required, names, "|"); for (i = 1; i <= n; i++) want[names[i]] = 1 }
     NF == 0 { next }
@@ -66,6 +73,7 @@ while :; do
       for (name in want) if (!(name in seen)) print "waiting: " name " has not started"
       if (pending) print "waiting: " pending " check run(s) in progress"
     }')
+  fi
   if printf '%s\n' "$report" | grep -q '^failed: '; then
     printf '%s\n' "$report" | grep '^failed: ' >&2
     echo "refused: a check failed on $sha" >&2
