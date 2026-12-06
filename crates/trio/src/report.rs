@@ -210,13 +210,15 @@ impl BuildReport {
 /// components <Profile::components, as Debug writes it>
 /// service <Profile::service_policy, as Debug writes it>
 /// readiness <Profile::readiness, as Debug writes it>
+/// development-tools <Profile::development_tools, as Debug writes it>
 /// build-report <Profile::build_report, as Debug writes it>
 /// messages <Profile::messages without its texts, as Debug writes it>
 /// own <the digest of Profile::own_policy>
 /// ```
 ///
 /// Every line ends with a newline. The policies hold no function or hash map, so their
-/// `Debug` text is the same at every start. The messages line names the base language,
+/// `Debug` text is the same at every start; the development tools' access check, a
+/// function, is written as `Check` alone. The messages line names the base language,
 /// the languages of the core packs, sorted, the pack policy, and each reason's key with
 /// the profile's key it maps to, sorted by the reason's key: the map is a function, so it
 /// enters as the keys it gives, and the packs' texts are left out, so no catalog is
@@ -237,7 +239,8 @@ pub fn policy_text<P: Profile + ?Sized>(profile: &P) -> String {
     let seal = seal_of(profile).map_or("none", |seal| seal.digest);
     format!(
         "trio policy 1\nprofile {}\ndeclarations {}\nfeatures {features}\nseal {seal}\n\
-         storage {:?}\ncomponents {:?}\nservice {:?}\nreadiness {:?}\nbuild-report {:?}\n\
+         storage {:?}\ncomponents {:?}\nservice {:?}\nreadiness {:?}\ndevelopment-tools {:?}\n\
+         build-report {:?}\n\
          messages {:?}\nown {}\n",
         profile.name(),
         profile.configuration().digest(),
@@ -245,6 +248,7 @@ pub fn policy_text<P: Profile + ?Sized>(profile: &P) -> String {
         profile.components(),
         profile.service_policy(),
         profile.readiness(),
+        profile.development_tools(),
         profile.build_report(),
         profile.messages().digest_policy(),
         sha256_text(&profile.own_policy()),

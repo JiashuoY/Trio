@@ -25,11 +25,11 @@ use axum::{
 use serde_json::{Value, json};
 use trio::{
     AssembleFuture, Assembly, BuildReport, BuildReportAccess, BuildStamp, Components, Config,
-    Configuration, ForwardedFor, Kind, Listen, Messages, PoolPolicy, Presence, Profile,
-    ReadinessPolicy, RefusedRoles, ReportedOption, ReportedSeal, ReportedSetting, ReportedTrio,
-    Seal, SealMode, SealPolicy, Sealing, ServicePolicy, Setting, SettingValues, SignIn,
-    SignInConfig, SignInKind, Storage, StorageConfig, TrioComponents, UnknownVariablePolicy,
-    Variables,
+    Configuration, DevTool, DevToolsAccess, DevToolsPolicy, ForwardedFor, InRelease, Kind, Listen,
+    Messages, PoolPolicy, Presence, Profile, ReadinessPolicy, RefusedRoles, ReportedOption,
+    ReportedSeal, ReportedSetting, ReportedTrio, Seal, SealMode, SealPolicy, Sealing,
+    ServicePolicy, Setting, SettingValues, SignIn, SignInConfig, SignInKind, Storage,
+    StorageConfig, TrioComponents, UnknownVariablePolicy, Variables,
     trio_i18n::{Owner, PackPolicy, PackSet, PackSource},
 };
 use trio_audit::{Audit, AuditPolicy, Change};
@@ -151,6 +151,13 @@ fn test_refusal_key(reason: Reason) -> &'static str {
         Reason::ClientIdReserved => "test.client_id_reserved",
         Reason::ServiceAccountNameInvalid => "test.service_account_name_invalid",
         Reason::ServiceAccountNotFound => "test.service_account_not_found",
+        Reason::DevToolsRefused => "test.dev_tools_refused",
+        Reason::DevToolsLoopbackOnly => "test.dev_tools_loopback_only",
+        Reason::DevToolsNeedSession => "test.dev_tools_need_session",
+        Reason::DevToolUnknown => "test.dev_tool_unknown",
+        Reason::DevToolRunning => "test.dev_tool_running",
+        Reason::DevToolNotRunning => "test.dev_tool_not_running",
+        Reason::DevToolNotStarted => "test.dev_tool_not_started",
     }
 }
 
@@ -208,6 +215,10 @@ impl Profile for TestProfile {
             check_timeout: Duration::from_millis(750),
             show_failed_checks: true,
         })
+    }
+
+    fn development_tools(&self) -> Option<DevToolsPolicy> {
+        None
     }
 
     fn build_report(&self) -> BuildReportAccess {
@@ -1705,6 +1716,7 @@ struct Custom {
     guard: GuardPolicy,
     service: ServicePolicy,
     readiness: Option<ReadinessPolicy>,
+    development_tools: Option<DevToolsPolicy>,
     build_report: BuildReportAccess,
     own_policy: String,
     messages: Messages,
@@ -1723,6 +1735,7 @@ impl Custom {
             guard: GuardPolicy::for_tests(),
             service: TestProfile.service_policy(),
             readiness: TestProfile.readiness(),
+            development_tools: None,
             build_report: BuildReportAccess::Off,
             own_policy: String::new(),
             messages: messages_for_tests(),
@@ -1768,6 +1781,10 @@ impl Profile for Custom {
 
     fn readiness(&self) -> Option<ReadinessPolicy> {
         self.readiness.clone()
+    }
+
+    fn development_tools(&self) -> Option<DevToolsPolicy> {
+        self.development_tools.clone()
     }
 
     fn build_report(&self) -> BuildReportAccess {
@@ -2311,6 +2328,10 @@ impl Profile for OwnCore {
         TestProfile.readiness()
     }
 
+    fn development_tools(&self) -> Option<DevToolsPolicy> {
+        None
+    }
+
     fn build_report(&self) -> BuildReportAccess {
         BuildReportAccess::Off
     }
@@ -2605,6 +2626,10 @@ impl Profile for Refusing {
 
     fn readiness(&self) -> Option<ReadinessPolicy> {
         TestProfile.readiness()
+    }
+
+    fn development_tools(&self) -> Option<DevToolsPolicy> {
+        None
     }
 
     fn build_report(&self) -> BuildReportAccess {
@@ -3591,6 +3616,10 @@ impl Profile for Settled {
         TestProfile.readiness()
     }
 
+    fn development_tools(&self) -> Option<DevToolsPolicy> {
+        None
+    }
+
     fn build_report(&self) -> BuildReportAccess {
         BuildReportAccess::Off
     }
@@ -3790,6 +3819,10 @@ impl Profile for OwnReport {
 
     fn readiness(&self) -> Option<ReadinessPolicy> {
         TestProfile.readiness()
+    }
+
+    fn development_tools(&self) -> Option<DevToolsPolicy> {
+        None
     }
 
     fn build_report(&self) -> BuildReportAccess {
@@ -4151,6 +4184,30 @@ fn the_policy_digest_follows_the_policy() {
         assert_ne!(digest(&base), digest(profile), "{what}");
     }
 
+    // The development tools, offered and how.
+    let tools = Custom {
+        development_tools: Some(DevToolsPolicy::for_tests()),
+        ..Custom::new()
+    };
+    let more_lines = Custom {
+        development_tools: Some(DevToolsPolicy {
+            max_output_lines: 6,
+            ..DevToolsPolicy::for_tests()
+        }),
+        ..Custom::new()
+    };
+    let checked = Custom {
+        development_tools: Some(DevToolsPolicy {
+            access: DevToolsAccess::Check(|_| true),
+            ..DevToolsPolicy::for_tests()
+        }),
+        ..Custom::new()
+    };
+    assert_ne!(digest(&base), digest(&tools));
+    assert_ne!(digest(&tools), digest(&more_lines));
+    assert_ne!(digest(&tools), digest(&checked));
+    assert!(trio::policy_text(&checked).contains("access: Check,"));
+
     // One feature more changes it; Trio's revision, which is code, does not.
     let embedded = Custom {
         stamp: stamped(&["embedded"], Some(REVISION)),
@@ -4222,6 +4279,7 @@ fn the_policy_digest_follows_the_policy() {
          service ServicePolicy { max_request_body_bytes: 3210, listen: AnyAddress, \
          forwarded_for: TrustedProxies }\n\
          readiness Some(ReadinessPolicy { check_timeout: 750ms, show_failed_checks: true })\n\
+         development-tools None\n\
          build-report Application\n\
          messages MessagesPolicy { base_language: \"en\", languages: [\"en\", \"fr\"], \
          policy: PackPolicy { max_pack_bytes: 4096, max_text_chars: 120, max_name_chars: 30, \
@@ -4231,7 +4289,7 @@ fn the_policy_digest_follows_the_policy() {
     );
     assert_eq!(
         trio::policy_digest(&pinned),
-        "sha256:dae41c2822595bc370a641fefbf6191dee975c29987e5443767f59eeb0afe3b6"
+        "sha256:7e84192cad1d9580048501c7f0788ea5db9cca2cc17f8db21181cd9a3d491d71"
     );
 }
 
@@ -4727,7 +4785,7 @@ fn messages_that_do_not_hold_together_are_refused() {
                 ),
                 ..messages_for_tests()
             },
-            "messages: The pack is 4906 bytes, more than the 4096 allowed".to_owned(),
+            "messages: The pack is 5309 bytes, more than the 4096 allowed".to_owned(),
         ),
         (
             Messages {
@@ -4831,4 +4889,301 @@ fn the_templates_pack_names_every_reason() {
             assert!(reason.parameters().contains(&name), "{reason:?}: {name}");
         }
     }
+}
+
+const TOOLBOX: Module = Module {
+    id: "toolbox",
+    name: "Toolbox",
+    summary: "Mounts the development tools.",
+    status: Status::Active,
+    requirements: &[],
+    requires: &[],
+    api_prefix: Some("/api/v1/toolbox"),
+};
+
+/// A made-up tool that passes when it runs with a delegated session.
+const SESSION_TOOLS: &[DevTool] = &[DevTool {
+    id: "session",
+    command: &["sh", "-c", r#"test -n "$TOOL_SESSION""#],
+    address_argument: None,
+    session_variable: Some("TOOL_SESSION"),
+}];
+
+#[test]
+fn an_administrator_runs_a_development_tool_with_a_delegated_session() {
+    let profile = Custom {
+        sign_in: SignIn::local_for_tests(),
+        guard: GuardPolicy {
+            limits: None,
+            ..GuardPolicy::for_tests()
+        },
+        development_tools: Some(DevToolsPolicy {
+            tools: SESSION_TOOLS,
+            ..DevToolsPolicy::for_tests()
+        }),
+        ..Custom::new()
+    };
+    assert_eq!(trio::validate(&profile), Ok(()));
+    let directory =
+        std::env::temp_dir().join(format!("trio-development-tools-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("records.redb");
+    let variables = environment(&[
+        ("ACME_PUBLIC_URL", "http://127.0.0.1:1"),
+        ("ACME_DATABASE_FILE", file.to_str().unwrap()),
+    ]);
+    trio::add_administrator(
+        &profile,
+        "ada",
+        "Ada",
+        "ada's long password".to_owned(),
+        &variables,
+    )
+    .unwrap();
+    let store = Embedded::open(&file, &EmbeddedPolicy::for_tests()).unwrap();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let sign_in = SignInConfig::LocalAccounts(trio::LocalAccountConfig {
+            public_url: "http://127.0.0.1:1".to_owned(),
+        });
+        let assembly = Assembly::new(
+            store.store(),
+            Some(sign_in.clone()),
+            "127.0.0.1:1".parse().unwrap(),
+            SettingValues::default(),
+        );
+        let tools = trio::development_tools(&profile, &assembly, None)
+            .unwrap()
+            .unwrap();
+        let router = trio::build(
+            &profile,
+            application().module(TOOLBOX, tools.routes()),
+            store.store(),
+            Some(sign_in),
+        )
+        .await
+        .unwrap();
+        let session = |person_id: &'static str, password: &'static str| {
+            let router = router.clone();
+            async move {
+                let signed_in = Call::new(Method::POST, "/auth/sign-in")
+                    .form(&[("person_id", person_id), ("password", password)])
+                    .send(&router)
+                    .await;
+                assert_eq!(signed_in.status, StatusCode::SEE_OTHER, "{person_id}");
+                format!("trio_session={}", signed_in.cookie("trio_session").unwrap())
+            }
+        };
+        let ada = session("ada", "ada's long password").await;
+        let created = Call::new(Method::POST, "/api/v1/trio/identity/accounts")
+            .header("cookie", &ada)
+            .json(json!({
+                "person_id": "ben",
+                "name": "Ben",
+                "password": "ben's long password",
+                "administrator": false,
+            }))
+            .send(&router)
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        let ben = session("ben", "ben's long password").await;
+
+        let started = Call::new(Method::POST, "/api/v1/toolbox/runs")
+            .header("cookie", &ada)
+            .json(json!({"tool": "session"}))
+            .send(&router)
+            .await;
+        assert_eq!(started.status, StatusCode::ACCEPTED, "{}", started.body);
+        let mut run = Value::Null;
+        for _ in 0..400 {
+            let overview = Call::get("/api/v1/toolbox")
+                .header("cookie", &ada)
+                .send(&router)
+                .await;
+            assert_eq!(overview.status, StatusCode::OK, "{}", overview.body);
+            run = overview.body["run"].clone();
+            if run["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(run["status"], "passed", "{run}");
+        // The session the run had was opened for Ada, and ended once the run did.
+        let delegated: Vec<Value> = store
+            .events()
+            .into_iter()
+            .map(|(_, event)| event)
+            .filter(|event| {
+                event["action"]
+                    .as_str()
+                    .is_some_and(|action| action.contains("delegated"))
+            })
+            .map(|event| json!([event["action"], event["actor_id"]]))
+            .collect();
+        assert_eq!(
+            delegated,
+            [
+                json!(["identity.session_delegated", "ada"]),
+                json!(["identity.delegated_session_ended", "ada"]),
+            ]
+        );
+
+        let member = Call::get("/api/v1/toolbox")
+            .header("cookie", &ben)
+            .send(&router)
+            .await;
+        assert_eq!(member.status, StatusCode::FORBIDDEN);
+        assert_eq!(member.code(), "forbidden");
+        assert_eq!(member.body["error"]["key"], "test.dev_tools_refused");
+    });
+    drop(store);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn a_release_build_refuses_the_development_tools_when_the_profile_says_so() {
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let assembly = Assembly::new(
+        store.store(),
+        None,
+        "127.0.0.1:1".parse().unwrap(),
+        SettingValues::default(),
+    );
+    let refusing = DevToolsPolicy {
+        in_release: InRelease::Refused,
+        ..DevToolsPolicy::for_tests()
+    };
+    let with = |mode: SealMode, policy: &DevToolsPolicy| Custom {
+        development_tools: Some(policy.clone()),
+        ..sealed(mode, &[("ACME_GREETING", "Welcome")])
+    };
+    let error =
+        trio::development_tools(&with(SealMode::Release, &refusing), &assembly, None).unwrap_err();
+    assert_eq!(
+        error,
+        "the profile refuses the development tools in a release build"
+    );
+    let error = trio::development_tools_with(
+        &with(SealMode::Release, &refusing),
+        refusing.clone(),
+        &assembly,
+        None,
+    )
+    .unwrap_err();
+    assert!(error.contains("release build"), "{error}");
+    assert!(
+        trio::development_tools(&with(SealMode::Development, &refusing), &assembly, None)
+            .unwrap()
+            .is_some()
+    );
+    let allowing = DevToolsPolicy::for_tests();
+    assert!(
+        trio::development_tools(&with(SealMode::Release, &allowing), &assembly, None)
+            .unwrap()
+            .is_some()
+    );
+    // Unsealed, a program is no release; without tools there are none.
+    assert!(
+        trio::development_tools(
+            &Custom {
+                development_tools: Some(refusing.clone()),
+                ..Custom::new()
+            },
+            &assembly,
+            None
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        trio::development_tools(&Custom::new(), &assembly, None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// An application with its own components that offers development tools.
+struct OwnCoreTools(DevToolsPolicy);
+
+impl Profile for OwnCoreTools {
+    fn name(&self) -> &str {
+        OwnCore(None).name()
+    }
+
+    fn configuration(&self) -> &Configuration {
+        &OWN_CORE_CONFIGURATION
+    }
+
+    fn build_stamp(&self) -> Option<&'static BuildStamp> {
+        None
+    }
+
+    fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
+        Box::pin(async { Ok(application().component(HeaderAuthentication)) })
+    }
+
+    fn storage(&self) -> Storage {
+        OwnCore(None).storage()
+    }
+
+    fn components(&self) -> Components {
+        OwnCore(None).components()
+    }
+
+    fn service_policy(&self) -> ServicePolicy {
+        OwnCore(None).service_policy()
+    }
+
+    fn readiness(&self) -> Option<ReadinessPolicy> {
+        OwnCore(None).readiness()
+    }
+
+    fn development_tools(&self) -> Option<DevToolsPolicy> {
+        Some(self.0.clone())
+    }
+
+    fn build_report(&self) -> BuildReportAccess {
+        OwnCore(None).build_report()
+    }
+
+    fn own_policy(&self) -> String {
+        OwnCore(None).own_policy()
+    }
+
+    fn messages(&self) -> Messages {
+        OwnCore(None).messages()
+    }
+}
+
+#[test]
+fn administrators_use_the_development_tools_only_with_trios_components() {
+    let error = trio::validate(&OwnCoreTools(DevToolsPolicy::for_tests())).unwrap_err();
+    assert!(
+        error.contains(
+            "DevToolsAccess::Administrators needs Trio's components; choose DevToolsAccess::Check"
+        ),
+        "{error}"
+    );
+    let checked = OwnCoreTools(DevToolsPolicy {
+        access: DevToolsAccess::Check(|_| true),
+        ..DevToolsPolicy::for_tests()
+    });
+    assert_eq!(trio::validate(&checked), Ok(()));
+    // A policy that does not hold together stops it too.
+    let empty = OwnCoreTools(DevToolsPolicy {
+        access: DevToolsAccess::Check(|_| true),
+        max_output_lines: 0,
+        ..DevToolsPolicy::for_tests()
+    });
+    assert!(
+        trio::validate(&empty)
+            .unwrap_err()
+            .contains("max_output_lines")
+    );
+    let trio_components = Custom {
+        development_tools: Some(DevToolsPolicy::for_tests()),
+        ..Custom::new()
+    };
+    assert_eq!(trio::validate(&trio_components), Ok(()));
 }

@@ -46,6 +46,13 @@
     "template.client_id_invalid": "A client ID is 1 to 255 printable ASCII characters.",
     "template.client_id_reserved": "Trio's own client cannot be a service account.",
     "template.service_account_name_invalid": "A service account's name is 1 to 200 characters without control characters.",
-    "template.service_account_not_found": "No service account has this client ID."
+    "template.service_account_not_found": "No service account has this client ID.",
+    "template.dev_tools_refused": "Only the people the application allows may use the development tools.",
+    "template.dev_tools_loopback_only": "The development tools answer only requests from this computer.",
+    "template.dev_tools_need_session": "A development tool runs as a signed-in person; sign in in the browser to start one.",
+    "template.dev_tool_unknown": "There is no development tool {tool}.",
+    "template.dev_tool_running": "A development tool is already running; wait for it or stop it first.",
+    "template.dev_tool_not_running": "No development tool is running.",
+    "template.dev_tool_not_started": "The development tool could not start."
   }
 }

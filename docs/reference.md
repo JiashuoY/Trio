@@ -142,6 +142,7 @@ A profile implements [`trio::Profile`](../crates/trio/src/lib.rs). Every method 
 | `components` | Where the components around the modules come from: `Components::Trio` with `TrioComponents`, or `Components::Application { sign_in }` |
 | `service_policy` | A `ServicePolicy` |
 | `readiness` | Whether the service answers readiness at `/health/ready`, and how: `Some(ReadinessPolicy)`, or `None` to serve nothing there |
+| `development_tools` | The [development tools](#development-tools) a developer may run against the service, and their gates: `Some(DevToolsPolicy)`, or `None` to offer none. The application mounts them itself with `trio::development_tools` |
 | `build_report` | Who reads the [build report](#build-report-and-policy-digest): `BuildReportAccess::Off`, `Administrators`, or `Application` |
 | `messages` | Its [messages](#messages-always-required-every-value-required): the base language, the core packs, the pack policy, and the refusal map, a `trio::Messages` |
 | `own_policy` | The application's own policy values as text, for the [policy digest](#build-report-and-policy-digest): whatever its own components and modules keep to beyond the policies it hands Trio, and the rule of its release check if it wants that in the digest, which leaves the check itself out. Trio hashes it and never shows it; `String::new()` for none |
@@ -257,6 +258,28 @@ The lengths in whole seconds, and the precision of a service account's last use,
 |---|---|
 | `check_timeout` | How long one readiness check may take before it counts as failed. Above zero |
 | `show_failed_checks` | Whether a not-ready answer names the failed checks, as `"failed": [..]`; the log names them either way |
+
+### `DevToolsPolicy`: with development tools on, every value required
+
+| Field | Meaning |
+|---|---|
+| `tools` | The programs, `&'static [DevTool]`, in the order they are listed. At least one; IDs are unique |
+| `access` | Who may use them: `DevToolsAccess::Administrators`, a request whose `Actor` is an administrator, only with `Components::Trio`; or `DevToolsAccess::Check(fn(&Parts) -> bool)`, a function of the request's parts |
+| `callers` | Which client addresses may use them: `Callers::Loopback`, only a loopback client address as Trio resolves it, a request without one refused; or `Callers::Anywhere` |
+| `in_release` | Whether a release build refuses them: `InRelease::Refused` makes `trio::development_tools` fail when the program carries a release seal; `InRelease::Allowed` |
+| `reset` | Whether they may reset the modules' storage: `DevReset::Schemas` serves `POST /reset`; `DevReset::Off` serves nothing there |
+| `environment` | Which environment variables a run gets: `ToolEnvironment::Inherit`, the service's whole environment, its secrets included; or `ToolEnvironment::Only(&[..])`, only the variables named that the service has, plus the tool's session variable |
+| `max_output_lines` | How many of a run's latest output lines are kept; older ones are dropped. At least one |
+| `output_drain` | How long a run that ended waits for the rest of its output before it is recorded as ended. Above zero |
+
+Each `DevTool`:
+
+| Field | Meaning |
+|---|---|
+| `id` | 1 to 40 lowercase ASCII letters, digits, or hyphens, starting with a letter |
+| `command` | The program and its arguments, run in the service's working directory. Not empty; no argument is empty |
+| `address_argument` | The argument followed by `http://` and the address the service listens on, such as `--target`; `None` passes no address. Not empty |
+| `session_variable` | The variable that holds the token of a session delegated from the person who started the run, such as `TOOL_SESSION`; `None` passes none. Uppercase ASCII letters, digits, and underscores, not starting with a digit |
 
 ### `EmbeddedPolicy`: with `Storage::Embedded`, every value required
 
@@ -416,12 +439,13 @@ storage <Profile::storage>
 components <Profile::components>
 service <Profile::service_policy>
 readiness <Profile::readiness>
+development-tools <Profile::development_tools>
 build-report <Profile::build_report>
 messages <Profile::messages without its texts>
 own <the digest of Profile::own_policy>
 ```
 
-Every start appends the policy digest to the storage's start history and logs it, and, with the audit trail on, records it in the `trio.start` event beside the previous start's, so a changed policy shows from one start to the next. Each policy is written as its `Debug` text, every line ends with a newline, and the application's own policy enters through its digest, so it is never shown. The profile's release check is a function, not a value, and is not covered: the declarations' digest says only whether sealing is on, so two profiles that differ only in their release check have the same policy digest. An application that wants its release rule in the digest writes it into `own_policy`. The messages enter as the base language, the languages of the core packs, sorted, the pack policy, and each reason's key beside the profile's key it maps to, sorted by the reason's key; the packs' texts stay out, so no catalog is merged to compute the digest. Trio's revision is code, not policy, and stays out. So do the modules: the text depends on the profile alone, so every command of a program, `add-administrator` too, computes the same digest, and the Cargo features, which choose the code built in, are in it.
+Every start appends the policy digest to the storage's start history and logs it, and, with the audit trail on, records it in the `trio.start` event beside the previous start's, so a changed policy shows from one start to the next. Each policy is written as its `Debug` text, the development tools' `DevToolsAccess::Check` as `Check` alone, every line ends with a newline, and the application's own policy enters through its digest, so it is never shown. The profile's release check is a function, not a value, and is not covered: the declarations' digest says only whether sealing is on, so two profiles that differ only in their release check have the same policy digest. An application that wants its release rule in the digest writes it into `own_policy`. The messages enter as the base language, the languages of the core packs, sorted, the pack policy, and each reason's key beside the profile's key it maps to, sorted by the reason's key; the packs' texts stay out, so no catalog is merged to compute the digest. Trio's revision is code, not policy, and stays out. So do the modules: the text depends on the profile alone, so every command of a program, `add-administrator` too, computes the same digest, and the Cargo features, which choose the code built in, are in it.
 
 ## Endpoints
 
@@ -448,6 +472,7 @@ Every start appends the policy digest to the storage's start history and logs it
 | `GET /api/v1/trio/guard/switched-off` | signed in | What is switched off, and whether it applies to you; with switches or lockdown on |
 | `GET /api/v1/trio/build` | administrators | The [build report](#build-report-and-policy-digest); served when the profile chooses `BuildReportAccess::Administrators` |
 | each module's prefix | signed in | That module's routes |
+| each module's prefix | as the profile's `DevToolsPolicy` says | Where the application mounts the [development tools](#development-tools), if it offers them |
 
 Errors share one JSON envelope with a stable machine code, a message key, a message, and the parameters the message was rendered with; `parameters` is left out when empty:
 
@@ -535,6 +560,34 @@ let refused = ApiError::keyed(StatusCode::CONFLICT, "note_kept", "weather_notes.
 | `client_id_reserved` | 400 | `trio.client_id_reserved` | - |
 | `service_account_name_invalid` | 400 | `trio.service_account_name_invalid` | - |
 | `service_account_not_found` | 404 | `trio.service_account_not_found` | `client_id` |
+| `forbidden` | 403 | `trio.dev_tools_refused` | - |
+| `forbidden` | 403 | `trio.dev_tools_loopback_only` | - |
+| `forbidden` | 403 | `trio.dev_tools_need_session` | - |
+| `invalid_body` | 400 | `trio.dev_tool_unknown` | `tool` |
+| `conflict` | 409 | `trio.dev_tool_running` | - |
+| `conflict` | 409 | `trio.dev_tool_not_running` | - |
+| `conflict` | 409 | `trio.dev_tool_not_started` | - |
+
+## Development tools
+
+A profile may offer programs its developers run against the running service, such as a check that calls its API, with `Profile::development_tools`; `None` offers none. Trio reserves no path for them: the application makes them with `trio::development_tools(profile, assembly, after_reset)` in `Profile::assemble`, which gives `None` when the profile offers none, and mounts `DevTools::routes` under one of its modules' prefixes. `trio::development_tools_with` takes a policy in place of the profile's, for tests that swap the tools. `DevTools::guard` puts another router of the application's, such as a page that shows the tools, behind the same gates.
+
+Every request first passes the gates the policy chooses: the client address (`Callers::Loopback` answers any other `403 trio.dev_tools_loopback_only`), then who sends it (`403 trio.dev_tools_refused`). Behind a reverse proxy on the same host every request comes from a loopback address, so `Callers::Loopback` protects only a service reached without such a proxy. The tools are routes like any other, behind sign-in, so they are never a way around it.
+
+| Route | Answers |
+|---|---|
+| `GET /?from=<position>` | The tools' IDs in the policy's order, and the current or last run, `{"tools", "run"}`, with `run` left out before the first run and after a reset |
+| `POST /runs` with `{"tool": "<id>"}` | Starts the tool: `202` and the run. `400 trio.dev_tool_unknown` for a tool the policy does not list, with the parameter `tool`; `409 trio.dev_tool_running` while another runs, including the later of two starts at once, whose program never starts; `409 trio.dev_tool_not_started` when the program cannot start, which is logged; `403 trio.dev_tools_need_session` when the tool needs a person's session and the request carries none |
+| `POST /runs/stop` | Kills the running program: `202` and the run, or `409 trio.dev_tool_not_running` |
+| `POST /reset` | With `DevReset::Schemas` only: `Store::reset`, then the application's after-reset hook, then the last run is forgotten, and `204`. `409 trio.dev_tool_running` while a tool runs; `500 trio.storage_unavailable` when the reset fails and `500 trio.internal` when the hook fails, each logged. Each reset is logged at warn with the acting person's ID |
+
+A run is `{"tool", "status", "exit_code", "output", "output_from", "output_next"}`. `status` is `running`, `passed` (exit code 0), `failed`, or `stopped`; `exit_code` is left out while it runs and when a signal ended it. One tool runs at a time. Its standard output and standard error are read line by line into one list in memory, of which the latest `max_output_lines` are kept. Each line has a position, counted from 0: `output_from` is the position of the first line in `output`, and `output_next` the position the next line will have. A read asks for the lines from `from` on, or every kept line without it; when older lines were dropped, `output_from` is the first kept. A client reads the output a page at a time by asking from the last `output_next`, so no connection stays open and no request timeout or proxy cuts a long run short. When the program ends, or is stopped, the run waits at most `output_drain` for its last output, ends its delegated session, and only then records how it ended.
+
+A tool runs in the service's working directory as its `command`, then, with `address_argument`, that argument and `http://` with the address the service listens on. Its standard input is empty, and the service kills it when the service drops it. With `ToolEnvironment::Only`, it gets only the variables named, of those the service has; with `ToolEnvironment::Inherit`, every variable of the service, its secrets included. With `session_variable`, Trio opens a session delegated from the person who started the run through the request's [`Delegator`](#delegated-sessions) and passes its token in the variable; a request without a `Delegator`, or whose `Delegator` finds no person's session, is refused with `403 trio.dev_tools_need_session`, and a delegation error passes through. The session ends when the run ends, and at once when the program cannot start.
+
+A release build refuses the tools when the profile chooses `InRelease::Refused`: whether the build is a release comes from the program's seal, never from the caller, and `trio::development_tools` then fails, stopping the start with its message. `DevTools::new` also refuses a policy that does not hold together and an after-reset hook while reset is off, and `trio::validate` refuses `DevToolsAccess::Administrators` with `Components::Application`, whose requests carry no Trio actor.
+
+With the `schemars` feature of `trio-devtools`, the answers and inputs (`Overview`, `RunView`, `RunStatus`, `RunInput`, `OutputQuery`) derive `schemars::JsonSchema`, for an application's API description; `trio_devtools::ROUTES` lists the routes.
 
 ## Endpoint registry
 

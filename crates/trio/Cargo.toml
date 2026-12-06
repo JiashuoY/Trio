@@ -25,6 +25,7 @@ trio-identity.workspace = true
 trio-guard.workspace = true
 trio-settings.workspace = true
 trio-i18n.workspace = true
+trio-devtools.workspace = true
 trio-postgres = { workspace = true, optional = true }
 trio-embedded = { workspace = true, optional = true }
 axum.workspace = true
@@ -43,6 +44,7 @@ trio-guard = { workspace = true, features = ["testing"] }
 trio-settings = { workspace = true, features = ["testing"] }
 trio-embedded = { workspace = true, features = ["testing"] }
 trio-postgres = { workspace = true, features = ["testing"] }
+trio-devtools = { workspace = true, features = ["testing"] }
 tower.workspace = true
 
 [lints]

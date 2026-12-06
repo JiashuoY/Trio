@@ -45,7 +45,7 @@
 //! use axum::{Router, http::StatusCode, routing::post};
 //! use trio::{
 //!     AssembleFuture, Assembly, BuildReportAccess, BuildStamp, Components, Configuration,
-//!     Messages, Profile, ReadinessPolicy, ServicePolicy, Storage,
+//!     DevToolsPolicy, Messages, Profile, ReadinessPolicy, ServicePolicy, Storage,
 //!     trio_i18n::{Owner, PackSet, PackSource},
 //! };
 //! use trio_audit::Audit;
@@ -145,6 +145,11 @@
 //!
 //!     // Nothing answers readiness.
 //!     fn readiness(&self) -> Option<ReadinessPolicy> {
+//!         None
+//!     }
+//!
+//!     // No development tools.
+//!     fn development_tools(&self) -> Option<DevToolsPolicy> {
 //!         None
 //!     }
 //!
@@ -259,6 +264,10 @@ pub use trio_postgres::{PoolPolicy, RefusedRoles};
 
 pub use trio_audit::AuditPolicy;
 pub use trio_core::{Localizer, ReadinessPolicy};
+pub use trio_devtools::{
+    self, AfterReset, Callers, DevReset, DevTool, DevTools, DevToolsAccess, DevToolsPolicy,
+    InRelease, ToolEnvironment,
+};
 pub use trio_guard::{GuardPolicy, LimitPolicy, LockdownPolicy, SwitchPolicy};
 pub use trio_i18n;
 pub use trio_identity::{
@@ -496,6 +505,10 @@ pub trait Profile {
     /// storage check and every check the application adds with
     /// [`App::readiness_check`](trio_core::App::readiness_check).
     fn readiness(&self) -> Option<ReadinessPolicy>;
+
+    /// The development tools a developer may run against this service, and their gates;
+    /// `None` offers none. The application mounts them with [`development_tools`].
+    fn development_tools(&self) -> Option<DevToolsPolicy>;
 
     /// Who reads the build report.
     fn build_report(&self) -> BuildReportAccess;
@@ -750,6 +763,10 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
     if let Some(readiness) = profile.readiness() {
         checks.push(readiness.validate());
     }
+    let development_tools = profile.development_tools();
+    if let Some(development_tools) = &development_tools {
+        checks.push(development_tools.validate());
+    }
     match profile.components() {
         Components::Trio(components) => {
             checks.extend(components.validate());
@@ -758,6 +775,16 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
             }
         }
         Components::Application { .. } => {
+            if development_tools
+                .as_ref()
+                .is_some_and(|policy| matches!(policy.access, DevToolsAccess::Administrators))
+            {
+                checks.push(Err(
+                    "DevToolsAccess::Administrators needs Trio's components; choose \
+                     DevToolsAccess::Check"
+                        .to_owned(),
+                ));
+            }
             if profile.build_report() == BuildReportAccess::Administrators {
                 checks.push(Err(
                     "the build report is served to administrators only with Trio's \
@@ -778,6 +805,43 @@ pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
     } else {
         Err(problems.join("; "))
     }
+}
+
+/// The development tools the profile offers, wired to the service `assembly` describes,
+/// for the application to mount under one of its modules' prefixes with
+/// [`DevTools::routes`]; `None` when the profile offers none. `after_reset` runs after
+/// each reset of the modules' storage, and needs [`DevReset::Schemas`]. Whether the
+/// build is a release comes from the program's seal, never from the caller, so a
+/// profile whose policy says [`InRelease::Refused`] gets an error in a release build.
+pub fn development_tools<P: Profile + ?Sized>(
+    profile: &P,
+    assembly: &Assembly,
+    after_reset: Option<AfterReset>,
+) -> Result<Option<DevTools>, String> {
+    profile
+        .development_tools()
+        .map(|policy| development_tools_with(profile, policy, assembly, after_reset))
+        .transpose()
+}
+
+/// [`development_tools`] with `policy` in place of the profile's, such as a test's own
+/// tools; the release still comes from the profile's seal.
+pub fn development_tools_with<P: Profile + ?Sized>(
+    profile: &P,
+    policy: DevToolsPolicy,
+    assembly: &Assembly,
+    after_reset: Option<AfterReset>,
+) -> Result<DevTools, String> {
+    let release = seal_of(profile).is_some_and(|seal| seal.mode == SealMode::Release);
+    DevTools::new(
+        policy,
+        trio_devtools::Wiring {
+            store: assembly.store().clone(),
+            address: assembly.address(),
+            release,
+            after_reset,
+        },
+    )
 }
 
 /// The largest detail of the start event, in bytes as
