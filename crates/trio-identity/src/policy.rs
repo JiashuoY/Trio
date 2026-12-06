@@ -164,6 +164,7 @@ impl SessionPolicy {
         audit.room_for("identity.sign_in", person, &empty)?;
         audit.room_for("identity.sign_out", person, &empty)?;
         audit.room_for("identity.session_delegated", person, &empty)?;
+        audit.room_for("identity.delegated_session_ended", person, &empty)?;
         audit.room_for(
             "identity.revoke_sessions",
             person,

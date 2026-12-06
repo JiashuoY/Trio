@@ -217,6 +217,18 @@ pub trait IdentityStore: Send + Sync + 'static {
         idle_timeout: Duration,
     ) -> StorageFuture<'a, ()>;
 
+    /// Opens a delegated session, `token_digest`, from the live session `from`: the same
+    /// person, with its groups and administrator flag and no ID token, ending when `from`
+    /// ends at the latest. Returns `from`, or `None` when it has expired, gone idle for
+    /// `idle_timeout`, or does not exist.
+    fn delegate_session<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        from: &'a str,
+        token_digest: &'a str,
+        idle_timeout: Duration,
+    ) -> StorageFuture<'a, Option<LiveSession>>;
+
     /// Ends the session with this token digest, if there is one.
     fn end_session<'a>(
         &'a self,

@@ -4,14 +4,14 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    Router,
-    http::{Method, StatusCode},
+    Json, Router,
+    http::{Method, StatusCode, request::Parts},
     routing::get,
 };
 use serde_json::{Value, json};
 use trio_audit::{Audit, AuditPolicy, detail_bytes, widest_text};
 use trio_core::{
-    Actor, ActorKind, App, Module, Role, Status,
+    Actor, ActorKind, App, Delegator, Module, Role, Status,
     testing::{Call, Reply},
 };
 use trio_embedded::{Embedded, EmbeddedPolicy};
@@ -49,6 +49,21 @@ async fn trio() -> Trio {
 async fn trio_with(audit: AuditPolicy) -> Trio {
     let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
     let audit = Audit::new(store.store(), Arc::new(store.clone()), audit).unwrap();
+    trio_on(store, audit).await
+}
+
+/// Opens a delegated session for whoever asks, as a module starting a program would.
+async fn delegate(request: Parts) -> Json<Value> {
+    let token = match request.extensions.get::<Delegator>() {
+        Some(delegator) => delegator.0.open(&request).await.unwrap(),
+        None => None,
+    };
+    Json(json!({ "token": token }))
+}
+
+/// Identity with local accounts and the made-up test policies on `store`, recording in
+/// `audit`.
+async fn trio_on(store: Embedded, audit: Audit) -> Trio {
     let identity = Identity::new(
         store.store(),
         Arc::new(store.clone()),
@@ -63,7 +78,9 @@ async fn trio_with(audit: AuditPolicy) -> Trio {
     let app = App::new()
         .module(
             GREETINGS,
-            Router::new().route("/", get(|| async { "hello" })),
+            Router::new()
+                .route("/", get(|| async { "hello" }))
+                .route("/delegate", get(delegate)),
         )
         .component(identity.clone())
         .component(audit)
@@ -542,4 +559,43 @@ async fn an_account_disabled_while_its_password_is_checked_gets_no_session() {
     assert_eq!(refused.code(), "sign_in_refused");
     assert!(trio.store.records("trio_identity.sessions").is_empty());
     assert_eq!(trio.actions(), ["identity.create_account"]);
+}
+
+#[tokio::test]
+async fn a_local_account_s_session_is_delegated_with_the_audit_trail_off() {
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let trio = trio_on(store, Audit::off()).await;
+    trio.account("ada", "first password", true).await;
+    let session = trio.session("ada", "first password").await;
+    let opened = trio
+        .call(&session, Method::GET, "/api/v1/greetings/delegate", None)
+        .await;
+    assert_eq!(opened.status, StatusCode::OK, "{}", opened.body);
+    let delegated = opened.body["token"].as_str().unwrap().to_owned();
+    assert_ne!(delegated, session);
+    let me = trio.call(&delegated, Method::GET, ME, None).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+    assert_eq!(me.body["id"], "ada");
+    assert_eq!(me.body["role"], "administrator");
+    let own = trio.call(&session, Method::GET, ME, None).await;
+    assert_eq!(
+        me.body["session_expires_at"],
+        own.body["session_expires_at"]
+    );
+    assert!(trio.actions().is_empty());
+
+    // Signing out with it ends only that session.
+    let out = Call::new(Method::POST, "/auth/sign-out")
+        .header("cookie", &format!("trio_session={delegated}"))
+        .send(&trio.app)
+        .await;
+    assert_eq!(out.location(), "/auth/signed-out");
+    assert_eq!(
+        trio.call(&delegated, Method::GET, ME, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        trio.call(&session, Method::GET, ME, None).await.status,
+        StatusCode::OK
+    );
 }

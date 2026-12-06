@@ -462,7 +462,10 @@ pub(crate) async fn sign_out(
                 .map_err(ApiError::storage)?;
             transaction.commit().await.map_err(ApiError::storage)?;
             tracing::info!(%person_id, "signed out");
+            // A delegated session has no ID token: signing out with it ends only that
+            // session, not the person's session at the provider.
             if let Some(oidc) = identity.oidc()
+                && !id_token.is_empty()
                 && let Some(url) = oidc.provider.end_session_url(&id_token).await
             {
                 target = url;
@@ -477,10 +480,31 @@ pub(crate) async fn signed_out() -> Json<Value> {
     Json(json!({"status": "signed_out"}))
 }
 
+/// What the authentication layer holds: the identity, and the delegator it leaves on a
+/// request a person's session signed in, made once.
+#[derive(Clone)]
+pub(crate) struct Authentication {
+    identity: Identity,
+    delegator: Delegator,
+}
+
+impl Authentication {
+    pub(crate) fn new(identity: Identity) -> Self {
+        let delegator = Delegator(Arc::new(Delegation(identity.clone())));
+        Self {
+            identity,
+            delegator,
+        }
+    }
+}
+
 /// The authentication layer: makes the request act as a service account or a person,
 /// and refuses anyone else outside the public paths.
 pub(crate) async fn authenticate(
-    State(identity): State<Identity>,
+    State(Authentication {
+        identity,
+        delegator,
+    }): State<Authentication>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -524,9 +548,7 @@ pub(crate) async fn authenticate(
             Ok(Some((actor, session))) => {
                 request.extensions_mut().insert(actor);
                 request.extensions_mut().insert(session);
-                request
-                    .extensions_mut()
-                    .insert(Delegator(Arc::new(Delegation(identity.clone()))));
+                request.extensions_mut().insert(delegator);
             }
             Ok(None) => {}
             Err(error) => return ApiError::storage(error).into_response(),

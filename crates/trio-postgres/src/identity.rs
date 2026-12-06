@@ -261,6 +261,45 @@ impl IdentityStore for Postgres {
         })
     }
 
+    fn delegate_session<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        from: &'a str,
+        token_digest: &'a str,
+        idle_timeout: Duration,
+    ) -> StorageFuture<'a, Option<LiveSession>> {
+        Box::pin(async move {
+            let row: Option<SessionRow> = sqlx::query_as(concat!(
+                "WITH opened AS (
+                     INSERT INTO trio_identity.sessions
+                         (token_digest, person_id, groups, administrator, id_token, expires_at)
+                     SELECT $2, person_id, groups, administrator, '', expires_at
+                     FROM trio_identity.sessions
+                     WHERE token_digest = $1 AND expires_at > now()
+                       AND last_seen_at > now() - make_interval(secs => $3)
+                     RETURNING person_id, groups, administrator, expires_at)
+                 SELECT o.person_id, o.groups, o.administrator, p.name, p.email, ",
+                utc!("o.expires_at"),
+                " AS expires_at
+                 FROM opened o JOIN trio_identity.people p USING (person_id)"
+            ))
+            .bind(from)
+            .bind(token_digest)
+            .bind(seconds(idle_timeout))
+            .fetch_optional(connection(transaction)?)
+            .await
+            .map_err(failed)?;
+            Ok(row.map(|row| LiveSession {
+                person_id: row.person_id,
+                name: row.name,
+                email: row.email,
+                groups: row.groups,
+                administrator: row.administrator,
+                expires_at: row.expires_at,
+            }))
+        })
+    }
+
     fn end_session<'a>(
         &'a self,
         transaction: &'a mut dyn Transaction,

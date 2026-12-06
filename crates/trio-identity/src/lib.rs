@@ -233,7 +233,7 @@ impl Component for Identity {
     fn wrap(&self, stage: Stage, router: Router, _catalog: Catalog) -> Router {
         match stage {
             Stage::Authentication => router.layer(middleware::from_fn_with_state(
-                self.clone(),
+                sessions::Authentication::new(self.clone()),
                 sessions::authenticate,
             )),
             _ => router,

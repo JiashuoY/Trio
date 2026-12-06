@@ -19,7 +19,8 @@ use trio_core::{
 };
 use trio_guard::{Guard, GuardPolicy};
 use trio_identity::{
-    AccountInput, Identity, LocalAccountConfig, SessionPolicy, SignIn, SignInConfig,
+    AccountInput, Identity, IdentityStore, LocalAccountConfig, SessionPolicy, SignIn, SignInConfig,
+    store::{NewSession, Person},
     testing::{Account, FakeProvider, PUBLIC_URL, account},
 };
 use trio_postgres::{
@@ -1312,4 +1313,76 @@ async fn local_accounts_are_kept_in_postgresql() {
             .await
             .unwrap();
     assert_eq!(sessions, 0);
+}
+
+#[tokio::test]
+async fn a_delegated_session_ends_with_the_session_it_came_from() {
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    let provider = FakeProvider::start().await;
+    // Starting the engines applies the identity's schema.
+    let _router = engines(&postgres, &provider).await;
+    let store = postgres.store();
+    let policy = SessionPolicy::for_tests();
+    let idle = policy.idle_timeout;
+    let mut transaction = store.begin().await.unwrap();
+    postgres
+        .record_sign_in(
+            &mut *transaction,
+            &Person {
+                person_id: "ada".to_owned(),
+                subject: "sub-ada".to_owned(),
+                name: "Ada".to_owned(),
+                email: None,
+            },
+        )
+        .await
+        .unwrap();
+    postgres
+        .open_session(
+            &mut *transaction,
+            &NewSession {
+                token_digest: "own".to_owned(),
+                person_id: "ada".to_owned(),
+                groups: vec!["staff".to_owned()],
+                administrator: true,
+                id_token: "id-token".to_owned(),
+            },
+            policy.session_lifetime,
+            idle,
+        )
+        .await
+        .unwrap();
+    let from = postgres
+        .delegate_session(&mut *transaction, "own", "delegated", idle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(from.person_id, "ada");
+    assert_eq!(from.groups, vec!["staff".to_owned()]);
+    assert!(from.administrator);
+    assert_eq!(
+        postgres
+            .delegate_session(&mut *transaction, "unknown", "other", idle)
+            .await
+            .unwrap(),
+        None
+    );
+    transaction.commit().await.unwrap();
+
+    let delegated = postgres
+        .live_session("delegated", idle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delegated.expires_at, from.expires_at);
+    assert_eq!(delegated.groups, from.groups);
+    let mut transaction = store.begin().await.unwrap();
+    let ended = postgres
+        .end_session(&mut *transaction, "delegated")
+        .await
+        .unwrap()
+        .unwrap();
+    transaction.commit().await.unwrap();
+    assert_eq!(ended.id_token, "");
 }

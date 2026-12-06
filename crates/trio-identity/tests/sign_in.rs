@@ -669,7 +669,42 @@ async fn a_person_s_session_is_delegated_to_a_program_they_start() {
         )]
     );
 
-    // Ending it leaves the person's own session open; ending it again does nothing.
+    // It ends when the session it came from would have ended, so a delegated session,
+    // or one delegated from it, never outlives that session.
+    let expires_at =
+        trio.get("/api/v1/trio/identity/me", &admin).await.body["session_expires_at"].clone();
+    assert_eq!(me.body["session_expires_at"], expires_at);
+    let again = trio.get("/api/v1/greetings/delegate", &delegated).await;
+    let again = format!("{SESSION_COOKIE}={}", again.body["token"].as_str().unwrap());
+    assert_eq!(
+        trio.get("/api/v1/trio/identity/me", &again).await.body["session_expires_at"],
+        expires_at
+    );
+    trio.store
+        .set_time(
+            "trio_identity.sessions",
+            "expires_at",
+            Duration::from_secs(1),
+        )
+        .await;
+    for session in [&admin, &delegated, &again] {
+        assert_eq!(
+            trio.get("/api/v1/trio/identity/me", session).await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_delegated_session_ends_on_its_own() {
+    let trio = trio().await;
+    let admin = trio.sign_in(&ada()).await;
+    let opened = trio.get("/api/v1/greetings/delegate", &admin).await;
+    let token = opened.body["token"].as_str().unwrap().to_owned();
+    let delegated = format!("{SESSION_COOKIE}={token}");
+
+    // Ending it leaves the person's own session open and is recorded; ending it again
+    // does nothing.
     let delegator = trio.delegator.lock().unwrap().clone().unwrap();
     delegator.0.end(&token).await;
     assert_eq!(
@@ -684,6 +719,49 @@ async fn a_person_s_session_is_delegated_to_a_program_they_start() {
     );
     delegator.0.end(&token).await;
     assert_eq!(trio.store.records("trio_identity.sessions").len(), 1);
+    assert_eq!(
+        trio.events("identity.delegated_session_ended").await,
+        vec![(
+            "ada".into(),
+            Some("ada".into()),
+            "changed".into(),
+            json!({})
+        )]
+    );
+
+    // A storage failure while ending it is logged, not raised, and leaves it open.
+    let opened = trio.get("/api/v1/greetings/delegate", &admin).await;
+    let token = opened.body["token"].as_str().unwrap().to_owned();
+    trio.store.break_storage();
+    delegator.0.end(&token).await;
+    trio.store.mend_storage();
+    let delegated = format!("{SESSION_COOKIE}={token}");
+    assert_eq!(
+        trio.get("/api/v1/trio/identity/me", &delegated)
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // Signing out with it ends only that session: not the person's own, and not their
+    // session at the provider.
+    let out = Call::new(Method::POST, "/auth/sign-out")
+        .header("cookie", &delegated)
+        .header("origin", PUBLIC_URL)
+        .send(&trio.app)
+        .await;
+    assert_eq!(out.status, StatusCode::SEE_OTHER);
+    assert_eq!(out.location(), "/auth/signed-out");
+    assert_eq!(
+        trio.get("/api/v1/trio/identity/me", &delegated)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        trio.get("/api/v1/trio/identity/me", &admin).await.status,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]

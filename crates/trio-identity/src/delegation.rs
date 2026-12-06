@@ -3,9 +3,10 @@
 //! The authentication layer inserts a [`Delegator`](trio_core::Delegator) holding a
 //! [`Delegation`] into each request it authenticated by a person's session cookie. A
 //! delegated session belongs to the same person, with the groups and administrator flag
-//! of the session it came from, and is kept like any other session: it ends after the
-//! session policy's lifetime, when it goes idle, when it is ended, or when an
-//! administrator revokes the person's sessions.
+//! of the session it came from, and is kept like any other session, except that it never
+//! outlives that session's lifetime: it ends when that session would have expired, when
+//! it goes idle, when it is ended, or when an administrator revokes the person's
+//! sessions. It has no ID token, so signing out with it ends only that session.
 
 use axum::http::{header, request::Parts};
 use serde_json::json;
@@ -19,7 +20,6 @@ use crate::{
     Identity,
     oidc::{digest, random_token},
     sessions::person,
-    store::NewSession,
 };
 
 /// Opens and ends delegated sessions with Trio's identity.
@@ -36,31 +36,20 @@ impl Delegation {
         let Some(token) = cookie(&request.headers, SESSION_COOKIE) else {
             return Ok(None);
         };
-        let policy = identity.policy();
+        let delegated = random_token().map_err(|failure| StorageError::failed(failure.detail()))?;
+        let mut transaction = identity.store().begin().await?;
         let Some(session) = identity
             .records()
-            .live_session(&digest(&token), policy.idle_timeout)
+            .delegate_session(
+                &mut *transaction,
+                &digest(&token),
+                &digest(&delegated),
+                identity.policy().idle_timeout,
+            )
             .await?
         else {
             return Ok(None);
         };
-        let delegated = random_token().map_err(|failure| StorageError::failed(failure.detail()))?;
-        let mut transaction = identity.store().begin().await?;
-        identity
-            .records()
-            .open_session(
-                &mut *transaction,
-                &NewSession {
-                    token_digest: digest(&delegated),
-                    person_id: session.person_id.clone(),
-                    groups: session.groups.clone(),
-                    administrator: session.administrator,
-                    id_token: String::new(),
-                },
-                policy.session_lifetime,
-                policy.idle_timeout,
-            )
-            .await?;
         let person_id = session.person_id.clone();
         let actor = person(
             session.person_id,
@@ -89,18 +78,40 @@ impl Delegation {
     async fn end_delegated(&self, token: &str) -> Result<(), StorageError> {
         let identity = &self.0;
         let mut transaction = identity.store().begin().await?;
-        let ended = identity
+        let Some(ended) = identity
             .records()
             .end_session(&mut *transaction, &digest(token))
+            .await?
+        else {
+            return Ok(());
+        };
+        let person_id = ended.person_id.clone();
+        let actor = person(
+            ended.person_id,
+            ended.name,
+            ended.groups,
+            ended.administrator,
+        );
+        // The program's session ends after the request that opened it, so there is no
+        // client address to record.
+        identity
+            .audit()
+            .record(
+                &mut *transaction,
+                &actor,
+                None,
+                Change {
+                    action: "identity.delegated_session_ended",
+                    target: Some(&person_id),
+                    detail: json!({}),
+                },
+            )
             .await?;
         transaction.commit().await?;
-        if let Some(ended) = ended {
-            tracing::info!(person_id = %ended.person_id, "ended a delegated session");
-        }
+        tracing::info!(%person_id, "ended a delegated session");
         Ok(())
     }
 }
-
 impl SessionDelegation for Delegation {
     fn open<'a>(
         &'a self,
