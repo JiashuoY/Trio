@@ -1,6 +1,6 @@
 # Reference
 
-The profile, the configuration, the endpoints, and the refusal reasons. [The README](../README.md) covers usage and the build.
+The profile, the configuration, the endpoints, the refusal reasons, and the endpoint registry. [The README](../README.md) covers usage and the build.
 
 ## Modules
 
@@ -529,6 +529,65 @@ let refused = ApiError::keyed(StatusCode::CONFLICT, "note_kept", "weather_notes.
 | `client_id_reserved` | 400 | `trio.client_id_reserved` | - |
 | `service_account_name_invalid` | 400 | `trio.service_account_name_invalid` | - |
 | `service_account_not_found` | 404 | `trio.service_account_not_found` | `client_id` |
+
+## Endpoint registry
+
+With the `endpoints` feature of `trio-core` (or of `trio`), an application lists every endpoint it serves once, in `trio_core::endpoints`:
+
+```rust
+use trio_core::endpoints::{Body, Endpoint, Method, shape};
+
+#[derive(Clone, Copy, Debug)]
+enum Callers {
+    Anyone,
+    Members,
+}
+
+#[derive(schemars::JsonSchema)]
+struct Note {
+    text: String,
+}
+
+static ENDPOINTS: &[Endpoint<Callers>] = &[
+    Endpoint::new(Method::Get, "/notes/{id}", &["notes"], "notes.read", Callers::Members, Body::None)
+        .response(shape::<Note>()),
+    Endpoint::new(Method::Post, "/notes", &["notes"], "notes.add", Callers::Members, Body::Json)
+        .request(shape::<Note>())
+        .response(shape::<Note>()),
+];
+```
+
+| Field | Meaning |
+|---|---|
+| `method` | `Get`, `Post`, `Put`, `Patch`, or `Delete`; `Method::of` reads `HEAD` as `Get` |
+| `path` | The full path, each parameter in braces |
+| `tags` | Labels the application chooses; Trio does not read them |
+| `summary` | The message key of what the endpoint does |
+| `access` | Who may call it, as the application's own `Copy` type; Trio does not read it |
+| `body` | `Body::None`, `Body::Json`, or `Body::Bytes`, a file's bytes typed by `Content-Type` |
+| `request`, `response` | The `Shape` of the JSON request and of a successful answer, from `shape::<T>()` for a `schemars::JsonSchema` type |
+
+`lookup(endpoints, method, template)` finds the endpoint with exactly that template, such as axum's `MatchedPath` holds. `resolve(endpoints, method, path)` finds the endpoint a raw path reaches: each `{parameter}` matches one segment that is not empty, the endpoint with the most literal segments wins, so `/notes/today` is preferred to `/notes/{id}`, and among endpoints with as many the one later in the list wins. `problems(endpoints)` lists a path that does not start with `/`, a malformed parameter or one named twice in a path, a method and path listed twice, an empty summary, a JSON body on `GET`, and a request shape without a JSON body.
+
+`openapi::document(endpoints, catalog, options)` renders an OpenAPI 3.1 document. Each summary is the base-language text of its key in the catalog, or the key when the catalog lacks it. Each operation answers `2XX` with its response shape and `4XX` with the `Refused` response, whose body is Trio's error envelope, the `Error` schema; path parameters are required strings in the order of the path; a JSON request carries its shape, or any object without one, and a request of bytes any media type. It refuses the list when `problems` finds anything, when an operation ID is empty or given twice, when an extension field is not named `x-...`, and when a shape is named `Error`. Every option of `openapi::OpenApi` is required:
+
+| Option | Meaning |
+|---|---|
+| `info` | The document's `info` object |
+| `operation_id` | Each endpoint's `operationId`, unique and not empty |
+| `group` | The one tag that groups each endpoint |
+| `extensions` | Fields each operation carries beside the standard ones, each named `x-...` |
+| `public` | Whether anyone may call an endpoint: it then carries `"security": []` |
+| `success_description` | The description of every successful answer |
+| `refused_description` | The description of the `Refused` response |
+| `session` | `Some(SecurityScheme { name, scheme })` adds the scheme under `components.securitySchemes` and requires it for the whole document; `None` adds no security |
+
+`openapi::generator()` is the schema generator the document uses (JSON Schema draft 2020-12, definitions under `/components/schemas`), `openapi::component_schemas(endpoints)` the schemas of every shape by name, and `openapi::schema_label(schema)` a short label for a schema, such as `Note`, `Note[]`, `"a" | "b"`, or `string | null`.
+
+With the `testing` feature too, two checks in `endpoints::testing` compare the list with the routes an application serves, one each way:
+
+- `routes_in_source(root, prefix)` reads every `.route("path", ...)` call, with its `get`, `post`, `put`, `patch`, and `delete` method routers, in the `.rs` files under `root`, skipping `tests` directories and files ending in `tests.rs`. It reads the text, not the syntax tree: comments, character literals, and the contents of raw strings are skipped, and a method router counts only at the top level of the call's arguments, so `get(a).post(b)` and `routing::get(a)` count and a `.get(` call inside a handler closure does not. The path must be a plain string literal; a raw string or a constant panics, and a route built in a macro or written inside a string literal is read as written. `prefix` answers, for each file's path relative to `root`, the prefix its routes are nested under, or `""` for full paths; a route `/` under a prefix is the prefix itself. `assert_routes_match(endpoints, &routes)` then panics with the routes the list lacks, the entries no route serves, or an endpoint listed twice.
+- `assert_routes_served(router, endpoints, filler)` sends a request for every endpoint to the router, with each parameter replaced by `filler`, through a layer on every route that records the template the request matched and answers before any handler runs. It panics listing each endpoint whose request matched no route, or a method its route does not serve, and each that another template caught. A matched template matches an endpoint's path as written or, when longer than `/`, without one trailing `/`.
 
 ## Tests
 

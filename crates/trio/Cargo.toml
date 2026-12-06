@@ -13,6 +13,8 @@ autobins = false
 # The storage adapters a profile may choose; a profile turns on the one it chooses.
 postgres = ["dep:trio-postgres"]
 embedded = ["dep:trio-embedded"]
+# The endpoint registry and its OpenAPI renderer.
+endpoints = ["trio-core/endpoints"]
 
 [dependencies]
 trio-core.workspace = true
