@@ -377,18 +377,7 @@ pub async fn assert_routes_served<A: Copy + 'static>(
     ));
     let mut wrong = Vec::new();
     for endpoint in endpoints {
-        let path: String = endpoint
-            .path
-            .split('/')
-            .map(|segment| {
-                if super::parameter(segment).is_some() {
-                    filler
-                } else {
-                    segment
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("/");
+        let path = endpoint.path_filled_with(filler);
         matched
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

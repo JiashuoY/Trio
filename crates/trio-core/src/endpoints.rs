@@ -217,6 +217,23 @@ impl<A: Copy + 'static> Endpoint<A> {
     pub fn parameters(&self) -> impl Iterator<Item = &'static str> {
         self.path.split('/').filter_map(parameter)
     }
+
+    /// The path with every parameter replaced by `filler`, such as `/notes/x` for
+    /// `/notes/{id}`.
+    #[must_use]
+    pub fn path_filled_with(&self, filler: &str) -> String {
+        self.path
+            .split('/')
+            .map(|segment| {
+                if parameter(segment).is_some() {
+                    filler
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
 }
 
 /// The name of a `{name}` segment.
