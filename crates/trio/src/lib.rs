@@ -40,7 +40,10 @@
 //! use std::process::ExitCode;
 //!
 //! use axum::{Router, http::StatusCode, routing::post};
-//! use trio::{AssembleFuture, Assembly, Components, Profile, ServicePolicy, Storage};
+//! use trio::{
+//!     AssembleFuture, Assembly, BuildStamp, Components, Configuration, Profile, ServicePolicy,
+//!     Storage,
+//! };
 //! use trio_audit::Audit;
 //! use trio_core::{Actor, ApiError, App, ClientAddress, Module, Status};
 //! use trio_embedded::Embedded;
@@ -78,6 +81,15 @@
 //!     Ok(StatusCode::CREATED)
 //! }
 //!
+//! // The variables the application reads beside Trio's own: none, with unknown variables
+//! // and sealing left off.
+//! static CONFIGURATION: Configuration = Configuration {
+//!     env_prefix: "GREETER",
+//!     settings: &[],
+//!     unknown_variables: None,
+//!     sealing: None,
+//! };
+//!
 //! struct Greeter;
 //!
 //! impl Profile for Greeter {
@@ -85,8 +97,13 @@
 //!         "Greeter"
 //!     }
 //!
-//!     fn env_prefix(&self) -> &str {
-//!         "GREETER"
+//!     fn configuration(&self) -> &Configuration {
+//!         &CONFIGURATION
+//!     }
+//!
+//!     // Built without the build step, the program carries no stamp.
+//!     fn build_stamp(&self) -> Option<&'static BuildStamp> {
+//!         None
 //!     }
 //!
 //!     fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
@@ -119,7 +136,10 @@
 //!
 //! `serve` reads its configuration from environment variables named after the
 //! profile's prefix and refuses to start without the sign-in configuration or the
-//! storage: Trio serves nobody who has not signed in, in development too. With local
+//! storage: Trio serves nobody who has not signed in, in development too. The profile's
+//! [`Configuration`] declares the variables the application reads beside Trio's own,
+//! and may refuse unknown ones and seal configuration into the program at build time;
+//! a setting resolves as sealed, then from the environment, then absent. With local
 //! accounts, `add-administrator` creates the first administrator, who creates the other
 //! accounts through the identity API.
 
@@ -147,6 +167,11 @@ use trio_audit::{Audit, AuditStore};
 use trio_core::{Actor, ActorKind, App, Role, StartError, Store, TrustedProxies};
 use trio_guard::{Guard, GuardStore};
 use trio_identity::{Identity, IdentityStore};
+use trio_settings::{check_variables, seal_problems, variables as own};
+
+mod variables;
+
+pub use variables::Variables;
 
 #[cfg(feature = "embedded")]
 pub use trio_embedded::EmbeddedPolicy;
@@ -160,28 +185,41 @@ pub use trio_identity::{
     ISSUER_VARIABLE, LocalAccountConfig, LocalAccountPolicy, OidcConfig, OidcPolicy,
     PUBLIC_URL_VARIABLE, SessionPolicy, SignIn, SignInConfig, SignInKind, variable_name,
 };
+pub use trio_settings;
+pub use trio_settings::{
+    BuildStamp, Configuration, Kind, Presence, Seal, SealMode, SealPolicy, Sealing, Setting,
+    SettingValues, UnknownVariablePolicy,
+};
 
 /// The future [`Profile::assemble`] returns: the application, or why it could not be
 /// assembled.
 pub type AssembleFuture<'a> = Pin<Box<dyn Future<Output = Result<App, String>> + Send + 'a>>;
 
 /// What a profile has at hand when it assembles its application: the service has
-/// started listening, opened the storage, and read the sign-in configuration.
+/// started listening, opened the storage, and read the sign-in configuration and the
+/// application's settings.
 #[derive(Clone, Debug)]
 pub struct Assembly {
     store: Store,
     sign_in: Option<SignInConfig>,
     address: SocketAddr,
+    settings: SettingValues,
 }
 
 impl Assembly {
     /// What [`serve`] hands a profile; for tests and embedding applications that
     /// assemble a profile's application themselves.
-    pub fn new(store: Store, sign_in: Option<SignInConfig>, address: SocketAddr) -> Assembly {
+    pub fn new(
+        store: Store,
+        sign_in: Option<SignInConfig>,
+        address: SocketAddr,
+        settings: SettingValues,
+    ) -> Assembly {
         Assembly {
             store,
             sign_in,
             address,
+            settings,
         }
     }
 
@@ -203,6 +241,12 @@ impl Assembly {
     /// address, the port the system chose.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// The values of the application's own settings, as the profile's
+    /// [`Configuration`] declares them: sealed, from the environment, or absent.
+    pub fn settings(&self) -> &SettingValues {
+        &self.settings
     }
 }
 
@@ -321,9 +365,9 @@ impl Storage {
     }
 }
 
-/// An application built on Trio: its name, where its configuration comes from, its
-/// modules, where it keeps its records, how people sign in, and every policy value
-/// Trio's core and hardening options keep to.
+/// An application built on Trio: its name, the configuration it reads, its modules,
+/// where it keeps its records, how people sign in, and every policy value Trio's core
+/// and hardening options keep to.
 ///
 /// The methods have no default bodies: Trio holds no policy values, so an application
 /// states each of its own.
@@ -331,10 +375,14 @@ pub trait Profile {
     /// The application's name, shown in the banner, the help, and the log.
     fn name(&self) -> &str;
 
-    /// The prefix of the application's environment variables, such as `ACME` for
-    /// `ACME_DATABASE_URL`: an uppercase ASCII letter, then uppercase ASCII letters,
-    /// digits, and underscores.
-    fn env_prefix(&self) -> &str;
+    /// The variables the application reads beside Trio's own, their prefix, and whether
+    /// unknown ones are refused and the build sealed. The profile's build script compiles
+    /// the same declarations.
+    fn configuration(&self) -> &Configuration;
+
+    /// What the build step stamped into the program; `None` for a program built without
+    /// it, which may not seal its configuration.
+    fn build_stamp(&self) -> Option<&'static BuildStamp>;
 
     /// The application's modules, their storage, and its fallback and components if it
     /// brings any, served behind the components the profile chose. It runs once the
@@ -428,48 +476,149 @@ impl ServicePolicy {
 
 /// The variable holding the PostgreSQL connection URL, after the profile's prefix and
 /// `_`. Required with [`Storage::Postgres`].
-pub const DATABASE_URL_VARIABLE: &str = "DATABASE_URL";
+pub const DATABASE_URL_VARIABLE: &str = own::DATABASE_URL.name;
 /// The variable holding the most database connections the application opens, at least
 /// 1, after the profile's prefix and `_`. Required with [`Storage::Postgres`].
-pub const DATABASE_MAX_CONNECTIONS_VARIABLE: &str = "DATABASE_MAX_CONNECTIONS";
+pub const DATABASE_MAX_CONNECTIONS_VARIABLE: &str = own::DATABASE_MAX_CONNECTIONS.name;
 /// The variable holding the path of the file the records are kept in, after the
 /// profile's prefix and `_`; the file is created when it does not exist. Required with
 /// [`Storage::Embedded`].
-pub const DATABASE_FILE_VARIABLE: &str = "DATABASE_FILE";
+pub const DATABASE_FILE_VARIABLE: &str = own::DATABASE_FILE.name;
 /// The variable holding the socket address the application listens on, after the
 /// profile's prefix and `_`. Required.
-pub const BIND_ADDR_VARIABLE: &str = "BIND_ADDR";
+pub const BIND_ADDR_VARIABLE: &str = own::BIND_ADDR.name;
 /// The variable holding a tracing filter for the log on stderr, such as `info`, after
 /// the profile's prefix and `_`. Required.
-pub const LOG_VARIABLE: &str = "LOG";
+pub const LOG_VARIABLE: &str = own::LOG.name;
 /// The variable naming the reverse proxies whose `X-Forwarded-For` header is believed,
 /// after the profile's prefix and `_`: a comma-separated list of addresses and CIDR
 /// networks. Without it, none: the client address is the TCP peer.
-pub const TRUSTED_PROXIES_VARIABLE: &str = "TRUSTED_PROXIES";
+pub const TRUSTED_PROXIES_VARIABLE: &str = own::TRUSTED_PROXIES.name;
 
-/// Checks that a profile holds together: its name and prefix are usable, each of its
-/// policies holds together, and, with Trio's components and the audit trail on, the
-/// trail's caps leave room for the events sign-in and the guard record. [`build`] runs it
-/// before anything starts.
+/// Trio's own variables the profile's choices read, in the order the help lists them:
+/// the sign-in way's, the storage adapter's, the address to listen on, the trusted
+/// proxies when the profile believes reverse proxies, and the log filter.
+fn trio_variables<P: Profile + ?Sized>(profile: &P) -> Vec<Setting> {
+    let mut read = Vec::new();
+    match profile.components().sign_in_kind() {
+        Some(SignInKind::OpenIdConnect) => read.extend([
+            own::OIDC_ISSUER,
+            own::OIDC_CLIENT_ID,
+            own::OIDC_CLIENT_SECRET,
+            own::ADMIN_GROUP,
+            own::PUBLIC_URL,
+        ]),
+        Some(SignInKind::LocalAccounts) => read.push(own::PUBLIC_URL),
+        None => {}
+    }
+    match profile.storage() {
+        #[cfg(feature = "embedded")]
+        Storage::Embedded(_) => read.push(own::DATABASE_FILE),
+        #[cfg(feature = "postgres")]
+        Storage::Postgres(_) => {
+            read.extend([own::DATABASE_URL, own::DATABASE_MAX_CONNECTIONS]);
+        }
+    }
+    read.push(own::BIND_ADDR);
+    // A variable the application refuses is not read, nor offered in the help.
+    if profile.service_policy().forwarded_for == ForwardedFor::TrustedProxies {
+        read.push(own::TRUSTED_PROXIES);
+    }
+    read.push(own::LOG);
+    read
+}
+
+/// The names, after the prefix, of Trio's own variables the profile's choices read.
+fn trio_names<P: Profile + ?Sized>(profile: &P) -> Vec<&'static str> {
+    trio_variables(profile)
+        .iter()
+        .map(|setting| setting.name)
+        .collect()
+}
+
+/// The seal the program carries, when the profile seals its configuration.
+fn seal_of<P: Profile + ?Sized>(profile: &P) -> Option<Seal> {
+    profile.configuration().sealing?;
+    profile.build_stamp()?.seal
+}
+
+/// What is wrong with the build stamp and its seal.
+fn stamp_problems<P: Profile + ?Sized>(profile: &P) -> Vec<String> {
+    let configuration = profile.configuration();
+    let stamp = profile.build_stamp();
+    let mut problems = Vec::new();
+    match (configuration.sealing, stamp) {
+        (Some(_), None) => problems.push(
+            "the profile seals its configuration, but the program carries no build stamp; its \
+             build script must call trio_settings::build::stamp, and Profile::build_stamp must \
+             return trio_settings::build_stamp!()"
+                .to_owned(),
+        ),
+        (Some(_), Some(BuildStamp { seal: None, .. })) => problems.push(
+            "the profile seals its configuration, but the build stamp holds no seal".to_owned(),
+        ),
+        (None, Some(BuildStamp { seal: Some(_), .. })) => problems.push(
+            "the build stamp holds a seal, but the profile does not seal its configuration"
+                .to_owned(),
+        ),
+        _ => {}
+    }
+    let Some(stamp) = stamp else {
+        return problems;
+    };
+    if stamp.declarations_digest != configuration.digest() {
+        problems.push(
+            "the build stamp was made from other declarations than the profile's; the build \
+             script and the profile must compile the same configuration file"
+                .to_owned(),
+        );
+    }
+    if let Some(seal) = stamp.seal {
+        if seal.digest != Seal::digest_of(seal.mode, seal.settings) {
+            problems.push(
+                "the build stamp's seal digest does not match the settings it holds".to_owned(),
+            );
+        }
+        if configuration.sealing.is_some() {
+            problems.extend(seal_problems(
+                configuration,
+                &seal,
+                Some(&trio_names(profile)),
+            ));
+        }
+    }
+    problems
+}
+
+/// Checks `seal` against the profile as it starts would: every value names a variable
+/// the application reads, Trio's included as far as the profile's choices read them; no
+/// secret is sealed; and a release seal holds every setting a release must seal and
+/// passes the profile's release check. The build step checks a seal file before the
+/// profile's choices are known, so an application's tests run this on their release
+/// seal file to close that gap.
+pub fn check_seal<P: Profile + ?Sized>(profile: &P, seal: &Seal) -> Result<(), String> {
+    let problems = seal_problems(profile.configuration(), seal, Some(&trio_names(profile)));
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// Checks that a profile holds together: its name is usable, its declarations hold
+/// together, the build stamp was made from them and carries a seal exactly when the
+/// profile seals its configuration, the seal holds only variables the application reads
+/// and, for a release, passes the profile's release check, each of its policies holds
+/// together, and, with Trio's components and the audit trail on, the trail's caps leave
+/// room for the events sign-in and the guard record. [`build`] runs it before anything
+/// starts.
 pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
     let mut problems = Vec::new();
     if profile.name().trim().is_empty() {
         problems.push("the profile's name cannot be empty".to_owned());
     }
-    let prefix = profile.env_prefix();
-    let mut characters = prefix.chars();
-    let usable = characters
-        .next()
-        .is_some_and(|first| first.is_ascii_uppercase())
-        && characters.all(|character| {
-            character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
-        });
-    if !usable {
-        problems.push(format!(
-            "the profile's environment prefix {prefix:?} must be an uppercase ASCII letter, \
-             then uppercase ASCII letters, digits, and underscores"
-        ));
-    }
+    problems.extend(profile.configuration().problems());
+    problems.extend(stamp_problems(profile));
     let mut checks = vec![
         profile.service_policy().validate(),
         profile.storage().validate(),
@@ -642,8 +791,9 @@ impl EngineStores {
     }
 }
 
-/// Where the storage the profile chose is, read from the environment.
-#[derive(Clone, Debug)]
+/// Where the storage the profile chose is, read from the environment. Its `Debug`
+/// output leaves out the database user and password.
+#[derive(Clone)]
 pub enum StorageConfig {
     /// The file the embedded adapter keeps the records in.
     #[cfg(feature = "embedded")]
@@ -659,6 +809,29 @@ pub enum StorageConfig {
         /// The most connections to open.
         max_connections: u32,
     },
+}
+
+impl std::fmt::Debug for StorageConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            #[cfg(feature = "embedded")]
+            StorageConfig::Embedded { ref file } => formatter
+                .debug_struct("Embedded")
+                .field("file", file)
+                .finish(),
+            #[cfg(feature = "postgres")]
+            StorageConfig::Postgres {
+                ref options,
+                max_connections,
+            } => formatter
+                .debug_struct("Postgres")
+                .field("host", &options.get_host())
+                .field("port", &options.get_port())
+                .field("database", &options.get_database())
+                .field("max_connections", &max_connections)
+                .finish(),
+        }
+    }
 }
 
 impl StorageConfig {
@@ -780,8 +953,8 @@ impl StorageConfig {
     }
 }
 
-/// How the service is run, read from the environment variables named after the
-/// profile's prefix.
+/// How the service is run, read from the seal and the environment variables named after
+/// the profile's prefix. Its `Debug` output hides the secrets.
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The socket address to listen on.
@@ -795,22 +968,56 @@ pub struct Config {
     pub trusted_proxies: TrustedProxies,
     /// The log filter.
     pub log: String,
+    /// The values of the application's own settings.
+    pub settings: SettingValues,
 }
 
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+/// Refuses, before anything is read, a variable the seal holds and, with unknown
+/// variables refused, one the application does not read.
+fn check_names<P: Profile + ?Sized>(profile: &P, variables: &Variables) -> io::Result<()> {
+    check_variables(
+        profile.configuration(),
+        seal_of(profile).as_ref(),
+        &trio_names(profile),
+        &mut variables.names(),
+    )
+    .map_err(invalid)
+}
+
+/// Reads a variable by its full name: the seal's value when the seal holds it, else the
+/// environment's.
+fn sealed_first<'a>(
+    seal: Option<&'a Seal>,
+    variables: &'a Variables,
+) -> impl Fn(&str) -> io::Result<Option<String>> + 'a {
+    move |name| match seal.and_then(|seal| seal.value(name)) {
+        Some(sealed) => Ok(Some(sealed.to_owned())),
+        None => variables.get(name),
+    }
+}
+
 impl Config {
-    /// Reads the configuration the profile needs through `read`, which returns a
-    /// variable's value by its full name, or `None` when it is not set. The sign-in
-    /// configuration is read first: nobody is served without signing in, so nothing else
-    /// matters without it.
+    /// Reads the configuration the profile needs from the seal the program carries and
+    /// `variables`, in this order: a variable the seal holds, or with unknown variables
+    /// refused one the application does not read, is refused first; then the sign-in
+    /// configuration, since nobody is served without signing in and nothing else matters
+    /// without it; then the storage, the address, the trusted proxies, and the log filter;
+    /// then the application's own settings. A variable the seal holds is taken from the
+    /// seal.
     pub fn from_variables<P: Profile + ?Sized>(
         profile: &P,
-        read: &dyn Fn(&str) -> io::Result<Option<String>>,
+        variables: &Variables,
     ) -> io::Result<Config> {
-        let prefix = profile.env_prefix();
+        check_names(profile, variables)?;
+        let configuration = profile.configuration();
+        let prefix = configuration.env_prefix;
+        let seal = seal_of(profile);
+        let read = sealed_first(seal.as_ref(), variables);
+        let read: &dyn Fn(&str) -> io::Result<Option<String>> = &read;
         let name = |variable: &str| variable_name(prefix, variable);
         let sign_in = match profile.components().sign_in_kind() {
             Some(kind) => Some(SignInConfig::from_variables(prefix, kind, read)?),
@@ -865,85 +1072,55 @@ impl Config {
                 name(LOG_VARIABLE)
             ))
         })?;
+        let settings = SettingValues::resolve(configuration, seal.as_ref(), &|name| {
+            variables.get(name).map_err(|error| error.to_string())
+        })
+        .map_err(invalid)?;
         Ok(Config {
             bind,
             storage,
             sign_in,
             trusted_proxies,
             log,
+            settings,
         })
-    }
-}
-
-/// Reads a variable of the process environment: `None` when it is not set, and an
-/// error when it is not Unicode.
-pub fn environment(name: &str) -> io::Result<Option<String>> {
-    match std::env::var(name) {
-        Ok(value) => Ok(Some(value)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(error) => Err(invalid(format!("{name} is not valid: {error}"))),
     }
 }
 
 /// The help the command prints.
 pub fn usage<P: Profile + ?Sized>(profile: &P) -> String {
-    let prefix = profile.env_prefix();
-    let name = |variable: &str| variable_name(prefix, variable);
+    let configuration = profile.configuration();
+    let prefix = configuration.env_prefix;
     let components = profile.components();
+    let seal = seal_of(profile);
+    // Trio's variables the profile's choices read, then the application's own.
     let mut rows = Vec::new();
-    match components.sign_in_kind() {
-        Some(SignInKind::OpenIdConnect) => rows.extend([
-            (name(ISSUER_VARIABLE), "OpenID Connect issuer (required)"),
-            (
-                name(CLIENT_ID_VARIABLE),
-                "Client ID at the provider (required)",
-            ),
-            (
-                name(CLIENT_SECRET_VARIABLE),
-                "Client secret at the provider (required)",
-            ),
-            (
-                name(ADMIN_GROUP_VARIABLE),
-                "Provider group of administrators (required)",
-            ),
-            (
-                name(PUBLIC_URL_VARIABLE),
-                "Address people open the application at (required)",
-            ),
-        ]),
-        Some(SignInKind::LocalAccounts) => rows.push((
-            name(PUBLIC_URL_VARIABLE),
-            "Address people open the application at (required)",
-        )),
-        None => {}
+    for setting in trio_variables(profile) {
+        let presence = match setting.presence {
+            Presence::Required => "required",
+            Presence::Optional => "none when unset",
+        };
+        rows.push((setting, presence));
     }
-    match profile.storage() {
-        #[cfg(feature = "embedded")]
-        Storage::Embedded(_) => rows.push((
-            name(DATABASE_FILE_VARIABLE),
-            "File the records are kept in (required)",
-        )),
-        #[cfg(feature = "postgres")]
-        Storage::Postgres(_) => rows.extend([
-            (name(DATABASE_URL_VARIABLE), "PostgreSQL URL (required)"),
-            (
-                name(DATABASE_MAX_CONNECTIONS_VARIABLE),
-                "Database pool size, at least 1 (required)",
-            ),
-        ]),
+    for setting in configuration.settings {
+        let presence = match setting.presence {
+            Presence::Required => "required",
+            Presence::Optional => "optional",
+        };
+        rows.push((*setting, presence));
     }
-    rows.push((
-        name(BIND_ADDR_VARIABLE),
-        "Socket address to listen on (required)",
-    ));
-    // A variable the application refuses is not offered.
-    if profile.service_policy().forwarded_for == ForwardedFor::TrustedProxies {
-        rows.push((
-            name(TRUSTED_PROXIES_VARIABLE),
-            "Reverse proxies whose X-Forwarded-For is believed (none when unset)",
-        ));
-    }
-    rows.push((name(LOG_VARIABLE), "Log filter for stderr (required)"));
+    let rows: Vec<(String, String)> = rows
+        .into_iter()
+        .map(|(setting, presence)| {
+            let name = variable_name(prefix, setting.name);
+            let description = if seal.is_some_and(|seal| seal.value(&name).is_some()) {
+                "Sealed into this build".to_owned()
+            } else {
+                format!("{} ({presence})", setting.description)
+            };
+            (name, description)
+        })
+        .collect();
     let mut commands = vec![("serve", "Serve the application")];
     // Trio keeps local accounts only with its own components.
     if let Components::Trio(TrioComponents {
@@ -972,27 +1149,69 @@ pub fn usage<P: Profile + ?Sized>(profile: &P) -> String {
     for (command, description) in commands {
         text.push_str(&format!("  {command:width$}  {description}\n"));
     }
-    text.push_str("\nConfiguration comes from the environment:\n");
+    text.push_str(if seal.is_some() {
+        "\nConfiguration comes from the seal and the environment:\n"
+    } else {
+        "\nConfiguration comes from the environment:\n"
+    });
     let width = rows.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
     for (name, description) in rows {
         text.push_str(&format!("  {name:width$}  {description}\n"));
+    }
+    if let Some(policy) = configuration.unknown_variables {
+        text.push_str(&format!(
+            "\nAny other variable starting with {prefix}_ is refused"
+        ));
+        let ignored: Vec<String> = policy
+            .ignored_prefixes
+            .iter()
+            .map(|ignored| variable_name(prefix, ignored))
+            .collect();
+        if let Some((last, others)) = ignored.split_last() {
+            text.push_str(", except those starting with ");
+            if !others.is_empty() {
+                text.push_str(&others.join(", "));
+                text.push_str(" or ");
+            }
+            text.push_str(last);
+        }
+        text.push_str(".\n");
+    }
+    if let Some(seal) = seal {
+        text.push_str(&format!(
+            "\nSealed for {} as {}; the environment cannot change a sealed variable.\n",
+            seal.mode, seal.digest
+        ));
     }
     text
 }
 
 /// Runs the command a profile's `main` hands over to, with the process arguments and
-/// environment.
+/// environment. It is the one place Trio reads the process environment.
 pub fn main<P: Profile>(profile: P) -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    run(&profile, &arguments, &environment)
+    run(&profile, &arguments, &Variables::from_environment())
 }
 
-/// Runs the command with `arguments`, without the program name, reading variables
-/// through `read`: `serve`, `add-administrator`, `help`, or `--version`.
+/// The line `--version` prints: the application, Trio's version, the revision of Trio
+/// the program was built from when the build step found one, and the seal.
+pub fn version<P: Profile + ?Sized>(profile: &P) -> String {
+    let mut line = format!("{} on Trio {}", profile.name(), env!("CARGO_PKG_VERSION"));
+    if let Some(revision) = profile.build_stamp().and_then(|stamp| stamp.trio_revision) {
+        line.push_str(&format!(" at {}", revision.get(..12).unwrap_or(revision)));
+    }
+    if let Some(seal) = seal_of(profile) {
+        line.push_str(&format!(", sealed for {} as {}", seal.mode, seal.digest));
+    }
+    line
+}
+
+/// Runs the command with `arguments`, without the program name, configured through
+/// `variables`: `serve`, `add-administrator`, `help`, or `--version`.
 pub fn run<P: Profile + ?Sized>(
     profile: &P,
     arguments: &[String],
-    read: &dyn Fn(&str) -> io::Result<Option<String>>,
+    variables: &Variables,
 ) -> ExitCode {
     let done = |result: io::Result<()>| match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -1002,10 +1221,10 @@ pub fn run<P: Profile + ?Sized>(
         }
     };
     match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["serve"] => done(serve(profile, read)),
+        ["serve"] => done(serve(profile, variables)),
         ["add-administrator", person_id, name] => {
             // Everything is checked before the password is asked for.
-            let result = AdministratorSetup::read(profile, read).and_then(|setup| {
+            let result = AdministratorSetup::read(profile, variables).and_then(|setup| {
                 let mut password = String::new();
                 io::stdin().lock().read_line(&mut password)?;
                 let password = password.trim_end_matches(['\r', '\n']).to_owned();
@@ -1018,7 +1237,7 @@ pub fn run<P: Profile + ?Sized>(
             ExitCode::SUCCESS
         }
         ["--version"] => {
-            println!("{} on Trio {}", profile.name(), env!("CARGO_PKG_VERSION"));
+            println!("{}", version(profile));
             ExitCode::SUCCESS
         }
         _ => {
@@ -1028,19 +1247,17 @@ pub fn run<P: Profile + ?Sized>(
     }
 }
 
-/// Checks the profile and reads its configuration through `read`, refusing before
+/// Checks the profile and reads its configuration from `variables`, refusing before
 /// anything starts.
-fn checked_config<P: Profile + ?Sized>(
-    profile: &P,
-    read: &dyn Fn(&str) -> io::Result<Option<String>>,
-) -> io::Result<Config> {
+fn checked_config<P: Profile + ?Sized>(profile: &P, variables: &Variables) -> io::Result<Config> {
     validate(profile).map_err(invalid)?;
-    Config::from_variables(profile, read)
+    Config::from_variables(profile, variables)
 }
 
 /// What `add-administrator` needs, checked before the password is asked for: Trio's
 /// components with local accounts, and the sign-in and storage configuration. The
-/// address to listen on and the log filter are not read, since nothing is served.
+/// address to listen on, the log filter, and the application's settings are not read,
+/// since nothing is served.
 struct AdministratorSetup {
     components: TrioComponents,
     sign_in: SignInConfig,
@@ -1050,7 +1267,7 @@ struct AdministratorSetup {
 impl AdministratorSetup {
     fn read<P: Profile + ?Sized>(
         profile: &P,
-        read: &dyn Fn(&str) -> io::Result<Option<String>>,
+        variables: &Variables,
     ) -> io::Result<AdministratorSetup> {
         let components = match profile.components() {
             Components::Trio(components) => components,
@@ -1070,9 +1287,12 @@ impl AdministratorSetup {
             ));
         }
         validate(profile).map_err(invalid)?;
-        let prefix = profile.env_prefix();
-        let sign_in = SignInConfig::from_variables(prefix, components.sign_in.kind(), read)?;
-        let storage = StorageConfig::from_variables(prefix, &profile.storage(), read)?;
+        check_names(profile, variables)?;
+        let prefix = profile.configuration().env_prefix;
+        let seal = seal_of(profile);
+        let read = sealed_first(seal.as_ref(), variables);
+        let sign_in = SignInConfig::from_variables(prefix, components.sign_in.kind(), &read)?;
+        let storage = StorageConfig::from_variables(prefix, &profile.storage(), &read)?;
         Ok(AdministratorSetup {
             components,
             sign_in,
@@ -1086,7 +1306,7 @@ impl AdministratorSetup {
 pub const COMMAND_LINE_ACTOR_ID: &str = "trio:command-line";
 
 /// Creates an administrator's local account with `password`, configured through
-/// `read`, as the command line: how the first administrator of an application with local
+/// `variables`, as the command line: how the first administrator of an application with local
 /// accounts comes to be. Checks the profile and reads the sign-in and storage
 /// configuration first, then prepares Trio's own records, as `serve` would, and records
 /// the account in the audit trail when it is on, as made by
@@ -1097,9 +1317,9 @@ pub fn add_administrator<P: Profile + ?Sized>(
     person_id: &str,
     name: &str,
     password: String,
-    read: &dyn Fn(&str) -> io::Result<Option<String>>,
+    variables: &Variables,
 ) -> io::Result<()> {
-    let setup = AdministratorSetup::read(profile, read)?;
+    let setup = AdministratorSetup::read(profile, variables)?;
     create_administrator(profile, setup, person_id, name, password)
 }
 
@@ -1152,20 +1372,18 @@ fn create_administrator<P: Profile + ?Sized>(
         })
 }
 
-/// Serves the profile's application until Ctrl-C, configured through `read`.
-pub fn serve<P: Profile + ?Sized>(
-    profile: &P,
-    read: &dyn Fn(&str) -> io::Result<Option<String>>,
-) -> io::Result<()> {
+/// Serves the profile's application until Ctrl-C, configured through the seal the
+/// program carries and `variables`.
+pub fn serve<P: Profile + ?Sized>(profile: &P, variables: &Variables) -> io::Result<()> {
     // Refuse before starting anything: a profile that does not hold together, or a
     // configuration without sign-in or the storage, serves nobody.
-    let config = checked_config(profile, read)?;
+    let config = checked_config(profile, variables)?;
     profile
         .service_policy()
         .listen
         .check(
             config.bind,
-            &variable_name(profile.env_prefix(), BIND_ADDR_VARIABLE),
+            &variable_name(profile.configuration().env_prefix, BIND_ADDR_VARIABLE),
         )
         .map_err(invalid)?;
     tokio::runtime::Builder::new_multi_thread()
@@ -1194,7 +1412,7 @@ async fn run_service<P: Profile + ?Sized>(profile: &P, config: Config) -> io::Re
         })?;
     let bound = listener.local_addr()?;
     let store = config.storage.open(&profile.storage()).await?;
-    let assembly = Assembly::new(store, config.sign_in, bound);
+    let assembly = Assembly::new(store, config.sign_in, bound, config.settings);
     let app = profile
         .assemble(&assembly)
         .await

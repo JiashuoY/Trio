@@ -19,6 +19,7 @@ trio-core.workspace = true
 trio-audit.workspace = true
 trio-identity.workspace = true
 trio-guard.workspace = true
+trio-settings.workspace = true
 trio-postgres = { workspace = true, optional = true }
 trio-embedded = { workspace = true, optional = true }
 axum.workspace = true
@@ -32,6 +33,7 @@ trio-core = { workspace = true, features = ["testing"] }
 trio-audit = { workspace = true, features = ["testing"] }
 trio-identity = { workspace = true, features = ["testing"] }
 trio-guard = { workspace = true, features = ["testing"] }
+trio-settings = { workspace = true, features = ["testing"] }
 trio-embedded = { workspace = true, features = ["testing"] }
 trio-postgres = { workspace = true, features = ["testing"] }
 serde_json.workspace = true

@@ -3,12 +3,10 @@
 //! PostgreSQL database) and an in-process OpenID Connect provider, with each hardening
 //! option on or off, or keeping the components an application brings itself, and
 //! resetting the modules' storage.
-//! Other tests run the command a profile's `main` hands over to, with a made-up
-//! environment.
+//! Other tests run the command a profile's `main` hands over to, with made-up
+//! variables, declared settings, and build stamps.
 
-use std::{
-    collections::HashMap, io, net::SocketAddr, process::ExitCode, sync::Mutex, time::Duration,
-};
+use std::{collections::HashMap, net::SocketAddr, process::ExitCode, sync::Mutex, time::Duration};
 
 use axum::{
     Json, Router,
@@ -20,9 +18,10 @@ use axum::{
 };
 use serde_json::{Value, json};
 use trio::{
-    AssembleFuture, Assembly, Components, Config, ForwardedFor, Listen, PoolPolicy, Profile,
-    RefusedRoles, ServicePolicy, SignIn, SignInConfig, SignInKind, Storage, StorageConfig,
-    TrioComponents,
+    AssembleFuture, Assembly, BuildStamp, Components, Config, Configuration, ForwardedFor, Kind,
+    Listen, PoolPolicy, Presence, Profile, RefusedRoles, Seal, SealMode, SealPolicy, Sealing,
+    ServicePolicy, Setting, SettingValues, SignIn, SignInConfig, SignInKind, Storage,
+    StorageConfig, TrioComponents, UnknownVariablePolicy, Variables,
 };
 use trio_audit::{Audit, AuditPolicy, Change};
 use trio_core::{
@@ -58,6 +57,18 @@ fn signing_in(provider: &FakeProvider) -> Option<SignInConfig> {
     Some(SignInConfig::OpenIdConnect(provider.config(PUBLIC_URL)))
 }
 
+/// Declarations with this prefix and no settings, unknown variables and sealing off.
+const fn plain(env_prefix: &'static str) -> Configuration {
+    Configuration {
+        env_prefix,
+        settings: &[],
+        unknown_variables: None,
+        sealing: None,
+    }
+}
+
+static TEST_CONFIGURATION: Configuration = plain("TRIO_TEST");
+
 /// A profile for these tests alone, with every hardening option on and made-up values
 /// from each component's test policy. The values are not a recommendation; an application
 /// chooses its own.
@@ -69,8 +80,12 @@ impl Profile for TestProfile {
         "Trio test"
     }
 
-    fn env_prefix(&self) -> &str {
-        "TRIO_TEST"
+    fn configuration(&self) -> &Configuration {
+        &TEST_CONFIGURATION
+    }
+
+    fn build_stamp(&self) -> Option<&'static BuildStamp> {
+        None
     }
 
     fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
@@ -995,7 +1010,8 @@ async fn the_liveness_check_reads_no_credential() {
 
 /// A profile whose policies are the test profile's, unless replaced.
 struct Custom {
-    prefix: &'static str,
+    configuration: Configuration,
+    stamp: Option<&'static BuildStamp>,
     storage: Storage,
     sign_in: SignIn,
     audit: Option<AuditPolicy>,
@@ -1007,7 +1023,8 @@ struct Custom {
 impl Custom {
     fn new() -> Custom {
         Custom {
-            prefix: "ACME",
+            configuration: plain("ACME"),
+            stamp: None,
             storage: Storage::Embedded(EmbeddedPolicy::for_tests()),
             sign_in: SignIn::oidc_for_tests(),
             audit: Some(AuditPolicy::for_tests()),
@@ -1023,8 +1040,12 @@ impl Profile for Custom {
         "Acme"
     }
 
-    fn env_prefix(&self) -> &str {
-        self.prefix
+    fn configuration(&self) -> &Configuration {
+        &self.configuration
+    }
+
+    fn build_stamp(&self) -> Option<&'static BuildStamp> {
+        self.stamp
     }
 
     fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
@@ -1051,13 +1072,9 @@ impl Profile for Custom {
     }
 }
 
-/// Reads variables from `variables` alone.
-fn environment(variables: &[(&str, &str)]) -> impl Fn(&str) -> io::Result<Option<String>> + use<> {
-    let variables: HashMap<String, String> = variables
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-        .collect();
-    move |name| Ok(variables.get(name).cloned())
+/// These variables alone, as `trio::main` would take them from the process environment.
+fn environment(variables: &[(&str, &str)]) -> Variables {
+    Variables::from_iter(variables.iter().copied())
 }
 
 fn arguments(arguments: &[&str]) -> Vec<String> {
@@ -1247,10 +1264,14 @@ fn a_profile_that_does_not_hold_together_serves_nothing() {
     assert!(error.to_string().contains("idle_timeout"), "{error}");
     for prefix in ["", "acme", "1ACME", "AC-ME"] {
         let profile = Custom {
-            prefix,
+            configuration: plain(prefix),
             ..Custom::new()
         };
-        assert!(trio::validate(&profile).is_err(), "{prefix:?}");
+        let error = trio::validate(&profile).unwrap_err();
+        assert!(
+            error.contains("the profile's environment prefix"),
+            "{prefix:?}: {error}"
+        );
     }
     assert_eq!(trio::validate(&Custom::new()), Ok(()));
     assert_eq!(trio::validate(&TestProfile), Ok(()));
@@ -1492,13 +1513,19 @@ async fn header_authenticate(mut request: Request, next: Next) -> Response {
 /// configuration of this way of signing in, if any.
 struct OwnCore(Option<SignInKind>);
 
+static OWN_CORE_CONFIGURATION: Configuration = plain("OWN_CORE");
+
 impl Profile for OwnCore {
     fn name(&self) -> &str {
         "Own core"
     }
 
-    fn env_prefix(&self) -> &str {
-        "OWN_CORE"
+    fn configuration(&self) -> &Configuration {
+        &OWN_CORE_CONFIGURATION
+    }
+
+    fn build_stamp(&self) -> Option<&'static BuildStamp> {
+        None
     }
 
     fn assemble<'a>(&'a self, _assembly: &'a Assembly) -> AssembleFuture<'a> {
@@ -1531,7 +1558,12 @@ fn trio_tables(store: &Embedded) -> Vec<String> {
 /// What a profile assembles, handed a store, no sign-in configuration, and a made-up
 /// address.
 async fn assembled<P: Profile>(profile: &P, store: &Embedded) -> App {
-    let assembly = Assembly::new(store.store(), None, "127.0.0.1:1".parse().unwrap());
+    let assembly = Assembly::new(
+        store.store(),
+        None,
+        "127.0.0.1:1".parse().unwrap(),
+        SettingValues::default(),
+    );
     profile.assemble(&assembly).await.unwrap()
 }
 
@@ -1745,13 +1777,19 @@ struct Refusing {
     seen: Mutex<Option<Seen>>,
 }
 
+static REFUSING_CONFIGURATION: Configuration = plain("REFUSING");
+
 impl Profile for Refusing {
     fn name(&self) -> &str {
         "Refusing"
     }
 
-    fn env_prefix(&self) -> &str {
-        "REFUSING"
+    fn configuration(&self) -> &Configuration {
+        &REFUSING_CONFIGURATION
+    }
+
+    fn build_stamp(&self) -> Option<&'static BuildStamp> {
+        None
     }
 
     fn assemble<'a>(&'a self, assembly: &'a Assembly) -> AssembleFuture<'a> {
@@ -1782,14 +1820,10 @@ impl Profile for Refusing {
     }
 }
 
-/// The environment of a service with this prefix, the storage variables `storage`
-/// (named without the prefix), and this bind address.
-fn service_environment(
-    prefix: &str,
-    storage: &[(&str, &str)],
-    bind: &str,
-) -> impl Fn(&str) -> io::Result<Option<String>> + use<> {
-    let variables: Vec<(String, String)> = [
+/// The variables of a service with this prefix, the storage variables `storage` (named
+/// without the prefix), and this bind address.
+fn service_environment(prefix: &str, storage: &[(&str, &str)], bind: &str) -> Variables {
+    [
         ("OIDC_ISSUER", "http://127.0.0.1:1/realms/made-up"),
         ("OIDC_CLIENT_ID", "made-up"),
         ("OIDC_CLIENT_SECRET", "made-up-secret"),
@@ -1800,13 +1834,8 @@ fn service_environment(
     ]
     .iter()
     .chain(storage)
-    .map(|(name, value)| (format!("{prefix}_{name}"), (*value).to_owned()))
-    .collect();
-    let variables: Vec<(&str, &str)> = variables
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    environment(&variables)
+    .map(|(name, value)| (format!("{prefix}_{name}"), *value))
+    .collect()
 }
 
 /// Set in the copy of the test process that
@@ -2078,4 +2107,767 @@ fn the_first_administrator_comes_from_the_command_line() {
     });
     drop(store);
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+// Declared settings and sealed configuration.
+
+/// The release check of the made-up sealed declarations: a release greets with
+/// `Welcome`.
+fn greets_with_welcome(seal: &Seal) -> Result<(), String> {
+    if seal.value("ACME_GREETING") == Some("Welcome") {
+        Ok(())
+    } else {
+        Err("a made-up release greets with Welcome".to_owned())
+    }
+}
+
+/// A made-up setting a release must seal.
+const GREETING: Setting = Setting {
+    name: "GREETING",
+    description: "Greeting made up for the tests",
+    kind: Kind::Text,
+    presence: Presence::Optional,
+    sealing: Sealing::Release,
+};
+
+/// A made-up secret setting.
+const MADE_UP_TOKEN: Setting = Setting {
+    name: "MADE_UP_TOKEN",
+    description: "Token made up for the tests",
+    kind: Kind::Text,
+    presence: Presence::Optional,
+    sealing: Sealing::Secret,
+};
+
+/// Made-up declarations of the `ACME` prefix: the made-up settings, unknown variables
+/// refused except under `SCRATCH_`, and sealing on.
+const SEALED: Configuration = Configuration {
+    env_prefix: "ACME",
+    settings: &[GREETING, MADE_UP_TOKEN],
+    unknown_variables: Some(UnknownVariablePolicy {
+        ignored_prefixes: &["SCRATCH_"],
+    }),
+    sealing: Some(SealPolicy {
+        release_check: greets_with_welcome,
+    }),
+};
+
+/// A made-up revision of Trio.
+const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// The custom profile with the sealed declarations, built with a seal of this mode and
+/// these values.
+fn sealed(mode: SealMode, settings: &[(&str, &str)]) -> Custom {
+    Custom {
+        configuration: SEALED,
+        stamp: Some(trio_settings::testing::stamp(
+            &SEALED,
+            Some(REVISION),
+            &["embedded"],
+            Some((mode, settings)),
+        )),
+        ..Custom::new()
+    }
+}
+
+/// The seal of a profile's build stamp.
+fn seal_of(profile: &Custom) -> Seal {
+    profile.stamp.and_then(|stamp| stamp.seal).unwrap()
+}
+
+/// The `ACME` variables a service on the embedded adapter with OpenID Connect reads.
+fn acme_variables() -> Vec<(&'static str, &'static str)> {
+    let mut variables = OIDC.to_vec();
+    variables.extend([
+        ("ACME_DATABASE_FILE", "/var/lib/acme/records.redb"),
+        ("ACME_BIND_ADDR", "127.0.0.1:0"),
+        ("ACME_LOG", "warn"),
+    ]);
+    variables
+}
+
+/// The `ACME` variables, without those named `left_out`, and with `extra`.
+fn acme_with(left_out: &[&str], extra: &[(&'static str, &'static str)]) -> Variables {
+    let mut variables = acme_variables();
+    variables.retain(|(name, _)| !left_out.contains(name));
+    variables.extend_from_slice(extra);
+    environment(&variables)
+}
+
+#[test]
+fn the_environment_cannot_change_a_sealed_variable() {
+    let profile = sealed(
+        SealMode::Development,
+        &[("ACME_GREETING", "Sealed welcome"), ("ACME_LOG", "debug")],
+    );
+    assert_eq!(trio::validate(&profile), Ok(()));
+    let config = Config::from_variables(&profile, &acme_with(&["ACME_LOG"], &[])).unwrap();
+    assert_eq!(config.log, "debug");
+    assert_eq!(config.settings.value(&GREETING), Some("Sealed welcome"));
+    // Setting a sealed variable, Trio's own or the application's, is refused.
+    let error = Config::from_variables(&profile, &acme_with(&[], &[])).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "ACME_LOG is set, but this build seals it; unset it"
+    );
+    let greeting = [("ACME_GREETING", "From the environment")];
+    let error = trio::serve(&profile, &acme_with(&["ACME_LOG"], &greeting)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "ACME_GREETING is set, but this build seals it; unset it"
+    );
+    // Before anything else is read.
+    let error = trio::serve(&profile, &environment(&greeting)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "ACME_GREETING is set, but this build seals it; unset it"
+    );
+}
+
+/// Made-up declarations of the `ACME` prefix with unknown variables refused, except
+/// under `SCRATCH_`, and sealing off.
+const REFUSING_UNKNOWN: Configuration = Configuration {
+    env_prefix: "ACME",
+    settings: &[MADE_UP_TOKEN],
+    unknown_variables: Some(UnknownVariablePolicy {
+        ignored_prefixes: &["SCRATCH_"],
+    }),
+    sealing: None,
+};
+
+#[test]
+fn unknown_variables_are_refused_except_under_ignored_prefixes() {
+    let profile = Custom {
+        configuration: REFUSING_UNKNOWN,
+        ..Custom::new()
+    };
+    assert_eq!(trio::validate(&profile), Ok(()));
+    let unknown =
+        |name: &str| format!("{name} is set, but the application reads no such variable; unset it");
+    // A variable nobody reads, a Trio variable the profile's choices do not read, and
+    // a setting another application might declare.
+    for extra in [
+        ("ACME_SURPRISE", "1"),
+        ("ACME_DATABASE_URL", "postgres://trio:trio@127.0.0.1:1/trio"),
+        ("ACME_GREETING", "Hello"),
+    ] {
+        let error = Config::from_variables(&profile, &acme_with(&[], &[extra])).unwrap_err();
+        assert_eq!(error.to_string(), unknown(extra.0));
+    }
+    // Before anything else is read.
+    let error = trio::serve(&profile, &environment(&[("ACME_SURPRISE", "1")])).unwrap_err();
+    assert_eq!(error.to_string(), unknown("ACME_SURPRISE"));
+    // Names under an ignored prefix, the seal file variable, the application's setting,
+    // and names outside the prefix are let through.
+    let config = Config::from_variables(
+        &profile,
+        &acme_with(
+            &[],
+            &[
+                ("ACME_SCRATCH_ANYTHING", "1"),
+                ("ACME_SEAL_FILE", "/seals/made-up.toml"),
+                ("ACME_MADE_UP_TOKEN", "made-up-token"),
+                ("ACMEX_SURPRISE", "1"),
+                ("PATH", "/usr/bin"),
+            ],
+        ),
+    )
+    .unwrap();
+    assert_eq!(config.settings.value(&MADE_UP_TOKEN), Some("made-up-token"));
+    // The trusted proxies of a profile that believes no proxy keep their own refusal.
+    let refusing_proxies = Custom {
+        configuration: REFUSING_UNKNOWN,
+        service: ServicePolicy {
+            forwarded_for: ForwardedFor::Refused,
+            ..TestProfile.service_policy()
+        },
+        ..Custom::new()
+    };
+    let error = Config::from_variables(
+        &refusing_proxies,
+        &acme_with(&[], &[("ACME_TRUSTED_PROXIES", "10.0.0.1")]),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("ACME_TRUSTED_PROXIES is set, but the application believes no reverse"),
+        "{error}"
+    );
+    // add-administrator refuses them too, before it reads the rest.
+    let local = Custom {
+        configuration: REFUSING_UNKNOWN,
+        sign_in: SignIn::local_for_tests(),
+        ..Custom::new()
+    };
+    let error = trio::add_administrator(
+        &local,
+        "ada",
+        "Ada",
+        "a long password".to_owned(),
+        &environment(&[("ACME_SURPRISE", "1")]),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), unknown("ACME_SURPRISE"));
+}
+
+#[test]
+fn without_the_refusal_unknown_variables_are_ignored() {
+    let profile = Custom::new();
+    let config = Config::from_variables(
+        &profile,
+        &acme_with(
+            &[],
+            &[
+                ("ACME_SURPRISE", "1"),
+                ("ACME_GREETING", "Hello"),
+                ("ACME_DATABASE_URL", "postgres://trio:trio@127.0.0.1:1/trio"),
+            ],
+        ),
+    )
+    .unwrap();
+    assert_eq!(config.settings, SettingValues::default());
+}
+
+#[test]
+fn sealed_values_come_first_then_the_environment_then_nothing() {
+    let profile = sealed(
+        SealMode::Development,
+        &[
+            ("ACME_GREETING", "Sealed welcome"),
+            ("ACME_DATABASE_FILE", "/var/lib/acme/sealed.redb"),
+        ],
+    );
+    let config = Config::from_variables(
+        &profile,
+        &acme_with(
+            &["ACME_DATABASE_FILE"],
+            &[("ACME_MADE_UP_TOKEN", " made-up-token ")],
+        ),
+    )
+    .unwrap();
+    match &config.storage {
+        StorageConfig::Embedded { file } => {
+            assert_eq!(file.to_str(), Some("/var/lib/acme/sealed.redb"));
+        }
+        other => panic!("expected the embedded adapter, got {other:?}"),
+    }
+    assert_eq!(config.log, "warn");
+    assert_eq!(config.settings.value(&GREETING), Some("Sealed welcome"));
+    // Environment values are trimmed.
+    assert_eq!(config.settings.value(&MADE_UP_TOKEN), Some("made-up-token"));
+    let config =
+        Config::from_variables(&profile, &acme_with(&["ACME_DATABASE_FILE"], &[])).unwrap();
+    assert_eq!(config.settings.value(&MADE_UP_TOKEN), None);
+    // A development seal may leave out what a release must seal: the environment sets
+    // it, or nothing does.
+    let profile = sealed(SealMode::Development, &[]);
+    let greeting = [("ACME_GREETING", "From the environment")];
+    let config = Config::from_variables(&profile, &acme_with(&[], &greeting)).unwrap();
+    assert_eq!(
+        config.settings.value(&GREETING),
+        Some("From the environment")
+    );
+    let config = Config::from_variables(&profile, &acme_with(&[], &[])).unwrap();
+    assert_eq!(config.settings.value(&GREETING), None);
+}
+
+#[test]
+fn an_application_setting_must_fit_its_kind() {
+    const SHADES: Setting = Setting {
+        name: "SHADES",
+        description: "Shades made up for the tests",
+        kind: Kind::WholeNumber { min: 3, max: 8 },
+        presence: Presence::Required,
+        sealing: Sealing::Allowed,
+    };
+    const COLOUR: Setting = Setting {
+        name: "COLOUR",
+        description: "Colour made up for the tests",
+        kind: Kind::OneOf(&["red", "green"]),
+        presence: Presence::Optional,
+        sealing: Sealing::Allowed,
+    };
+    let profile = Custom {
+        configuration: Configuration {
+            settings: &[SHADES, COLOUR],
+            ..plain("ACME")
+        },
+        ..Custom::new()
+    };
+    let error = Config::from_variables(&profile, &acme_with(&[], &[])).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "set ACME_SHADES (Shades made up for the tests)"
+    );
+    for (extra, expected) in [
+        (
+            vec![("ACME_SHADES", "12")],
+            "ACME_SHADES must be a whole number from 3 to 8",
+        ),
+        (vec![("ACME_SHADES", " ")], "ACME_SHADES cannot be empty"),
+        (
+            vec![("ACME_SHADES", "4"), ("ACME_COLOUR", "blue")],
+            "ACME_COLOUR must be one of: red, green",
+        ),
+    ] {
+        let error = trio::serve(&profile, &acme_with(&[], &extra)).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+    let config = Config::from_variables(
+        &profile,
+        &acme_with(&[], &[("ACME_SHADES", " 4 "), ("ACME_COLOUR", "green")]),
+    )
+    .unwrap();
+    assert_eq!(config.settings.value(&SHADES), Some("4"));
+    assert_eq!(config.settings.value(&COLOUR), Some("green"));
+}
+
+#[test]
+fn a_seal_may_not_hold_a_secret() {
+    for name in ["ACME_MADE_UP_TOKEN", "ACME_OIDC_CLIENT_SECRET"] {
+        let profile = sealed(SealMode::Development, &[(name, "made-up-sealed-secret")]);
+        let expected = format!(
+            "{name} is a secret, which a seal may not hold, since anyone with the program \
+             could read it; set it in the environment"
+        );
+        assert_eq!(trio::validate(&profile), Err(expected.clone()));
+        let error = trio::serve(&profile, &acme_with(&[], &[])).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
+#[test]
+fn a_seal_may_not_hold_a_variable_the_profile_does_not_read() {
+    // The embedded adapter reads no pool size, a profile that believes no proxy reads
+    // no trusted proxies, and nobody reads a surprise.
+    for (name, value) in [
+        ("ACME_DATABASE_MAX_CONNECTIONS", "2"),
+        ("ACME_TRUSTED_PROXIES", "10.0.0.1"),
+        ("ACME_SURPRISE", "1"),
+    ] {
+        let profile = Custom {
+            service: ServicePolicy {
+                forwarded_for: ForwardedFor::Refused,
+                ..TestProfile.service_policy()
+            },
+            ..sealed(SealMode::Development, &[(name, value)])
+        };
+        let expected = format!("{name} is not a variable this application reads");
+        assert_eq!(trio::validate(&profile), Err(expected.clone()));
+        assert_eq!(
+            trio::check_seal(&profile, &seal_of(&profile)),
+            Err(expected)
+        );
+    }
+    // A profile that reads them takes the same seal.
+    let reading = Custom {
+        storage: Storage::Postgres(PoolPolicy::for_tests()),
+        ..sealed(
+            SealMode::Development,
+            &[
+                ("ACME_DATABASE_MAX_CONNECTIONS", "2"),
+                ("ACME_TRUSTED_PROXIES", "10.0.0.1"),
+            ],
+        )
+    };
+    assert_eq!(trio::validate(&reading), Ok(()));
+    assert_eq!(trio::check_seal(&reading, &seal_of(&reading)), Ok(()));
+    // check_seal looks at the seal it is given, not the program's.
+    let embedded = sealed(SealMode::Development, &[]);
+    assert_eq!(
+        trio::check_seal(&embedded, &seal_of(&reading)),
+        Err("ACME_DATABASE_MAX_CONNECTIONS is not a variable this application reads".to_owned())
+    );
+}
+
+#[test]
+fn a_release_seal_must_hold_its_release_settings_and_pass_the_profiles_check() {
+    assert_eq!(
+        trio::validate(&sealed(SealMode::Release, &[])),
+        Err("a release seal must hold ACME_GREETING".to_owned())
+    );
+    let otherwise = sealed(SealMode::Release, &[("ACME_GREETING", "Hello")]);
+    let refused = "a made-up release greets with Welcome".to_owned();
+    assert_eq!(trio::validate(&otherwise), Err(refused.clone()));
+    let error = trio::serve(&otherwise, &acme_with(&[], &[])).unwrap_err();
+    assert_eq!(error.to_string(), refused);
+    let profile = sealed(SealMode::Release, &[("ACME_GREETING", "Welcome")]);
+    assert_eq!(trio::validate(&profile), Ok(()));
+    let config = Config::from_variables(&profile, &acme_with(&[], &[])).unwrap();
+    assert_eq!(config.settings.value(&GREETING), Some("Welcome"));
+    // An application's tests check their release seal file the same way.
+    assert_eq!(trio::check_seal(&profile, &seal_of(&profile)), Ok(()));
+    assert_eq!(
+        trio::check_seal(&profile, &seal_of(&otherwise)),
+        Err(refused)
+    );
+    // A development seal need hold nothing, and the profile does not check it.
+    assert_eq!(trio::validate(&sealed(SealMode::Development, &[])), Ok(()));
+}
+
+#[test]
+fn a_stamp_made_from_other_declarations_is_refused() {
+    let other = Configuration {
+        settings: &[GREETING],
+        ..SEALED
+    };
+    let profile = Custom {
+        configuration: SEALED,
+        stamp: Some(trio_settings::testing::stamp(
+            &other,
+            None,
+            &[],
+            Some((SealMode::Development, &[])),
+        )),
+        ..Custom::new()
+    };
+    let expected = "the build stamp was made from other declarations than the profile's; the \
+                    build script and the profile must compile the same configuration file";
+    assert_eq!(trio::validate(&profile), Err(expected.to_owned()));
+    let error = trio::serve(&profile, &acme_with(&[], &[])).unwrap_err();
+    assert_eq!(error.to_string(), expected);
+    // A seal whose values do not match its digest.
+    let made = sealed(SealMode::Development, &[("ACME_GREETING", "Welcome")]);
+    let forged: &'static BuildStamp = Box::leak(Box::new(BuildStamp {
+        seal: Some(Seal {
+            settings: &[("ACME_GREETING", "Welcome otherwise")],
+            ..seal_of(&made)
+        }),
+        ..*made.stamp.unwrap()
+    }));
+    let profile = Custom {
+        stamp: Some(forged),
+        ..made
+    };
+    assert_eq!(
+        trio::validate(&profile),
+        Err("the build stamp's seal digest does not match the settings it holds".to_owned())
+    );
+}
+
+#[test]
+fn sealing_needs_a_stamp_with_a_seal_and_a_seal_needs_sealing() {
+    let unstamped = Custom {
+        configuration: SEALED,
+        ..Custom::new()
+    };
+    let expected = "the profile seals its configuration, but the program carries no build \
+                    stamp; its build script must call trio_settings::build::stamp, and \
+                    Profile::build_stamp must return trio_settings::build_stamp!()";
+    assert_eq!(trio::validate(&unstamped), Err(expected.to_owned()));
+    let error = trio::serve(&unstamped, &environment(&[])).unwrap_err();
+    assert_eq!(error.to_string(), expected);
+    let unsealed = Custom {
+        configuration: SEALED,
+        stamp: Some(trio_settings::testing::stamp(&SEALED, None, &[], None)),
+        ..Custom::new()
+    };
+    assert_eq!(
+        trio::validate(&unsealed),
+        Err("the profile seals its configuration, but the build stamp holds no seal".to_owned())
+    );
+    let stray = Custom {
+        stamp: Some(trio_settings::testing::stamp(
+            &plain("ACME"),
+            None,
+            &[],
+            Some((SealMode::Development, &[])),
+        )),
+        ..Custom::new()
+    };
+    assert_eq!(
+        trio::validate(&stray),
+        Err(
+            "the build stamp holds a seal, but the profile does not seal its configuration"
+                .to_owned()
+        )
+    );
+    // Without sealing, a stamp without a seal, or no stamp, is fine.
+    let stamped = Custom {
+        stamp: Some(trio_settings::testing::stamp(
+            &plain("ACME"),
+            Some(REVISION),
+            &[],
+            None,
+        )),
+        ..Custom::new()
+    };
+    assert_eq!(trio::validate(&stamped), Ok(()));
+    assert_eq!(trio::validate(&Custom::new()), Ok(()));
+}
+
+#[test]
+fn the_version_names_the_revision_and_the_seal() {
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        trio::version(&Custom::new()),
+        format!("Acme on Trio {version}")
+    );
+    let stamped = Custom {
+        stamp: Some(trio_settings::testing::stamp(
+            &plain("ACME"),
+            Some(REVISION),
+            &[],
+            None,
+        )),
+        ..Custom::new()
+    };
+    assert_eq!(
+        trio::version(&stamped),
+        format!("Acme on Trio {version} at 0123456789ab")
+    );
+    let profile = sealed(SealMode::Release, &[("ACME_GREETING", "Welcome")]);
+    let digest = seal_of(&profile).digest;
+    assert!(digest.starts_with("sha256:"), "{digest}");
+    assert_eq!(
+        trio::version(&profile),
+        format!("Acme on Trio {version} at 0123456789ab, sealed for release as {digest}")
+    );
+    let development = sealed(SealMode::Development, &[]);
+    assert!(
+        trio::version(&development).ends_with(&format!(
+            ", sealed for development as {}",
+            seal_of(&development).digest
+        )),
+        "{}",
+        trio::version(&development)
+    );
+    assert_eq!(
+        trio::run(&profile, &arguments(&["--version"]), &environment(&[])),
+        ExitCode::SUCCESS
+    );
+}
+
+#[test]
+fn the_help_lists_the_applications_settings_and_marks_sealed_ones() {
+    let profile = sealed(
+        SealMode::Development,
+        &[("ACME_GREETING", "Sealed welcome"), ("ACME_LOG", "warn")],
+    );
+    let usage = trio::usage(&profile);
+    assert!(
+        usage.contains("\nConfiguration comes from the seal and the environment:\n"),
+        "{usage}"
+    );
+    let row = |name: &str| {
+        usage
+            .lines()
+            .find(|line| line.trim_start().starts_with(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{name}: {usage}"))
+            .to_owned()
+    };
+    assert!(
+        row("ACME_GREETING").ends_with("  Sealed into this build"),
+        "{usage}"
+    );
+    assert!(
+        row("ACME_LOG").ends_with("  Sealed into this build"),
+        "{usage}"
+    );
+    assert!(
+        row("ACME_MADE_UP_TOKEN").ends_with("  Token made up for the tests (optional)"),
+        "{usage}"
+    );
+    assert!(
+        row("ACME_BIND_ADDR").ends_with("  Socket address to listen on (required)"),
+        "{usage}"
+    );
+    // The application's settings follow Trio's variables.
+    assert!(
+        usage.find("ACME_BIND_ADDR").unwrap() < usage.find("ACME_GREETING").unwrap(),
+        "{usage}"
+    );
+    assert!(
+        usage.contains(
+            "\nAny other variable starting with ACME_ is refused, except those starting with \
+             ACME_SCRATCH_.\n"
+        ),
+        "{usage}"
+    );
+    assert!(
+        usage.ends_with(&format!(
+            "\nSealed for development as {}; the environment cannot change a sealed \
+             variable.\n",
+            seal_of(&profile).digest
+        )),
+        "{usage}"
+    );
+    // The seal file variable is read at build time only.
+    assert!(!usage.contains("SEAL_FILE"), "{usage}");
+
+    // A required setting, several ignored prefixes, and no seal.
+    const REQUIRED: Setting = Setting {
+        presence: Presence::Required,
+        sealing: Sealing::Allowed,
+        ..GREETING
+    };
+    let profile = Custom {
+        configuration: Configuration {
+            settings: &[REQUIRED],
+            unknown_variables: Some(UnknownVariablePolicy {
+                ignored_prefixes: &["SCRATCH_", "SPARE_", "LOCAL_"],
+            }),
+            ..plain("ACME")
+        },
+        ..Custom::new()
+    };
+    let usage = trio::usage(&profile);
+    assert!(
+        usage.contains("  Greeting made up for the tests (required)\n"),
+        "{usage}"
+    );
+    assert!(
+        usage.contains("except those starting with ACME_SCRATCH_, ACME_SPARE_ or ACME_LOCAL_.\n"),
+        "{usage}"
+    );
+    assert!(!usage.contains("Sealed"), "{usage}");
+    assert!(
+        usage.contains("\nConfiguration comes from the environment:\n"),
+        "{usage}"
+    );
+    // Without either option, neither line.
+    let usage = trio::usage(&Custom::new());
+    assert!(!usage.contains("Any other variable"), "{usage}");
+    assert!(!usage.contains("Sealed"), "{usage}");
+}
+
+/// The made-up greeting, which a seal may hold but need not.
+const OPEN_GREETING: Setting = Setting {
+    sealing: Sealing::Allowed,
+    ..GREETING
+};
+
+static SETTLED_CONFIGURATION: Configuration = Configuration {
+    settings: &[OPEN_GREETING, MADE_UP_TOKEN],
+    ..plain("ACME")
+};
+
+/// A profile that records the settings it was handed, then refuses to assemble.
+struct Settled {
+    seen: Mutex<Option<SettingValues>>,
+}
+
+impl Profile for Settled {
+    fn name(&self) -> &str {
+        "Settled"
+    }
+
+    fn configuration(&self) -> &Configuration {
+        &SETTLED_CONFIGURATION
+    }
+
+    fn build_stamp(&self) -> Option<&'static BuildStamp> {
+        None
+    }
+
+    fn assemble<'a>(&'a self, assembly: &'a Assembly) -> AssembleFuture<'a> {
+        Box::pin(async move {
+            *self.seen.lock().unwrap() = Some(assembly.settings().clone());
+            Err("the made-up settings were recorded".to_owned())
+        })
+    }
+
+    fn storage(&self) -> Storage {
+        Storage::Embedded(EmbeddedPolicy::for_tests())
+    }
+
+    fn components(&self) -> Components {
+        TestProfile.components()
+    }
+
+    fn service_policy(&self) -> ServicePolicy {
+        TestProfile.service_policy()
+    }
+}
+
+#[test]
+fn the_settings_reach_the_assembly() {
+    let profile = Settled {
+        seen: Mutex::new(None),
+    };
+    let directory = std::env::temp_dir().join(format!("trio-settled-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("records.redb");
+    let mut variables = acme_variables();
+    variables.retain(|(name, _)| *name != "ACME_DATABASE_FILE");
+    variables.extend([
+        ("ACME_DATABASE_FILE", file.to_str().unwrap()),
+        ("ACME_GREETING", "Hello"),
+        ("ACME_MADE_UP_TOKEN", "made-up-token"),
+    ]);
+    let error = trio::serve(&profile, &environment(&variables)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the made-up settings were recorded"),
+        "{error}"
+    );
+    let seen = profile.seen.lock().unwrap().clone().unwrap();
+    assert_eq!(seen.value(&OPEN_GREETING), Some("Hello"));
+    assert_eq!(seen.value(&MADE_UP_TOKEN), Some("made-up-token"));
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn secrets_stay_out_of_debug_output() {
+    let profile = Custom {
+        configuration: Configuration {
+            settings: &[MADE_UP_TOKEN],
+            ..plain("ACME")
+        },
+        storage: Storage::Postgres(PoolPolicy::for_tests()),
+        ..Custom::new()
+    };
+    let secrets = [
+        "made-up-database-password",
+        "made-up-client-secret",
+        "made-up-token-secret",
+    ];
+    let mut variables = OIDC.to_vec();
+    variables.retain(|(name, _)| *name != "ACME_OIDC_CLIENT_SECRET");
+    variables.extend([
+        ("ACME_OIDC_CLIENT_SECRET", "made-up-client-secret"),
+        (
+            "ACME_DATABASE_URL",
+            "postgres://trio:made-up-database-password@127.0.0.1:1/trio",
+        ),
+        ("ACME_DATABASE_MAX_CONNECTIONS", "2"),
+        ("ACME_BIND_ADDR", "127.0.0.1:0"),
+        ("ACME_LOG", "warn"),
+        ("ACME_MADE_UP_TOKEN", "made-up-token-secret"),
+    ]);
+    let variables = environment(&variables);
+    let config = Config::from_variables(&profile, &variables).unwrap();
+    let store = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+    let assembly = Assembly::new(
+        store.store(),
+        config.sign_in.clone(),
+        "127.0.0.1:1".parse().unwrap(),
+        config.settings.clone(),
+    );
+    for printed in [
+        format!("{variables:?}"),
+        format!("{config:?}"),
+        format!("{assembly:?}"),
+    ] {
+        for secret in secrets {
+            assert!(!printed.contains(secret), "{secret}: {printed}");
+        }
+    }
+    // What is not secret stays readable.
+    let printed = format!("{config:?}");
+    for shown in [
+        "host: \"127.0.0.1\"",
+        "port: 1",
+        "database: Some(\"trio\")",
+        "max_connections: 2",
+        "MADE_UP_TOKEN: <secret>",
+    ] {
+        assert!(printed.contains(shown), "{shown}: {printed}");
+    }
+    assert!(
+        format!("{variables:?}").contains("ACME_MADE_UP_TOKEN"),
+        "{variables:?}"
+    );
 }
