@@ -180,7 +180,8 @@
 //! The profile's [`Messages`] choose the texts people are shown: every refusal of
 //! Trio's own is answered with the text of the profile's key for its reason, and an
 //! application error built with [`ApiError::keyed`](trio_core::ApiError::keyed) with the
-//! text of its key, from the profile's packs.
+//! text of its key, from the profile's core packs merged with the packs each module
+//! present declares with [`App::messages`](trio_core::App::messages).
 //!
 //! The [`BuildReport`] names what the program was built with, for whom
 //! [`Profile::build_report`] chooses, and [`policy_digest`] is one digest of everything
@@ -705,17 +706,14 @@ pub fn check_seal<P: Profile + ?Sized>(profile: &P, seal: &Seal) -> Result<(), S
 /// together, with Trio's components and the audit trail on, the trail's caps leave room
 /// for the events sign-in, the guard, and each start record, Trio serves the build
 /// report itself only with its own components, and the messages hold together: the
-/// packs merge as [`Catalog::merge`](trio_i18n::Catalog::merge) checks them, only core
-/// packs are listed, the base language has a pack, and each reason maps to a key
-/// outside the `trio` namespace that the base pack holds, whose text shows none but the
-/// reason's parameters. [`build`] runs it before anything starts.
+/// core packs merge as [`Catalog::merge`](trio_i18n::Catalog::merge) checks them, only
+/// core packs are listed, the base language has a pack, and each reason maps to a key
+/// outside the `trio` namespace whose text shows none but the reason's parameters. A
+/// key the core packs lack is accepted here only when no core key shares its
+/// namespace, since it may be a module's: [`build`] merges the packs of the modules
+/// present and checks every reason against the merged catalog. [`build`] runs it before
+/// anything starts.
 pub fn validate<P: Profile + ?Sized>(profile: &P) -> Result<(), String> {
-    checked(profile).map(drop)
-}
-
-/// Runs [`validate`]'s checks and, when the profile holds together, returns the
-/// [`Localizer`] the check merged, so [`build`] serves the very catalog it checked.
-fn checked<P: Profile + ?Sized>(profile: &P) -> Result<Localizer, String> {
     let mut problems = Vec::new();
     if profile.name().trim().is_empty() {
         problems.push("the profile's name cannot be empty".to_owned());
@@ -726,11 +724,9 @@ fn checked<P: Profile + ?Sized>(profile: &P) -> Result<Localizer, String> {
     }
     problems.extend(profile.configuration().problems());
     problems.extend(stamp_problems(profile));
-    let localizer = profile
-        .messages()
-        .localizer()
-        .map_err(|messages| problems.extend(messages))
-        .ok();
+    if let Err(messages) = profile.messages().localizer(None) {
+        problems.extend(messages);
+    }
     let mut checks = vec![
         profile.service_policy().validate(),
         profile.storage().validate(),
@@ -758,9 +754,10 @@ fn checked<P: Profile + ?Sized>(profile: &P) -> Result<Localizer, String> {
             problems.push(problem);
         }
     }
-    match localizer {
-        Some(localizer) if problems.is_empty() => Ok(localizer),
-        _ => Err(problems.join("; ")),
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
     }
 }
 
@@ -992,8 +989,12 @@ impl Built {
 /// every request carries it as an `Extension<Arc<BuildReport>>`, for the application's
 /// own endpoint.
 ///
-/// The profile's message packs are merged into one catalog by the checks, and the
-/// service keeps that catalog for its life.
+/// Once the application is checked, the profile's core packs are merged with the packs
+/// the modules present declared with [`App::messages`] into one catalog, as
+/// [`Catalog::merge`](trio_i18n::Catalog::merge) checks them, and every reason must map
+/// to a key of that catalog whose text shows none but the reason's parameters; a
+/// problem stops the start before anything is written. The service keeps that catalog
+/// for its life.
 /// Outside every component's layers, every request carries an `Arc<`[`Localizer`]`>`,
 /// so a handler can render the profile's texts, and every answer that carries its
 /// [`ApiError`] in its extensions, as every error Trio and [`ApiError`]'s
@@ -1015,8 +1016,7 @@ pub async fn build<P: Profile + ?Sized>(
     let refused = |component: &'static str| {
         move |message: String| StartError::Component { component, message }
     };
-    // The catalog the checks merged is the one the service keeps for its life.
-    let localizer = Arc::new(checked(profile).map_err(refused("profile"))?);
+    validate(profile).map_err(refused("profile"))?;
     let access = profile.build_report();
     let report =
         (access != BuildReportAccess::Off).then(|| Arc::new(BuildReport::of(profile, &app)));
@@ -1046,6 +1046,12 @@ pub async fn build<P: Profile + ?Sized>(
         Components::Application { .. } => (app, None),
     };
     app.check(&store)?;
+    // The merged catalog is the one the service keeps for its life.
+    let localizer = profile
+        .messages()
+        .localizer(Some(&app.message_sets()))
+        .map_err(|problems| refused("profile")(problems.join("; ")))?;
+    let localizer = Arc::new(localizer);
     let digest = policy_digest(profile);
     let ownership = claim(profile, &store, &digest).await?;
     let mut router = app.start(&store).await?;

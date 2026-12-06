@@ -121,7 +121,36 @@ A pack is one language's texts, as a JSON file:
 - Each key is dot-separated segments of lowercase ASCII letters, digits, and `_`, at least two of them, the first starting with a letter: `^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$`. Its first segment is its namespace.
 - Each text is not empty or whitespace only and holds no control character, a newline included. `{name}`, where the name is a lowercase letter followed by lowercase letters, digits, and `_`, is a placeholder; other text in braces is plain text, and a placeholder without a value renders as written.
 
-The core of the application and each module ship their own packs, the same languages each, as a `PackSet` of `PackSource`s filled with `include_str!`. A module's keys start with its namespace, its ID with each `-` replaced by `_`, so the module `weather-notes` ships `weather_notes.rain`. The core's keys may use any other namespace except `trio`, which is Trio's own.
+The core of the application and each module ship their own packs, the same languages each, as a `PackSet` of `PackSource`s filled with `include_str!`. The profile lists only the core packs, in `Messages::packs`; each module declares its own with `App::messages`, and the build merges the core packs with the packs of the modules present, each pack complete against the base language. A module's keys start with its namespace, its ID with each `-` replaced by `_`, so the module `weather-notes` ships `weather_notes.rain`. The core's keys may use any other namespace except `trio`, which is Trio's own.
+
+```rust
+use axum::{Router, routing::get};
+use trio_core::{App, Module, Status};
+use trio_i18n::PackSource;
+
+const WEATHER_NOTES: Module = Module {
+    id: "weather-notes",
+    name: "Weather notes",
+    summary: "Keeps notes on the weather.",
+    status: Status::Active,
+    requirements: &[],
+    requires: &[],
+    api_prefix: Some("/api/v1/weather-notes"),
+};
+
+static WEATHER_NOTES_PACKS: &[PackSource] = &[
+    PackSource { language: "en", json: r#"{"language": "en", "name": "English", "direction": "ltr",
+                                         "strings": {"weather_notes.rain": "Rain"}}"# },
+    PackSource { language: "fr", json: r#"{"language": "fr", "name": "Français", "direction": "ltr",
+                                         "strings": {"weather_notes.rain": "Pluie"}}"# },
+];
+
+let app = App::new()
+    .module(WEATHER_NOTES, Router::new().route("/", get(|| async { "notes" })))
+    .messages("weather-notes", WEATHER_NOTES_PACKS);
+```
+
+`App::check`, which every start runs, refuses packs declared for a module that is not plugged in, for a planned module, or twice for one module. Packs are merged only for the modules present, so the core may use the namespace of a module the application leaves out, and a module the application leaves out takes its texts with it.
 
 `PackPolicy`, which the profile gives, bounds the packs; it has no default:
 
@@ -191,9 +220,9 @@ With `Components::Trio`, Trio builds sign-in and each hardening option turned on
 | Field | Meaning |
 |---|---|
 | `base_language` | The base language: every key has a text in it, and errors are shown in it, such as `"en"`. One of the packs must be in it |
-| `packs` | The application's core packs, `&'static [trio_i18n::PackSet]`, each set owned by `Owner::Core`, with a `PackSource` per language filled with `include_str!`. Modules declare their own packs; a module's set here is refused |
+| `packs` | The application's core packs, `&'static [trio_i18n::PackSet]`, each set owned by `Owner::Core`, with a `PackSource` per language filled with `include_str!`. Modules declare their own packs with `App::messages`; a module's set here is refused |
 | `policy` | The `PackPolicy` every pack is checked against when the service starts, as [message packs](#message-packs) describe |
-| `refusal_key` | `fn(trio_core::Reason) -> &'static str`: the key in the packs each of Trio's refusal reasons is shown under, outside the `trio` namespace. Its base text may show the reason's parameters and no other, and may leave any out; two reasons may share a key. A `match` naming every reason, with no wildcard arm, makes a reason a later Trio adds stop the build until it is mapped |
+| `refusal_key` | `fn(trio_core::Reason) -> &'static str`: the key in the packs each of Trio's refusal reasons is shown under, outside the `trio` namespace; it may be a module's key. Its base text may show the reason's parameters and no other, and may leave any out; two reasons may share a key. A `match` naming every reason, with no wildcard arm, makes a reason a later Trio adds stop the build until it is mapped. `trio::validate`, which sees the profile alone, checks a key the core packs lack only when a core key shares its namespace; the start checks every key against the merged catalog, so a key of a module the application leaves out stops it |
 
 `trio` re-exports `trio_i18n`, so a profile names the pack types as `trio::trio_i18n::PackSet` without a dependency of its own. The template ships `locales/en.json`, a pack with one `template.*` key per reason; `tools/check_template.sh` fills the base language with `"en"`, the pack policy with 54321 bytes, 400 and 60 characters, a tag of 20, and bidirectional controls allowed, and maps each reason to that pack's key. Those values are the check's own, not a recommendation.
 
@@ -499,7 +528,19 @@ let refused = ApiError::keyed(StatusCode::CONFLICT, "greeting_taken", "greetings
 
 ### Localized errors
 
-A service built from a profile answers in the profile's words. Its packs are merged into one catalog when the profile is checked at build, the service keeps that catalog for its life, and an outermost layer, outside every component's and inside only the body limit, does two things. Every request carries the profile's `trio::Localizer` as `axum::Extension<Arc<trio::Localizer>>`, so a handler can render the profile's texts. Every answer that carries its `ApiError` in its extensions, as `ApiError`'s `IntoResponse` leaves it, is written again: a refusal with a reason under the key the profile's `refusal_key` maps it to, and an error built with `ApiError::keyed` under its own key when the packs hold it, each rendered in the base language with the error's parameters. The status, the code, the parameters, and every header, `Retry-After` included, are kept; `Content-Length` is dropped for the new body. An error whose key the packs do not hold, such as one whose message the application set with `ApiError::with_message`, passes unchanged, and so does every answer without an `ApiError`: axum's own rejections, such as a 405, and JSON an application writes by hand. With the audit trail on, a refused change is recorded with the key and the text the caller was shown. The new body is plain JSON and the layer keeps every other header, so an application layer that encodes the bodies of errors, such as compression, must sit outside the built router.
+A service built from a profile answers in the profile's words. Its core packs and the packs of the modules present are merged into one catalog at build, once the application is checked, the service keeps that catalog for its life, and an outermost layer, outside every component's and inside only the body limit, does two things. Every request carries the profile's `trio::Localizer` as `axum::Extension<Arc<trio::Localizer>>`, so a handler can render the profile's texts. Every answer that carries its `ApiError` in its extensions, as `ApiError`'s `IntoResponse` leaves it, is written again: a refusal with a reason under the key the profile's `refusal_key` maps it to, and an error built with `ApiError::keyed` under its own key when the packs hold it, each rendered in the base language with the error's parameters. The status, the code, the parameters, and every header, `Retry-After` included, are kept; `Content-Length` is dropped for the new body. An error whose key the packs do not hold, such as one whose message the application set with `ApiError::with_message`, passes unchanged, and so does every answer without an `ApiError`: axum's own rejections, such as a 405, and JSON an application writes by hand. With the audit trail on, a refused change is recorded with the key and the text the caller was shown. The new body is plain JSON and the layer keeps every other header, so an application layer that encodes the bodies of errors, such as compression, must sit outside the built router.
+
+A parameter may name message keys instead of holding words, such as the kind of record that keeps another from being deleted. `ApiError::with_key_reference(name, prefix, value)` marks it: `parameters` keeps `value`, and the message shows the text of the key `<prefix>.<value>` in the same language as the rest of the message. `ApiError::with_key_references(name, prefix, values, separator)` does the same for a list: `parameters` keeps the list, and the message shows each value's text joined by the text of the `separator` key, so each language's packs choose how a list reads; Trio has no separator of its own. A value whose key the catalog lacks is shown as it is, and an empty list, or a list whose separator key the catalog lacks, is shown as `parameters` holds it. A list has one separator, so a pack cannot join its last two texts with other words than the rest, such as "a, b and c". The marks are not part of the body: an `ApiError` keeps them in its `key_references` field, and `ApiError::with` on the same name drops the mark.
+
+```rust
+use axum::http::StatusCode;
+use trio_core::ApiError;
+
+// With "weather_notes.kind.rain": "rainy days", "weather_notes.kind.snow": "snowy days",
+// and "weather_notes.and": " and " in the packs, {kept_by} reads "rainy days and snowy days".
+let refused = ApiError::keyed(StatusCode::CONFLICT, "note_kept", "weather_notes.kept")
+    .with_key_references("kept_by", "weather_notes.kind", ["rain", "snow"], "weather_notes.and");
+```
 
 ### Refusal reasons
 

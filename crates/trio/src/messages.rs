@@ -1,6 +1,8 @@
 //! The profile's messages: its base language, its core packs, the limits they keep to,
 //! and the key of its own that each of Trio's refusal reasons is shown under.
 
+use std::collections::BTreeSet;
+
 use trio_core::{Localizer, Reason};
 use trio_i18n::{Catalog, Owner, PackPolicy, PackSet, RESERVED_NAMESPACE, placeholders};
 
@@ -17,7 +19,8 @@ pub struct Messages {
     /// The language every key has a text in, which errors are shown in.
     pub base_language: &'static str,
     /// The application's core packs, each set owned by [`Owner::Core`]. Modules declare
-    /// their own packs; a module's set here is refused.
+    /// their own packs with [`App::messages`](trio_core::App::messages); a module's set
+    /// here is refused.
     pub packs: &'static [PackSet],
     /// The limits the packs are checked against.
     pub policy: PackPolicy,
@@ -43,25 +46,38 @@ pub(crate) struct MessagesPolicy {
 impl Messages {
     /// The catalog the packs merge into, and a localizer of it; or every problem found,
     /// each starting `messages: `.
-    pub(crate) fn localizer(&self) -> Result<Localizer, Vec<String>> {
+    ///
+    /// With `modules`, the packs the application's modules declared with
+    /// [`App::messages`](trio_core::App::messages), the core packs are merged with them,
+    /// and every reason must map to a key of the merged catalog. Without them, for the
+    /// profile alone, the core packs are merged by themselves, and a reason may map to a
+    /// key the core packs lack only when no core key shares its namespace, so that it
+    /// can name a module's key; the start checks it against the merged catalog.
+    pub(crate) fn localizer(&self, modules: Option<&[PackSet]>) -> Result<Localizer, Vec<String>> {
         let mut problems = Vec::new();
         if self
             .packs
             .iter()
             .any(|set| matches!(set.owner, Owner::Module(_)))
         {
-            problems.push("messages: module packs are declared by the modules".to_owned());
+            problems.push("messages: module packs are declared with App::messages".to_owned());
         }
         for reason in Reason::ALL {
             let key = (self.refusal_key)(*reason);
-            if key.split('.').next() == Some(RESERVED_NAMESPACE) {
+            if namespace_of(key) == RESERVED_NAMESPACE {
                 problems.push(format!(
                     "messages: {reason:?} maps to {key}, in the {RESERVED_NAMESPACE} \
                      namespace Trio keeps for itself"
                 ));
             }
         }
-        let catalog = match Catalog::merge(self.base_language, self.packs, &self.policy) {
+        let sets: Vec<PackSet> = self
+            .packs
+            .iter()
+            .chain(modules.unwrap_or_default())
+            .copied()
+            .collect();
+        let catalog = match Catalog::merge(self.base_language, &sets, &self.policy) {
             Ok(catalog) => catalog,
             Err(errors) => {
                 problems.extend(errors.iter().map(|error| format!("messages: {error}")));
@@ -73,15 +89,19 @@ impl Messages {
             problems.push(format!("messages: the base language {base} has no pack"));
             return Err(problems);
         }
+        // Without the modules, the catalog holds the core keys alone.
+        let core_namespaces: BTreeSet<&str> = catalog.keys().map(namespace_of).collect();
         for reason in Reason::ALL {
             let key = (self.refusal_key)(*reason);
-            if key.split('.').next() == Some(RESERVED_NAMESPACE) {
+            if namespace_of(key) == RESERVED_NAMESPACE {
                 continue;
             }
             let Some(text) = catalog.text(base, key) else {
-                problems.push(format!(
-                    "messages: {reason:?} maps to {key}, which the {base} pack lacks"
-                ));
+                if modules.is_some() || core_namespaces.contains(namespace_of(key)) {
+                    problems.push(format!(
+                        "messages: {reason:?} maps to {key}, which the {base} pack lacks"
+                    ));
+                }
                 continue;
             };
             for name in placeholders(text) {
@@ -121,4 +141,9 @@ impl Messages {
             refusals,
         }
     }
+}
+
+/// The first segment of a key.
+fn namespace_of(key: &str) -> &str {
+    key.split('.').next().unwrap_or_default()
 }

@@ -4609,7 +4609,7 @@ fn messages_that_do_not_hold_together_are_refused() {
                 ])),
                 ..messages_for_tests()
             },
-            "messages: module packs are declared by the modules".to_owned(),
+            "messages: module packs are declared with App::messages".to_owned(),
         ),
         (
             Messages {
