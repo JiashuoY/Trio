@@ -1,24 +1,28 @@
 //! The PostgreSQL storage adapter of Trio.
 //!
 //! Trio's engines keep their records in the PostgreSQL schemas `trio_identity`,
-//! `trio_audit`, and `trio_guard`, created from the SQL this crate holds; each module
-//! keeps its own in the schema `Module::schema` names, its ID with underscores, created
-//! from the SQL it brings with `App::postgres_sql`. `App::start` creates the modules'
-//! schemas in dependency order, each after the schemas of the modules it requires, so
-//! its SQL may refer to theirs. Each schema is created once and marked with the MD5
-//! digest of its SQL. Trio is pre-alpha and has no migrations: SQL is edited in place,
-//! and a database whose schema came from different SQL is refused; start again with a
-//! new database. A module that brings no SQL is refused at start.
+//! `trio_audit`, and `trio_guard`, and the core keeps the profile the database belongs
+//! to and the policy digest of every start in `trio_core`, each created from the SQL
+//! this crate holds; each module keeps its own in the schema `Module::schema` names, its
+//! ID with underscores, created from the SQL it brings with `App::postgres_sql`.
+//! `App::start` creates the modules' schemas in dependency order, each after the schemas
+//! of the modules it requires, so its SQL may refer to theirs. Each schema is created
+//! once and marked with the MD5 digest of its SQL. Trio is pre-alpha and has no
+//! migrations: SQL is edited in place, and a database whose schema came from different
+//! SQL is refused; start again with a new database. A module that brings no SQL is
+//! refused by `App::check`, before a start writes anything, the claim included.
 //!
 //! [`Postgres::connect`] refuses the database role it connects as when the profile's
 //! [`RefusedRoles`] say to: a superuser, which bypasses row-level security and can switch
-//! triggers off, such as those that keep the audit trail append-only, and a role with
-//! BYPASSRLS, which row-level security does not apply to.
+//! triggers off, such as those that keep the owner record, the start history, and the
+//! audit trail append-only, and a role with BYPASSRLS, which row-level security does not
+//! apply to.
 //!
 //! For development and tests, `Store::reset` drops the modules' schemas with every
 //! record in them and creates them again from their SQL, in one transaction: Trio's own
-//! schemas and the components' are kept. A dropped schema takes along what depends on
-//! it in other schemas, such as a foreign key that refers to one of its tables.
+//! schemas, `trio_core` included, and the components' are kept. A dropped schema takes
+//! along what depends on it in other schemas, such as a foreign key that refers to one of
+//! its tables.
 //!
 //! Modules use PostgreSQL natively: a handler takes [`Postgres`] as an extractor and
 //! runs its SQL on the [pool](Postgres::pool), or in a [`Transaction`] it shares with
@@ -73,6 +77,7 @@ use trio_core::{Adapter, ApiError, Schema, StorageError, StorageFuture, Store};
 mod audit;
 mod guard;
 mod identity;
+mod owner;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -88,6 +93,9 @@ pub const AUDIT_SCHEMA: &str = "trio_audit";
 pub const IDENTITY_SCHEMA: &str = "trio_identity";
 /// The schema the guard keeps its settings and switches in.
 pub const GUARD_SCHEMA: &str = "trio_guard";
+/// The schema the core keeps the profile the database belongs to, and the policy digest
+/// of every start, in.
+pub const CORE_SCHEMA: &str = "trio_core";
 
 /// A timestamp column as UTC text with milliseconds, such as
 /// `2026-12-05T10:00:00.000Z`.
@@ -429,6 +437,11 @@ impl Adapter for Postgres {
     /// other on an advisory lock.
     fn apply<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()> {
         Box::pin(self.apply_schemas(schemas))
+    }
+
+    /// Refuses an invalid name, or a schema without SQL, without connecting.
+    fn check(&self, schemas: &[Schema]) -> Result<(), StorageError> {
+        checked(schemas).map(drop)
     }
 
     /// Drops each schema with `DROP SCHEMA ... CASCADE`, in reverse order, and creates

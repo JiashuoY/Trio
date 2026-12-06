@@ -1,7 +1,9 @@
 //! The embedded storage adapter of Trio: every record in one file the application
 //! opens itself, with no database server, on [redb](https://docs.rs/redb).
 //!
-//! Trio's engines keep their records in tables whose names start with `trio_`. Modules
+//! Trio's engines keep their records in tables whose names start with `trio_`, and the
+//! core keeps two of its own: `trio_core.owner`, the profile the file belongs to, claimed
+//! at its first start, and `trio_core.starts`, the policy digest of every start. Modules
 //! keep theirs in tables of their own, which each module declares with
 //! `App::embedded_tables` and which are named after its schema, `Module::schema`, its ID
 //! with underscores: the table `messages` of the module `greetings` is
@@ -50,7 +52,8 @@
 //! record Trio cannot read is reported, never converted; start again with a new file.
 //!
 //! For development and tests, `Store::reset` empties the modules' declared tables in
-//! one write: Trio's own tables and the components' are kept.
+//! one write: Trio's own tables, the owner and the start history included, and the
+//! components' are kept.
 
 use std::{
     collections::BTreeSet,
@@ -74,6 +77,7 @@ use trio_core::{
 mod audit;
 mod guard;
 mod identity;
+mod owner;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -183,7 +187,7 @@ impl Embedded {
     /// Begins a read of the records as they are now. Writes committed afterwards are
     /// not seen.
     pub fn read(&self) -> Result<ReadTransaction, StorageError> {
-        self.check()?;
+        self.refuse_when_broken()?;
         Ok(ReadTransaction {
             inner: self.database.begin_read().map_err(failed)?,
             declared: Arc::clone(&self.declared),
@@ -193,7 +197,7 @@ impl Embedded {
     /// Begins a write, once the write before it has committed or been dropped. Fails
     /// when that takes longer than the policy's `write_wait_timeout`.
     pub async fn write(&self) -> Result<WriteTransaction, StorageError> {
-        self.check()?;
+        self.refuse_when_broken()?;
         let writer = tokio::time::timeout(
             self.write_wait_timeout,
             Arc::clone(&self.writer).lock_owned(),
@@ -213,7 +217,7 @@ impl Embedded {
     }
 
     #[cfg(feature = "testing")]
-    fn check(&self) -> Result<(), StorageError> {
+    fn refuse_when_broken(&self) -> Result<(), StorageError> {
         if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
             Err(failed("the storage was broken for a test"))
         } else {
@@ -222,7 +226,7 @@ impl Embedded {
     }
 
     #[cfg(not(feature = "testing"))]
-    fn check(&self) -> Result<(), StorageError> {
+    fn refuse_when_broken(&self) -> Result<(), StorageError> {
         Ok(())
     }
 }
@@ -255,6 +259,12 @@ impl Adapter for Embedded {
                 })
                 .await
         })
+    }
+
+    /// Refuses a name Trio keeps for its own records or does not accept, a schema that
+    /// declares no tables, and an invalid table name, without opening a write.
+    fn check(&self, schemas: &[Schema]) -> Result<(), StorageError> {
+        checked(schemas).map(drop)
     }
 
     /// Deletes every table of these schemas, in reverse order, and records their
@@ -952,6 +962,13 @@ mod tests {
             ),
             other => panic!("expected the schema to be refused, got {other}"),
         }
+        // The check refuses it the same way, without a write.
+        assert_eq!(
+            Adapter::check(&embedded, std::slice::from_ref(&sql_only))
+                .unwrap_err()
+                .to_string(),
+            refused.to_string()
+        );
         let with_tables = |name: &str, tables: &'static [&'static str]| Schema {
             name: name.to_owned(),
             sql: None,
@@ -961,11 +978,13 @@ mod tests {
             (with_tables("trio", &["things"]), true),
             (with_tables("trio_audit", &["events"]), true),
             (with_tables("trio_storage", &["schemas"]), true),
+            (with_tables("trio_core", &["owner", "starts"]), true),
             (with_tables("greetings", &["Messages"]), true),
             (with_tables("greetings", &["a.b"]), true),
             (with_tables("Greetings", &["messages"]), false),
         ] {
             for result in [
+                Adapter::check(&embedded, std::slice::from_ref(&schema)),
                 embedded.apply(std::slice::from_ref(&schema)).await,
                 embedded.reset(std::slice::from_ref(&schema)).await,
             ] {
@@ -1033,6 +1052,7 @@ mod tests {
             "trio",
             "trio_audit.events",
             "trio_storage.schemas",
+            "trio_core.owner",
             "trio.anything",
         ] {
             let refused = write.get::<Value>(table, "a").unwrap_err();
@@ -1126,6 +1146,139 @@ mod tests {
             read.entries::<String>("greetings.messages", "")
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_claim_keeps_the_owner_and_every_start_is_appended() {
+        use trio_core::{OwnerStore, owner_refusal, utc_text};
+
+        let path = file_path("owner");
+        let first = {
+            let embedded = Embedded::open(&path, &EmbeddedPolicy::for_tests()).unwrap();
+            let first = embedded
+                .claim("Made-up application", "sha256:first")
+                .await
+                .unwrap();
+            assert_eq!(first.previous_policy_digest, None);
+            first
+        };
+        // A restarted process finds the owner it claimed and the start before it.
+        let embedded = Embedded::open(&path, &EmbeddedPolicy::for_tests()).unwrap();
+        let second = embedded
+            .claim("Made-up application", "sha256:second")
+            .await
+            .unwrap();
+        assert_eq!(second.claimed_at, first.claimed_at);
+        assert_eq!(
+            second.previous_policy_digest.as_deref(),
+            Some("sha256:first")
+        );
+        let owner = embedded.records("trio_core.owner");
+        assert_eq!(owner.len(), 1);
+        assert_eq!(owner[0].0, "owner");
+        assert_eq!(owner[0].1["profile"], "Made-up application");
+        let claimed_at = owner[0].1["claimed_at"].as_i64().unwrap();
+        assert_eq!(first.claimed_at, utc_text(claimed_at));
+        let digests: Vec<(u64, Value)> = embedded
+            .starts()
+            .into_iter()
+            .map(|(position, start)| (position, start["policy_digest"].clone()))
+            .collect();
+        assert_eq!(
+            digests,
+            [(1, "sha256:first".into()), (2, "sha256:second".into())]
+        );
+
+        // Another profile is refused, and nothing is written.
+        match embedded
+            .claim("Another made-up application", "sha256:third")
+            .await
+        {
+            Err(StorageError::Refused(message)) => assert_eq!(
+                message,
+                owner_refusal("Made-up application", "Another made-up application")
+            ),
+            other => panic!("expected the claim to be refused, got {other:?}"),
+        }
+        assert_eq!(embedded.records("trio_core.owner"), owner);
+        assert_eq!(embedded.starts().len(), 2);
+        // So is a claim without a name or a digest, before the storage is touched.
+        for (profile, digest) in [("", "sha256:third"), ("Made-up application", "")] {
+            let refused = embedded.claim(profile, digest).await.unwrap_err();
+            assert!(matches!(refused, StorageError::Invalid(_)), "{refused}");
+        }
+        // An owner record Trio cannot read is reported.
+        embedded
+            .put_bytes("trio_core.owner", "owner", b"forged")
+            .await;
+        let unreadable = embedded
+            .claim("Made-up application", "sha256:third")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(unreadable, StorageError::Invalid(_)),
+            "{unreadable}"
+        );
+        assert_eq!(embedded.starts().len(), 2);
+        drop(embedded);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_first_claims_claim_once() {
+        use trio_core::OwnerStore;
+
+        let embedded = Embedded::in_memory(&EmbeddedPolicy::for_tests()).unwrap();
+        let (left, right) = tokio::join!(
+            embedded.claim("Made-up application", "sha256:left"),
+            embedded.claim("Made-up application", "sha256:right")
+        );
+        let (left, right) = (left.unwrap(), right.unwrap());
+        assert_eq!(left.claimed_at, right.claimed_at);
+        // One of them came first and found no start before it.
+        assert_eq!(
+            [&left, &right]
+                .iter()
+                .filter(|ownership| ownership.previous_policy_digest.is_none())
+                .count(),
+            1
+        );
+        assert_eq!(embedded.records("trio_core.owner").len(), 1);
+        assert_eq!(embedded.starts().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_reset_keeps_the_owner() {
+        use trio_core::OwnerStore;
+
+        let embedded = greetings().await;
+        embedded
+            .claim("Made-up application", "sha256:first")
+            .await
+            .unwrap();
+        let mut write = embedded.write().await.unwrap();
+        write.put("greetings.messages", "a", &"hello").unwrap();
+        write.commit().await.unwrap();
+        embedded.reset(&[greetings_schema()]).await.unwrap();
+        // The module's records are gone, and the owner and the start history stay.
+        assert_eq!(
+            embedded.table_names(),
+            [
+                "trio_core.owner",
+                "trio_core.starts",
+                "trio_storage.schemas"
+            ]
+        );
+        assert_eq!(embedded.records("trio_core.owner").len(), 1);
+        assert_eq!(embedded.starts().len(), 1);
+        let again = embedded
+            .claim("Made-up application", "sha256:second")
+            .await
+            .unwrap();
+        assert_eq!(
+            again.previous_policy_digest.as_deref(),
+            Some("sha256:first")
         );
     }
 

@@ -96,13 +96,18 @@ impl Adapter for TestAdapter {
 
     fn apply<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()> {
         Box::pin(async move {
-            invalid_name(schemas)?;
+            self.check(schemas)?;
             self.applied
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .extend(names(schemas));
             Ok(())
         })
+    }
+
+    /// Refuses a name Trio does not accept, as every adapter does.
+    fn check(&self, schemas: &[Schema]) -> Result<(), StorageError> {
+        invalid_name(schemas)
     }
 
     fn reset<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()> {

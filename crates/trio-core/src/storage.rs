@@ -39,6 +39,18 @@ pub trait Adapter: Any + Send + Sync {
     /// nothing the adapter keeps is refused with [`StorageError::Unsupported`].
     fn apply<'a>(&'a self, schemas: &'a [Schema]) -> StorageFuture<'a, ()>;
 
+    /// Refuses, without reading or writing the storage, schemas this adapter could never
+    /// prepare, with the error [`Adapter::apply`] would give for them: a name it does not
+    /// accept, or a schema that brings nothing the adapter keeps. Whatever only the
+    /// storage can tell, such as a schema whose declaration changed since the storage
+    /// recorded it, is left to `apply`. [`App::check`](crate::App::check) runs it, so a
+    /// start is refused for these before anything is written. By default it refuses
+    /// nothing.
+    fn check(&self, schemas: &[Schema]) -> Result<(), StorageError> {
+        let _ = schemas;
+        Ok(())
+    }
+
     /// Drops these schemas with every record in them and prepares them again, in the
     /// given order, in one transaction: when it fails nothing changes. For development
     /// and tests. Adapters refuse a schema named `trio` or `trio_*`, which holds Trio's
@@ -122,6 +134,12 @@ impl Store {
         self.adapter.apply(schemas).await?;
         self.remember(schemas);
         Ok(())
+    }
+
+    /// Refuses schemas the adapter could never prepare, without touching the storage;
+    /// see [`Adapter::check`].
+    pub(crate) fn check(&self, schemas: &[Schema]) -> Result<(), StorageError> {
+        self.adapter.check(schemas)
     }
 
     /// Prepares the components' schemas and then the modules', in one call of the

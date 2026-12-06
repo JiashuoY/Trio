@@ -1,7 +1,7 @@
 //! The PostgreSQL adapter against a fresh database per test: schemas and their reset,
 //! refused database roles, the schema checks it offers tests, the append-only audit
-//! trail, and Trio's engines keeping their records through it, composed with
-//! `App::start`. Needs `TRIO_TEST_DATABASE_URL`.
+//! trail, the owner and the start history, and Trio's engines keeping their records
+//! through it, composed with `App::start`. Needs `TRIO_TEST_DATABASE_URL`.
 
 use std::sync::Arc;
 
@@ -13,8 +13,8 @@ use axum::{
 use serde_json::{Value, json};
 use trio_audit::{Audit, AuditPolicy, Change, Refusal};
 use trio_core::{
-    Actor, Adapter, ApiError, App, ClientAddress, Component, Module, Schema, StartError, Status,
-    StorageError,
+    Actor, Adapter, ApiError, App, ClientAddress, Component, Module, OwnerStore, Schema,
+    StartError, Status, StorageError, owner_refusal,
     testing::{Call, Reply, TestAuthentication, member},
 };
 use trio_guard::{Guard, GuardPolicy};
@@ -243,6 +243,11 @@ async fn a_schema_without_sql_is_refused() {
         tables: &["notes"],
     };
     for result in [
+        // The check refuses it the same way, without connecting.
+        Adapter::check(
+            &postgres,
+            &[schema("owners", OWNERS_SQL), tables_only.clone()],
+        ),
         postgres
             .apply(&[schema("owners", OWNERS_SQL), tables_only.clone()])
             .await,
@@ -749,6 +754,186 @@ async fn audit_events_are_append_only() {
         );
     }
     assert_eq!(count().await, 1);
+}
+
+/// The profiles of the owner row, and the policy digests of the starts, in order.
+async fn owner_and_starts(postgres: &Postgres) -> (Vec<String>, Vec<String>) {
+    let owner = sqlx::query_scalar("SELECT profile FROM trio_core.owner")
+        .fetch_all(postgres.pool())
+        .await
+        .unwrap();
+    let starts = sqlx::query_scalar("SELECT policy_digest FROM trio_core.starts ORDER BY position")
+        .fetch_all(postgres.pool())
+        .await
+        .unwrap();
+    (owner, starts)
+}
+
+#[tokio::test]
+async fn the_first_claim_keeps_the_owner_and_every_start_is_appended() {
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    let first = postgres
+        .claim("Made-up application", "sha256:first")
+        .await
+        .unwrap();
+    assert_eq!(first.previous_policy_digest, None);
+    assert!(
+        first.claimed_at.ends_with('Z') && first.claimed_at.len() == 24,
+        "{}",
+        first.claimed_at
+    );
+    // A restarted process finds the owner it claimed and the start before it.
+    let again = database.postgres().await;
+    let second = again
+        .claim("Made-up application", "sha256:second")
+        .await
+        .unwrap();
+    assert_eq!(second.claimed_at, first.claimed_at);
+    assert_eq!(
+        second.previous_policy_digest.as_deref(),
+        Some("sha256:first")
+    );
+    assert_eq!(testing::schemas(postgres.pool()).await, ["trio_core"]);
+    assert_eq!(
+        testing::tables(postgres.pool(), "trio_core").await,
+        ["owner", "starts"]
+    );
+
+    // Another profile is refused, and nothing is written.
+    match postgres
+        .claim("Another made-up application", "sha256:third")
+        .await
+    {
+        Err(StorageError::Refused(message)) => assert_eq!(
+            message,
+            owner_refusal("Made-up application", "Another made-up application")
+        ),
+        other => panic!("expected the claim to be refused, got {other:?}"),
+    }
+    // So is a claim without a name or a digest, before the database is touched.
+    for (profile, digest) in [("", "sha256:third"), ("Made-up application", "")] {
+        let refused = postgres.claim(profile, digest).await.unwrap_err();
+        assert!(matches!(refused, StorageError::Invalid(_)), "{refused}");
+    }
+    assert_eq!(
+        owner_and_starts(&postgres).await,
+        (
+            vec!["Made-up application".to_owned()],
+            vec!["sha256:first".to_owned(), "sha256:second".to_owned()]
+        )
+    );
+
+    // The schema is marked like every other, and a changed one is refused.
+    let mark = marks(&postgres, &["trio_core"]).await.remove(0).unwrap();
+    assert!(mark.starts_with("trio-schema md5:"), "{mark}");
+    sqlx::query("COMMENT ON SCHEMA trio_core IS 'trio-schema md5:changed'")
+        .execute(postgres.pool())
+        .await
+        .unwrap();
+    let changed = postgres
+        .claim("Made-up application", "sha256:third")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&changed, StorageError::Mismatch { schema } if schema == "trio_core"),
+        "{changed}"
+    );
+    assert_eq!(owner_and_starts(&postgres).await.1.len(), 2);
+}
+
+#[tokio::test]
+async fn concurrent_first_claims_claim_once() {
+    let database = TestDatabase::new().await;
+    let (one, two) = (database.postgres().await, database.postgres().await);
+    let (left, right) = tokio::join!(
+        one.claim("Made-up application", "sha256:left"),
+        two.claim("Made-up application", "sha256:right")
+    );
+    let (left, right) = (left.unwrap(), right.unwrap());
+    assert_eq!(left.claimed_at, right.claimed_at);
+    assert_eq!(
+        [&left, &right]
+            .iter()
+            .filter(|ownership| ownership.previous_policy_digest.is_none())
+            .count(),
+        1
+    );
+    let (owner, starts) = owner_and_starts(&one).await;
+    assert_eq!(owner, ["Made-up application"]);
+    assert_eq!(starts.len(), 2);
+}
+
+#[tokio::test]
+async fn the_owner_and_the_starts_cannot_be_rewritten() {
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    postgres
+        .claim("Made-up application", "sha256:first")
+        .await
+        .unwrap();
+    for statement in [
+        "UPDATE trio_core.owner SET profile = 'Another made-up application'",
+        "DELETE FROM trio_core.owner",
+        "TRUNCATE trio_core.owner",
+        "UPDATE trio_core.starts SET policy_digest = 'sha256:forged'",
+        "DELETE FROM trio_core.starts",
+        "TRUNCATE trio_core.starts",
+    ] {
+        let error = sqlx::query(statement)
+            .execute(postgres.pool())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the owner and the start history are append-only"),
+            "{statement}: {error}"
+        );
+    }
+    // A second owner row cannot be added beside the first.
+    let second = sqlx::query("INSERT INTO trio_core.owner (profile) VALUES ('Another')")
+        .execute(postgres.pool())
+        .await
+        .unwrap_err();
+    assert!(second.to_string().contains("owner_pkey"), "{second}");
+    assert_eq!(
+        owner_and_starts(&postgres).await,
+        (
+            vec!["Made-up application".to_owned()],
+            vec!["sha256:first".to_owned()]
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_reset_keeps_the_owner() {
+    let database = TestDatabase::new().await;
+    let postgres = database.postgres().await;
+    postgres
+        .claim("Made-up application", "sha256:first")
+        .await
+        .unwrap();
+    let store = postgres.store();
+    store.apply(&owners_and_things()).await.unwrap();
+    store.reset().await.unwrap();
+    assert_eq!(
+        owner_and_starts(&postgres).await,
+        (
+            vec!["Made-up application".to_owned()],
+            vec!["sha256:first".to_owned()]
+        )
+    );
+    // The core's schema is Trio's own, which a reset never drops.
+    let core = schema(trio_postgres::CORE_SCHEMA, "SELECT 1;");
+    match postgres.reset(&[core]).await {
+        Err(StorageError::Invalid(message)) => assert!(
+            message.ends_with("holds Trio's own records, which a reset never drops"),
+            "{message}"
+        ),
+        other => panic!("expected the reset to be refused, got {other:?}"),
+    }
+    assert_eq!(owner_and_starts(&postgres).await.1.len(), 1);
 }
 
 /// Trio's engines with the made-up test policies, keeping their records in

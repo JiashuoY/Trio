@@ -211,19 +211,16 @@ impl App {
         Ok(router)
     }
 
-    /// Checks the application, prepares every schema in `store`, starts the components,
-    /// and builds the HTTP service with each component's layers around it.
-    ///
-    /// It checks everything first, a missing or cyclic requirement among the modules
-    /// included, and prepares nothing while any problem is left. The schemas
-    /// [`App::schemas`] lists are then prepared in one call of the adapter, and the
-    /// store remembers the modules' for [`Store::reset`]. The components start once
-    /// every schema is prepared, so a module that reads its records before the first
-    /// request does so in a component's [`Component::start`]. An application without
-    /// modules starts too, with an empty catalog. Layers sit, from the outermost inward,
-    /// at [`Stage::Limits`], [`Stage::Authentication`], [`Stage::Admission`],
-    /// [`Stage::Switches`], and [`Stage::Refusals`].
-    pub async fn start(self, store: &Store) -> Result<Router, StartError> {
+    /// Checks what [`App::start`] can check on `store` without reading or writing it:
+    /// that the modules, their storage, and the components fit together, a missing or
+    /// cyclic requirement among the modules included, that a component authenticates
+    /// requests, and, with [`Adapter::check`](crate::Adapter::check), that `store`'s
+    /// adapter can keep every schema, such as a module that brings no SQL on PostgreSQL
+    /// or no tables on the embedded adapter. A caller can refuse an application this way
+    /// before it writes anything of its own. What only the storage can tell, a schema
+    /// whose declaration changed since the storage recorded it, and whether a component
+    /// starts, `App::start` finds later.
+    pub fn check(&self, store: &Store) -> Result<(), StartError> {
         let mut problems = self.problems();
         if !self
             .components
@@ -239,7 +236,24 @@ impl App {
         if !problems.is_empty() {
             return Err(StartError::App(AppError { problems }));
         }
+        let (mut schemas, modules) = self.declared();
+        schemas.extend(modules);
+        store.check(&schemas).map_err(StartError::Storage)
+    }
 
+    /// Checks the application, prepares every schema in `store`, starts the components,
+    /// and builds the HTTP service with each component's layers around it.
+    ///
+    /// It checks everything first, with [`App::check`], and prepares nothing while any
+    /// problem is left. The schemas [`App::schemas`] lists are then prepared in one call
+    /// of the adapter, and the store remembers the modules' for [`Store::reset`]. The components start once
+    /// every schema is prepared, so a module that reads its records before the first
+    /// request does so in a component's [`Component::start`]. An application without
+    /// modules starts too, with an empty catalog. Layers sit, from the outermost inward,
+    /// at [`Stage::Limits`], [`Stage::Authentication`], [`Stage::Admission`],
+    /// [`Stage::Switches`], and [`Stage::Refusals`].
+    pub async fn start(self, store: &Store) -> Result<Router, StartError> {
+        self.check(store)?;
         let (components, modules) = self.declared();
         store
             .prepare(&components, &modules)
@@ -1119,18 +1133,65 @@ mod tests {
 
         #[tokio::test]
         async fn start_needs_an_authenticating_component() {
-            let (store, _) = TestAdapter::store();
-            let error = App::new()
+            let (store, adapter) = TestAdapter::store();
+            let app = App::new()
                 .module(SALES, sales_routes())
-                .start(&store)
-                .await
-                .unwrap_err();
+                .postgres_sql("sales", "SELECT 1;");
+            // The check refuses it without touching the storage, as start does.
+            let checked = app.check(&store).unwrap_err();
+            let error = app.start(&store).await.unwrap_err();
             assert!(
                 error
                     .to_string()
                     .contains("needs a component that authenticates"),
                 "{error}"
             );
+            assert_eq!(checked.to_string(), error.to_string());
+            assert!(adapter.applied().is_empty(), "{:?}", adapter.applied());
+            // With one, the check passes.
+            App::new()
+                .module(SALES, sales_routes())
+                .component(TestAuthentication)
+                .check(&store)
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn the_check_asks_the_adapter_about_every_schema() {
+            struct Misnamed;
+            impl Component for Misnamed {
+                fn name(&self) -> &'static str {
+                    "misnamed"
+                }
+                fn schema(&self) -> Option<crate::Schema> {
+                    Some(crate::Schema {
+                        name: "Not A Schema".into(),
+                        sql: Some("SELECT 1;"),
+                        tables: &[],
+                    })
+                }
+            }
+            let (store, adapter) = TestAdapter::store();
+            let app = || {
+                App::new()
+                    .module(SALES, sales_routes())
+                    .postgres_sql("sales", "SELECT 1;")
+                    .component(TestAuthentication)
+                    .component(Misnamed)
+            };
+            // The modules fit together, but the adapter refuses a schema's name, so the
+            // check fails before start writes anything.
+            match app().check(&store) {
+                Err(StartError::Storage(StorageError::InvalidName(name))) => {
+                    assert_eq!(name, "Not A Schema");
+                }
+                other => panic!("expected the adapter to refuse the name, got {other:?}"),
+            }
+            assert!(matches!(
+                app().start(&store).await,
+                Err(StartError::Storage(StorageError::InvalidName(_)))
+            ));
+            assert!(adapter.applied().is_empty(), "{:?}", adapter.applied());
         }
 
         #[tokio::test]
