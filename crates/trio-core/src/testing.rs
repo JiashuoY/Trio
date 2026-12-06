@@ -246,9 +246,11 @@ pub struct Call {
     method: Method,
     path: String,
     headers: HeaderMap,
-    /// The body and its content type.
-    body: Option<(String, &'static str)>,
-    from: IpAddr,
+    body: Body,
+    /// The content type of the body, when the call sets one.
+    content_type: Option<&'static str>,
+    /// The client address, kept as the request's `ConnectInfo`; none without one.
+    from: Option<IpAddr>,
 }
 
 /// `text` encoded for a form body.
@@ -265,14 +267,15 @@ fn form_encoded(text: &str) -> String {
 }
 
 impl Call {
-    /// A request with this method and path, from 127.0.0.1.
+    /// A request with this method and path, from 127.0.0.1, with an empty body.
     pub fn new(method: Method, path: impl Into<String>) -> Self {
         Self {
             method,
             path: path.into(),
             headers: HeaderMap::new(),
-            body: None,
-            from: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            body: Body::empty(),
+            content_type: None,
+            from: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         }
     }
 
@@ -292,7 +295,8 @@ impl Call {
 
     /// Sends this JSON body with `Content-Type: application/json`.
     pub fn json(mut self, body: Value) -> Self {
-        self.body = Some((body.to_string(), "application/json"));
+        self.body = Body::from(body.to_string());
+        self.content_type = Some("application/json");
         self
     }
 
@@ -304,13 +308,29 @@ impl Call {
             .map(|(name, value)| format!("{}={}", form_encoded(name), form_encoded(value)))
             .collect::<Vec<_>>()
             .join("&");
-        self.body = Some((body, "application/x-www-form-urlencoded"));
+        self.body = Body::from(body);
+        self.content_type = Some("application/x-www-form-urlencoded");
+        self
+    }
+
+    /// Sends this body as it is, adding no `Content-Type`; set one with
+    /// [`Call::header`] when the request needs it.
+    pub fn body(mut self, body: Body) -> Self {
+        self.body = body;
+        self.content_type = None;
         self
     }
 
     /// Sends the request from this client address.
     pub fn from(mut self, address: IpAddr) -> Self {
-        self.from = address;
+        self.from = Some(address);
+        self
+    }
+
+    /// Sends the request with no client address: it carries no `ConnectInfo`, as when
+    /// a test's router stands in for a whole service and no connection is made.
+    pub fn without_client_address(mut self) -> Self {
+        self.from = None;
         self
     }
 
@@ -322,17 +342,15 @@ impl Call {
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        let body = match self.body {
-            Some((body, content_type)) => {
-                request = request.header(header::CONTENT_TYPE, content_type);
-                Body::from(body)
-            }
-            None => Body::empty(),
-        };
-        let mut request = request.body(body).expect("a valid request");
-        request
-            .extensions_mut()
-            .insert(ConnectInfo(SocketAddr::new(self.from, 40000)));
+        if let Some(content_type) = self.content_type {
+            request = request.header(header::CONTENT_TYPE, content_type);
+        }
+        let mut request = request.body(self.body).expect("a valid request");
+        if let Some(from) = self.from {
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(from, 40000)));
+        }
         let response = router
             .clone()
             .oneshot(request)
@@ -349,7 +367,8 @@ pub struct Reply {
     pub status: StatusCode,
     /// The headers.
     pub headers: HeaderMap,
-    /// The body as JSON; a body that is not JSON becomes a JSON string.
+    /// The body as JSON. A body that is not JSON becomes a JSON string of its text, read
+    /// as UTF-8 with any invalid sequence replaced, so an empty body reads as `""`.
     pub body: Value,
 }
 
@@ -414,6 +433,58 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_call_without_a_client_address_carries_no_connect_info() {
+        let router = Router::new().route(
+            "/peer",
+            axum::routing::get(|request: Request| async move {
+                match request.extensions().get::<ConnectInfo<SocketAddr>>() {
+                    Some(ConnectInfo(peer)) => peer.to_string(),
+                    None => "none".to_owned(),
+                }
+            }),
+        );
+        let reply = Call::get("/peer").send(&router).await;
+        assert_eq!(reply.body, Value::String("127.0.0.1:40000".to_owned()));
+        let reply = Call::get("/peer")
+            .without_client_address()
+            .send(&router)
+            .await;
+        assert_eq!(reply.body, Value::String("none".to_owned()));
+        let reply = Call::get("/peer")
+            .without_client_address()
+            .from(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4)))
+            .send(&router)
+            .await;
+        assert_eq!(reply.body, Value::String("192.0.2.4:40000".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_raw_body_is_sent_as_it_is() {
+        let router = Router::new().route(
+            "/echo",
+            axum::routing::post(|headers: HeaderMap, body: String| async move {
+                let content_type = headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("none")
+                    .to_owned();
+                format!("{content_type} {body}")
+            }),
+        );
+        let reply = Call::new(Method::POST, "/echo")
+            .body(Body::from("{not json"))
+            .send(&router)
+            .await;
+        assert_eq!(reply.body, Value::String("none {not json".to_owned()));
+        let reply = Call::new(Method::POST, "/echo")
+            .header("content-type", "text/plain")
+            .body(Body::empty())
+            .send(&router)
+            .await;
+        assert_eq!(reply.body, Value::String("text/plain ".to_owned()));
+    }
 
     #[test]
     fn test_authorization_names_an_actor() {

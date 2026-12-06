@@ -123,6 +123,19 @@ fn parameters_come_in_order() {
 }
 
 #[test]
+fn a_filled_path_replaces_every_parameter() {
+    let endpoint = Endpoint::new(
+        Method::Get,
+        "/a/{first}/b/{second}",
+        &[],
+        "a.b",
+        Callers::Anyone,
+        Body::None,
+    );
+    assert_eq!(endpoint.path_filled_with("x"), "/a/x/b/x");
+}
+
+#[test]
 fn lookup_takes_the_exact_template() {
     let one = lookup(GREETINGS, Method::Get, "/api/v1/greetings/{id}").unwrap();
     assert_eq!(one.summary, "greetings.read");

@@ -7,12 +7,13 @@ use std::{
 };
 
 /// The files that may read the process environment, from the workspace root: the
-/// variables `trio::main` hands over, the build step, and the PostgreSQL adapter's test
-/// database helper.
+/// variables `trio::main` hands over, the build step, the PostgreSQL adapter's test
+/// database helper, and the variable that rewrites an application's golden files.
 const ALLOWED: &[&str] = &[
     "crates/trio/src/variables.rs",
     "crates/trio-settings/src/build.rs",
     "crates/trio-postgres/src/testing.rs",
+    "crates/trio/src/testing/golden.rs",
 ];
 
 /// What reading the process environment looks like.

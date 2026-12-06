@@ -241,6 +241,8 @@ use trio_settings::{check_variables, seal_problems, variables as own};
 
 mod messages;
 mod report;
+#[cfg(feature = "testing")]
+pub mod testing;
 mod variables;
 
 pub use messages::Messages;
