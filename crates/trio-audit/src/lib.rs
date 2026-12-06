@@ -1,5 +1,5 @@
-//! The audit trail, a hardening option around Trio's core: append-only events that say
-//! who changed or was refused what, when, and from which client address.
+//! Trio's audit trail: append-only events that say who changed or was refused what,
+//! when, and from which client address.
 //!
 //! A change is recorded with [`Audit::record`] inside the transaction that makes it, so
 //! a rollback discards the event with the change. A refusal is recorded with

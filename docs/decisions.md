@@ -4,7 +4,7 @@ The rules Trio is built by. Change this page in the same pull request that chang
 
 ## Scope
 
-- **What Trio is.** An open-source business collaboration tool written in Rust: a business downloads it, writes its own rules for accounting, finance, and the rest, and gets its business together with one overview of it.
+- **What Trio is.** Trio is a business management software written in Rust.
 - **Rules are modules.** Trio itself holds what every business needs to run its modules: the module boundary, running modules together in one service, the module catalog, and the checks that modules fit. A business's own rules, their data, and how it tracks them are written as modules on top of Trio.
 - **The core and its hardening options.** Trio also holds the generic core every deployment runs behind, sign-in, roles, sessions, and storage, and hardening options around it, each of which a profile turns on or leaves off: the audit trail, request limits, module switches, lockdown, unknown-variable refusal, and sealed configuration. It holds no business functions. Application-specific identifiers, per-application authorization, and anything else specific to one application stay with that application.
 - **Trio names no application.** Nothing in Trio names, describes, or carries the rules of any one application built on it.

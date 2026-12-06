@@ -1,6 +1,6 @@
 [package]
 name = "trio-guard"
-description = "Request limits, module switches, and lockdown: hardening options around Trio's core."
+description = "Trio's request limits, module switches and lockdown."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

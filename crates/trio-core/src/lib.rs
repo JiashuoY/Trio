@@ -1,10 +1,8 @@
-//! The core of Trio, the open-source business collaboration tool written in Rust.
+//! Trio's core.
 //!
-//! A business writes its own rules, for accounting, finance, and anything else, as
-//! modules. This crate runs them together in one service.
-//!
-//! It also holds the parts Trio's core and hardening options are built from: the acting
-//! identity, the error envelope, storage, and the components that wrap every request.
+//! It runs an application's modules together in one service, and holds the parts Trio's
+//! core and hardening options are built from: the acting identity, the error envelope,
+//! storage, and the components that wrap every request.
 //!
 //! An application built on Trio is a set of [modules](module::Module). Each module
 //! describes its boundary and brings the HTTP routes of its features. [`App`] checks

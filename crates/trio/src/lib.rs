@@ -1,5 +1,6 @@
-//! Trio as one bootable service: an application's modules behind Trio's core and the
-//! hardening options the application turns on.
+//! Trio is a business management software written in Rust. This crate runs an
+//! application's modules in one service, behind Trio's core and the hardening options
+//! the application turns on.
 //!
 //! The core puts every application behind mandatory sign-in, through an OpenID Connect
 //! provider or with local accounts, as the application chooses. Around it, four

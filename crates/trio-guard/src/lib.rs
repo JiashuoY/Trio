@@ -1,5 +1,4 @@
-//! The guard: request limits, module switches, and lockdown, three hardening options
-//! around Trio's core.
+//! Trio's request limits, module switches, and lockdown.
 //!
 //! What the guard does comes from the application's [`GuardPolicy`]. Request limits,
 //! module switches, and lockdown can each safely be off, so each is off unless the

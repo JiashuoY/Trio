@@ -1,4 +1,4 @@
-//! Declared settings and sealed configuration for applications built on Trio.
+//! Trio's settings and sealed configuration.
 //!
 //! A profile declares, in one [`Configuration`], the variables its application reads
 //! beside Trio's own, which Trio declares itself in [`variables`]; the prefix every

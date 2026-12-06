@@ -1,6 +1,6 @@
 [package]
 name = "trio"
-description = "Trio, the open-source business collaboration tool written in Rust: your modules behind mandatory sign-in and the hardening options you turn on, in one bootable service."
+description = "Business management software written in Rust."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

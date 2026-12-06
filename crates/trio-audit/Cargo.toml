@@ -1,6 +1,6 @@
 [package]
 name = "trio-audit"
-description = "The audit trail, a hardening option around Trio's core: append-only events recorded with the changes they describe."
+description = "Trio's audit trail."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

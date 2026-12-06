@@ -1,6 +1,6 @@
 [package]
 name = "trio-settings"
-description = "Declared settings and sealed configuration for Trio applications: the variables a profile reads, how they resolve, and the build step that seals and stamps them."
+description = "Trio's settings and sealed configuration."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
