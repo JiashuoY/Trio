@@ -18,10 +18,17 @@
 //! [`Actor`] extractor and answer errors with [`ApiError`]. The adapters Trio offers also
 //! keep, through [`OwnerStore`], which profile their storage belongs to and the policy
 //! digest of each start.
+//!
+//! With the `endpoints` feature, an application lists every endpoint it serves once in
+//! an [endpoint registry](endpoints): Trio looks requests up in it, renders it as an
+//! OpenAPI 3.1 document, and, with the `testing` feature too, checks it against the
+//! routes the application serves.
 
 pub mod actor;
 pub mod app;
 pub mod component;
+#[cfg(feature = "endpoints")]
+pub mod endpoints;
 pub mod error;
 pub mod localize;
 pub mod module;

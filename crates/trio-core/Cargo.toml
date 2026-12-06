@@ -9,10 +9,14 @@ repository.workspace = true
 readme = "../../README.md"
 
 [features]
+# Test support; with `endpoints`, the checks that routes match the endpoint registry.
 testing = []
 # Derives `schemars::JsonSchema` for `Module` and `Status`, for applications that
 # document the module catalog in an API description.
 schemars = ["dep:schemars"]
+# The endpoint registry and its OpenAPI renderer. axum's `matched-path` serves the
+# check, with `testing`, that a router serves every endpoint.
+endpoints = ["schemars", "axum/matched-path"]
 
 [dependencies]
 axum.workspace = true
