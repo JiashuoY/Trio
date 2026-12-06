@@ -1,0 +1,17 @@
+[package]
+name = "trio-i18n"
+description = "Message packs for Trio applications: the pack format, checks against the profile's policy, per-owner merging into one catalog, lenient reading of uploaded packs, and placeholder rendering."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+# No async runtime and no storage, so a browser build (wasm32-unknown-unknown) can use it.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
