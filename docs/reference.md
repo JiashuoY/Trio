@@ -122,6 +122,12 @@ Each request meets the layers of the options turned on in a fixed order: request
 
 An application may also bring its own components instead of Trio's, with `Components::Application`; one of them must authenticate requests, or the application refuses to start. It may still have Trio read and check a way's sign-in configuration for its own components.
 
+### Delegated sessions
+
+A program a signed-in person starts, such as a tool an application runs on their behalf, can act as that person with a second session of theirs. The component that authenticates requests offers it per request: when it authenticates a request by a person's session, it inserts a `trio_core::Delegator` into the request's extensions beside the `Actor`. A `Delegator` holds a `trio_core::SessionDelegation`, whose `open` takes the request's parts and returns the new session's token, or `None` when the request carries no live session of a person, and whose `end` ends that session and logs any failure itself. The token goes only to the program, never back to the browser; the program sends it as the session cookie.
+
+Trio's identity inserts a `Delegator` for every request signed in by a session cookie, never for a bearer token. Its delegated session belongs to the same person, with the groups and the role of the session it came from, and is kept like any other session, except that it never outlives the session it came from: it ends when that session would have expired (a session delegated from a delegated session keeps the same end), after its idle timeout without a request, when `end` ends it, or when an administrator revokes the person's sessions. It holds no ID token, so signing out with it ends only that session, not the person's own session or their session at the provider. With the audit trail on, opening one records `identity.session_delegated` and `end` ending one records `identity.delegated_session_ended`, each with the person as actor and target; the end has no client address. An application with its own sign-in (`Components::Application`) implements `SessionDelegation` for its own sessions and inserts the `Delegator` in its own authentication the same way.
+
 ## Profile
 
 A profile implements [`trio::Profile`](../crates/trio/src/lib.rs). Every method is required; none has a default body.

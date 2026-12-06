@@ -15,7 +15,9 @@
 //! limits, switches, and lockdown. [`App::start`] prepares the storage of every component
 //! and module through a [`Store`], the storage adapter the application chose, and wraps
 //! the application in the components' layers. Handlers learn who is acting through the
-//! [`Actor`] extractor and answer errors with [`ApiError`]. The adapters Trio offers also
+//! [`Actor`] extractor and answer errors with [`ApiError`]. A program a person starts can
+//! get a second session of theirs through the [`Delegator`] the authentication stage
+//! leaves on the request. The adapters Trio offers also
 //! keep, through [`OwnerStore`], which profile their storage belongs to and the policy
 //! digest of each start.
 //!
@@ -27,6 +29,7 @@
 pub mod actor;
 pub mod app;
 pub mod component;
+pub mod delegation;
 #[cfg(feature = "endpoints")]
 pub mod endpoints;
 pub mod error;
@@ -48,6 +51,7 @@ pub use app::{
     RESERVED_PREFIXES, StartError, TRIO_API_PREFIX, is_public,
 };
 pub use component::{Component, Stage, StartFuture};
+pub use delegation::{DelegationFuture, Delegator, SessionDelegation};
 pub use error::{ApiError, KeyReference, Payload};
 pub use localize::Localizer;
 pub use module::{MAX_MODULE_ID_CHARS, Module, Status};

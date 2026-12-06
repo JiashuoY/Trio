@@ -263,6 +263,49 @@ impl IdentityStore for Embedded {
         })
     }
 
+    fn delegate_session<'a>(
+        &'a self,
+        transaction: &'a mut dyn Transaction,
+        from: &'a str,
+        token_digest: &'a str,
+        idle_timeout: Duration,
+    ) -> StorageFuture<'a, Option<LiveSession>> {
+        Box::pin(async move {
+            let write = writing(transaction)?;
+            let now = now();
+            let Some(session) = write.get_from::<SessionRecord>(SESSIONS, from)? else {
+                return Ok(None);
+            };
+            if !session.live(now, millis(idle_timeout)) {
+                return Ok(None);
+            }
+            let Some(person) = write.get_from::<PersonRecord>(PEOPLE, &session.person_id)? else {
+                return Ok(None);
+            };
+            write.put_into(
+                SESSIONS,
+                token_digest,
+                &SessionRecord {
+                    person_id: session.person_id.clone(),
+                    groups: session.groups.clone(),
+                    administrator: session.administrator,
+                    id_token: String::new(),
+                    created_at: now,
+                    last_seen_at: now,
+                    expires_at: session.expires_at,
+                },
+            )?;
+            Ok(Some(LiveSession {
+                person_id: session.person_id,
+                name: person.name,
+                email: person.email,
+                groups: session.groups,
+                administrator: session.administrator,
+                expires_at: utc_text(session.expires_at),
+            }))
+        })
+    }
+
     fn end_session<'a>(
         &'a self,
         transaction: &'a mut dyn Transaction,
