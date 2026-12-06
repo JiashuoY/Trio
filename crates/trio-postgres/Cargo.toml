@@ -1,6 +1,6 @@
 [package]
 name = "trio-postgres"
-description = "The PostgreSQL storage adapter of Trio: Trio's records in PostgreSQL schemas, and the connection pool for modules."
+description = "Trio's PostgreSQL storage adapter."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

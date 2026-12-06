@@ -1,8 +1,8 @@
 # Trio's template profile. Copy this directory, choose every value in
-# src/configuration.rs and src/main.rs, then build. See "Quick start" in the README.
+# src/configuration.rs and src/main.rs, then build. See "Usage" in the README.
 [package]
 name = "trio-profile-template"
-description = "A blank Trio profile: every policy value is left for the application to choose."
+description = "Trio's template profile, with every value blank."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"

@@ -51,7 +51,7 @@ copy_template() {
 }
 
 # 1. The template's lockfile is the workspace's, trimmed to what the template uses, so
-#    a copy built as the README says gets the versions Trio is tested with.
+#    a copy built as the README's usage says gets the versions Trio is tested with.
 pinned="$work/pinned"
 copy_template "$pinned"
 cp "$root/Cargo.lock" "$pinned/Cargo.lock"

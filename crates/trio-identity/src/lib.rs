@@ -1,4 +1,4 @@
-//! Sign-in, the core of every Trio application.
+//! Trio's sign-in.
 //!
 //! Nobody is served without signing in, in development too, and the application chooses
 //! how people sign in with [`SignIn`]; Trio does not choose for it.

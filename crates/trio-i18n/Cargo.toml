@@ -1,6 +1,6 @@
 [package]
 name = "trio-i18n"
-description = "Message packs for Trio applications: the pack format, checks against the profile's policy, per-owner merging into one catalog, lenient reading of uploaded packs, and placeholder rendering."
+description = "Trio's message packs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

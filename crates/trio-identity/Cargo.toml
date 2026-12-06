@@ -1,6 +1,6 @@
 [package]
 name = "trio-identity"
-description = "Sign-in, the core of every Trio application: OpenID Connect or local accounts, server-side sessions, and service accounts."
+description = "Trio's sign-in."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

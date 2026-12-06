@@ -1,4 +1,4 @@
-//! The embedded storage adapter of Trio: every record in one file the application
+//! Trio's embedded storage adapter: every record in one file the application
 //! opens itself, with no database server, on [redb](https://docs.rs/redb).
 //!
 //! Trio's engines keep their records in tables whose names start with `trio_`, and the

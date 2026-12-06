@@ -1,4 +1,4 @@
-//! Message packs for applications built on Trio.
+//! Trio's message packs.
 //!
 //! A pack holds one language's texts by message key, as a JSON file:
 //!

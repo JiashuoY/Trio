@@ -1,4 +1,4 @@
-//! The PostgreSQL storage adapter of Trio.
+//! Trio's PostgreSQL storage adapter.
 //!
 //! Trio's engines keep their records in the PostgreSQL schemas `trio_identity`,
 //! `trio_audit`, and `trio_guard`, and the core keeps the profile the database belongs

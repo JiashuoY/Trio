@@ -284,12 +284,12 @@ mod tests {
     }
 
     #[test]
-    fn the_readme_table_lists_every_reason() {
-        let readme = include_str!("../../../README.md");
-        let table = readme
+    fn the_reference_table_lists_every_reason() {
+        let reference = include_str!("../../../docs/reference.md");
+        let table = reference
             .split("### Refusal reasons")
             .nth(1)
-            .expect("the README has a Refusal reasons section");
+            .expect("the reference has a Refusal reasons section");
         let rows: Vec<String> = table
             .lines()
             .skip_while(|line| !line.starts_with("|---"))

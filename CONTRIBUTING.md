@@ -32,4 +32,4 @@ Trio holds no policy values and no defaults: applications choose them in their p
 
 ## Checks
 
-Pull requests must pass formatting, Clippy with warnings as errors, the tests, the license check, the template check, the browser (`wasm32-unknown-unknown`) build and lint of `trio-i18n`, and the DCO check, as listed in the [README](README.md#develop).
+Pull requests must pass formatting, Clippy with warnings as errors, the tests, the license check, the template check, the browser (`wasm32-unknown-unknown`) build and lint of `trio-i18n`, and the DCO check, as listed in the [README](README.md#build).

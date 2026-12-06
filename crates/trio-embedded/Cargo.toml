@@ -1,6 +1,6 @@
 [package]
 name = "trio-embedded"
-description = "The embedded storage adapter of Trio: Trio's records and the modules' tables in one file, with no database server."
+description = "Trio's embedded storage adapter."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

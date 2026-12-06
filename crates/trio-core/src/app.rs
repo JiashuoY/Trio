@@ -844,7 +844,7 @@ mod tests {
             get_path(&router, "/api/v1/modules/nothing").await.0,
             StatusCode::NOT_FOUND
         );
-        // The README's envelope example, byte for byte.
+        // The reference's envelope example, byte for byte.
         let response = router
             .clone()
             .oneshot(
