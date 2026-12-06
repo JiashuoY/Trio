@@ -2658,6 +2658,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "trio-i18n"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "trio-identity"
 version = "0.1.0"
 dependencies = [

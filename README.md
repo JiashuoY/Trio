@@ -104,6 +104,39 @@ Trio refuses modules that do not fit together: duplicate or malformed IDs, IDs l
 
 `cargo run --example minimal` serves a module alone, without sign-in, for experiments: `App::build` skips Trio's components. Anything you deploy runs behind them.
 
+## Message packs
+
+The `trio-i18n` crate reads the texts an application shows, in each language it ships. It has no async runtime and no storage, so a server and a browser build (`wasm32-unknown-unknown`) can both use it.
+
+A pack is one language's texts, as a JSON file:
+
+```json
+{"language": "fr", "name": "Français", "direction": "ltr",
+ "strings": {"greetings.hello": "Bonjour, {name}."}}
+```
+
+- `language` is a tag of ASCII letters, digits, and `-`, starting with a letter, not ending with `-`, and holding no `--`, such as `fr` or `pt-BR`.
+- `name` is the language's name in that language; it is trimmed.
+- `direction` is `ltr` or `rtl`, and is required.
+- Each key is dot-separated segments of lowercase ASCII letters, digits, and `_`, at least two of them, the first starting with a letter: `^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$`. Its first segment is its namespace.
+- Each text is not empty or whitespace only and holds no control character, a newline included. `{name}`, where the name is a lowercase letter followed by lowercase letters, digits, and `_`, is a placeholder; other text in braces is plain text, and a placeholder without a value renders as written.
+
+The core of the application and each module ship their own packs, the same languages each, as a `PackSet` of `PackSource`s filled with `include_str!`. A module's keys start with its namespace, its ID with each `-` replaced by `_`, so the module `weather-notes` ships `weather_notes.rain`. The core's keys may use any other namespace except `trio`, which is Trio's own.
+
+`PackPolicy`, which the profile gives, bounds the packs; it has no default:
+
+| Field | Meaning |
+|---|---|
+| `max_pack_bytes` | The largest pack file, in bytes |
+| `max_text_chars` | The longest text, in characters |
+| `max_name_chars` | The longest language name, in characters, after trimming |
+| `max_language_chars` | The longest language tag, in characters |
+| `refuse_bidi_controls` | Whether names and texts may not hold bidirectional embedding, override, or isolate controls (U+202A to U+202E, U+2066 to U+2069); the marks U+200E and U+200F are always allowed |
+
+`Catalog::merge` reads every shipped pack strictly, refusing a pack over the size cap, text that is not JSON, an unknown or missing field, a key written twice, and a bad language tag, name, key, or text. It collects every problem before refusing the merge: a zero limit in the policy; a pack whose language differs from its source's; two modules sharing a namespace, or a module named `trio`; a key outside its owner's namespace; a key two owners ship; an owner that does not ship the base language, ships a language twice (tags that differ only in letter case count as the same language), or ships other languages than the others; a language whose name or direction differs between owners; a pack that lacks keys its owner's base pack has, or has keys it lacks; and a text whose placeholders differ from the base text's. Each refusal has a stable code, such as `incomplete`, that the application maps to its own messages. A text falls back to the base language, and an unknown key renders as itself. `Catalog::template` gives the base pack for translators to start from.
+
+`parse_upload` reads a pack a person uploads leniently. It refuses only a pack whose identity is wrong: too large, not JSON, a missing or bad language, the base language in any letter case, a missing or bad name, a missing or bad direction, or no `strings` object. It ignores unknown fields, but refuses a top-level field written twice as that field's error, such as `invalid_language` for a second `language` or `no_strings` for a second `strings`. It keeps an entry only when its value is a string, the catalog knows its key, its text passes the checks, and its placeholders are the base text's; it counts the others, a key written twice included, as ignored. `Catalog::with_upload` adds the language, or replaces the one of the same tag ignoring letter case, and refuses the base language again; its missing texts fall back to the base language. Lookups match the language tag exactly, then ignoring ASCII letter case, so `FR` finds `fr`. `parse_trusted` reads a pack compiled into the program without the caps; it is never for input.
+
 ## The core and the hardening options
 
 ### The core: always on
@@ -444,6 +477,9 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-targets --all-features
 cargo test --locked --workspace --doc --all-features
+rustup target add wasm32-unknown-unknown
+cargo check --locked -p trio-i18n --target wasm32-unknown-unknown
+cargo clippy --locked -p trio-i18n --target wasm32-unknown-unknown -- -D warnings
 python3 tools/license_check.py
 python3 tools/cla_check.py origin/main HEAD
 tools/check_template.sh
